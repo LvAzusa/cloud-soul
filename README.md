@@ -9,18 +9,37 @@
 - **Google Antigravity**
 - **Node.js >= 22.5.0**（使用原生 `node:sqlite`）
 
-## 通过 AGY Market 安装与更新（推荐）
+## 安装与更新
 
-打开 **AGY Market** 侧边栏，点击顶栏 **「链接添加」**，粘贴本仓库地址即可预检并一键安装，后续新版本发布时可直接点击 **「更新」**：
+### 方式一：下载 Release 预编译包（推荐，免编译）
 
-```text
-https://github.com/LvAzusa/cloud-soul
-```
+从 [GitHub Releases](https://github.com/LvAzusa/cloud-soul/releases/latest) 下载最新的 `cloud-soul.tar.gz`，解压到 Antigravity 插件目录后重启即可：
 
-或使用 CLI 安装：
+- **Windows (PowerShell)**：
+  ```powershell
+  $dir = "$env:USERPROFILE\.gemini\config\plugins\cloud-soul"
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  curl.exe -fL "https://github.com/LvAzusa/cloud-soul/releases/latest/download/cloud-soul.tar.gz" -o "$env:TEMP\cloud-soul.tar.gz"
+  tar -xzf "$env:TEMP\cloud-soul.tar.gz" -C $dir
+  ```
+- **macOS / Linux**：
+  ```sh
+  dir="$HOME/.gemini/config/plugins/cloud-soul"
+  mkdir -p "$dir"
+  curl -fL "https://github.com/LvAzusa/cloud-soul/releases/latest/download/cloud-soul.tar.gz" | tar -xz -C "$dir"
+  ```
+
+更新时重新执行上述命令覆盖目录（本地数据位于 `~/.gemini/antigravity/plugin_data/cloud-soul`，不会被覆盖），或下载新版压缩包解压覆盖即可。
+
+### 方式二：从源码安装
 
 ```powershell
-npx --yes github:azwosile/agy-market add https://github.com/LvAzusa/cloud-soul
+git clone https://github.com/LvAzusa/cloud-soul.git
+cd cloud-soul
+npm install
+npm run build
+# Windows 自动复制到插件目录（Antigravity 需要实体目录而非 Junction）
+powershell -ExecutionPolicy Bypass -File .\scripts\install-plugin.ps1
 ```
 
 ## 核心能力
@@ -54,7 +73,7 @@ npx --yes github:azwosile/agy-market add https://github.com/LvAzusa/cloud-soul
 
 1. 在第一台电脑打开 `[CloudSoul 控制台](sidecar://cloud-soul/console/)`，进入 **「云端」** 填入 Bucket 信息（推荐使用 Cloudflare R2）→ **「保存配置」** → **「测试连通性」** → **「立即双向同步」**。
 2. 点击 **「生成配对码」** 并复制。
-3. 在第二台电脑通过 AGY Market 安装本插件后，打开控制台 **「云端」** 粘贴配对码并点击 **「导入配对码并同步」**，即可拉取同一套人设、全部回忆与资源清单。
+3. 在第二台电脑按上方方式安装本插件后，打开控制台 **「云端」** 粘贴配对码并点击 **「导入配对码并同步」**，即可拉取同一套人设、全部回忆与资源清单。
 
 ## 本地开发与离线打包
 
