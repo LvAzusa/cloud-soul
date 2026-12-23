@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>CloudSoul</title>
+
+    <!-- PWA Manifest & Theme -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#0e101a" />
+
+    <!-- iPhone / iPad Standalone Web App Support -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="CloudSoul" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
+
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Navigation (Left sidebar on iPad/Desktop, Bottom tab bar on iPhone) -->
+      <nav class="app-nav" aria-label="Primary">
+        <div class="brand">
+          <div class="brand-avatar" id="brandAvatar">✦</div>
+          <div class="brand-text">
+            <strong id="brandName">CloudSoul</strong>
+            <small id="navDeviceTag">mobile-pwa</small>
+          </div>
+        </div>
+
+        <div class="nav-items">
+          <button class="nav-btn active" data-tab="chat" type="button">
+            <span class="nav-icon" aria-hidden="true">💬</span>
+            <span>对话</span>
+          </button>
+          <button class="nav-btn" data-tab="gallery" type="button">
+            <span class="nav-icon" aria-hidden="true">🖼️</span>
+            <span>资源库</span>
+          </button>
+          <button class="nav-btn" data-tab="journal" type="button">
+            <span class="nav-icon" aria-hidden="true">📔</span>
+            <span>手记</span>
+          </button>
+          <button class="nav-btn" data-tab="status" type="button">
+            <span class="nav-icon" aria-hidden="true">⚙️</span>
+            <span>状态</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Main Workspace -->
+      <main class="app-main">
+        <header class="top-bar">
+          <div class="top-bar-left">
+            <div class="mobile-avatar" id="mobileAvatar">✦</div>
+            <div>
+              <h1 id="pageTitle">对话</h1>
+              <p class="subtitle" id="pageSubtitle">正在连接 CloudSoul 金库...</p>
+            </div>
+          </div>
+          <div class="top-bar-right">
+            <span class="bond-pill" id="bondPill" hidden></span>
+            <div class="status-pill" id="healthPill">
+              <span class="dot"></span>
+              <span id="healthText">检测中...</span>
+            </div>
+          </div>
+        </header>
+
+        <div id="iosInstallTip" class="install-tip" hidden>
+          <span>提示：在 Safari 点击「分享」→「添加到主屏幕」，即可全屏独立运行。</span>
+          <button id="btnDismissTip" type="button" aria-label="关闭提示">✕</button>
+        </div>
+
+        <div id="authWarnBanner" class="warn-tip" hidden>
+          <span>当前未设置 <code>APP_PASSWORD</code>（本地预览模式）。部署到公网前请务必用 <code>wrangler secret put APP_PASSWORD</code> 上锁。</span>
+        </div>
+
+        <!-- Tab: Chat -->
+        <section class="tab-panel active" id="tab-chat">
+          <div class="chat-bar">
+            <span class="chat-model-tag" id="chatModelTag">模型未配置</span>
+            <div class="chat-bar-actions">
+              <button id="btnSaveChatMemory" class="btn-secondary btn-sm" type="button">存为手记</button>
+              <button id="btnClearChat" class="btn-secondary btn-sm" type="button">新对话</button>
+            </div>
+          </div>
+          <div class="chat-feed" id="chatFeed">
+            <div class="empty-card" id="chatWelcomeCard">
+              <div class="star-badge">✦</div>
+              <h2 id="welcomeTitle">CloudSoul 云端小屋</h2>
+              <p id="welcomeDesc">
+                正在连接云端记忆与兼容大模型接口...
+              </p>
+            </div>
+          </div>
+          <form class="chat-composer" id="chatForm">
+            <textarea
+              id="chatInput"
+              rows="1"
+              placeholder="发一句话开始对话..."
+              autocomplete="off"
+            ></textarea>
+            <button type="submit" class="btn-primary" id="btnSendChat">发送</button>
+          </form>
+        </section>
+
+        <!-- Tab: Gallery -->
+        <section class="tab-panel" id="tab-gallery">
+          <div class="toolbar">
+            <div class="chip-row" id="galleryTagFilters"></div>
+            <span class="toolbar-meta" id="galleryCount">0 项资源</span>
+          </div>
+          <div class="gallery-grid" id="galleryGrid"></div>
+        </section>
+
+        <!-- Tab: Journal -->
+        <section class="tab-panel" id="tab-journal">
+          <div class="toolbar toolbar-stack">
+            <div class="chip-row" id="memoryLayerFilters">
+              <button class="chip active" data-layer="all" type="button">全部</button>
+              <button class="chip" data-layer="journal" type="button">手记</button>
+              <button class="chip" data-layer="topic" type="button">主题</button>
+              <button class="chip" data-layer="core" type="button">核心</button>
+            </div>
+            <div class="search-row">
+              <input
+                id="memorySearch"
+                type="search"
+                placeholder="搜索标题、正文或标签..."
+                autocomplete="off"
+              />
+              <button id="btnToggleSort" class="btn-secondary" type="button">最新优先</button>
+              <button id="btnNewMemory" class="btn-primary" type="button">＋ 写手记</button>
+            </div>
+          </div>
+          <div class="memory-list" id="memoryList"></div>
+        </section>
+
+        <!-- Tab: Status -->
+        <section class="tab-panel" id="tab-status">
+          <div class="card-grid">
+            <article class="info-card">
+              <h3>云端金库与 Worker</h3>
+              <dl class="kv-list" id="healthDetails">
+                <div><dt>服务状态</dt><dd>检测中...</dd></div>
+              </dl>
+              <div class="card-actions">
+                <button id="btnRefreshVault" class="btn-secondary" type="button">刷新金库</button>
+                <button id="btnLogout" class="btn-danger" type="button" hidden>锁定退出</button>
+              </div>
+            </article>
+
+            <article class="info-card">
+              <h3>当前人设与羁绊</h3>
+              <div class="persona-switch-row" id="personaSwitchRow" hidden>
+                <label for="personaSelect">切换人设</label>
+                <select id="personaSelect"></select>
+              </div>
+              <dl class="kv-list" id="personaDetails">
+                <div><dt>状态</dt><dd>等待加载...</dd></div>
+              </dl>
+            </article>
+
+            <article class="info-card">
+              <h3>PWA 运行环境</h3>
+              <dl class="kv-list" id="pwaDetails">
+                <div><dt>显示模式</dt><dd id="displayMode">-</dd></div>
+                <div><dt>Service Worker</dt><dd id="swStatus">注册中...</dd></div>
+                <div><dt>设备视口</dt><dd id="viewportSize">-</dd></div>
+              </dl>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Login Lock Screen Modal -->
+    <div id="loginModal" class="modal-backdrop" hidden>
+      <form class="login-card" id="loginForm">
+        <div class="star-badge">🔒</div>
+        <h2>解锁 CloudSoul 小屋</h2>
+        <p class="subtitle">输入你设置的访问密码以读取云端人设与回忆</p>
+        <input
+          id="loginPassword"
+          type="password"
+          placeholder="请输入访问密码"
+          autocomplete="current-password"
+          required
+        />
+        <p class="error-text" id="loginError" hidden></p>
+        <button type="submit" class="btn-primary btn-full" id="btnLoginSubmit">解锁进入</button>
+      </form>
+    </div>
+
+    <!-- Fullscreen Asset Lightbox -->
+    <div id="lightboxModal" class="modal-backdrop lightbox-backdrop" hidden>
+      <div class="lightbox-card">
+        <div class="lightbox-header">
+          <strong id="lightboxTitle">图片预览</strong>
+          <button id="btnCloseLightbox" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="lightbox-media">
+          <img id="lightboxImg" alt="" />
+        </div>
+        <div class="lightbox-info">
+          <p id="lightboxSummary"></p>
+          <div class="tag-row" id="lightboxTags"></div>
+          <div class="lightbox-meta" id="lightboxMeta"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Memory Composer Modal -->
+    <div id="memoryModal" class="modal-backdrop" hidden>
+      <form class="composer-card" id="memoryForm">
+        <div class="lightbox-header">
+          <strong>写入云端回忆</strong>
+          <button id="btnCloseMemoryModal" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body">
+          <label class="form-field">
+            <span>标题</span>
+            <input id="memTitle" type="text" placeholder="例如：2026-12-23 22:35 平安夜前的小约定" required />
+          </label>
+          <div class="form-row-3">
+            <label class="form-field">
+              <span>层级</span>
+              <select id="memLayer">
+                <option value="journal" selected>手记 (journal)</option>
+                <option value="topic">主题 (topic)</option>
+                <option value="core">核心 (core)</option>
+              </select>
+            </label>
+            <label class="form-field">
+              <span>心境</span>
+              <input id="memMood" type="text" placeholder="心动 / 日常" />
+            </label>
+            <label class="form-field">
+              <span>重要度</span>
+              <select id="memImportance">
+                <option value="5">★★★★★ (5)</option>
+                <option value="4" selected>★★★★ (4)</option>
+                <option value="3">★★★ (3)</option>
+                <option value="2">★★ (2)</option>
+                <option value="1">★ (1)</option>
+              </select>
+            </label>
+          </div>
+          <label class="form-field">
+            <span>标签（用逗号或空格分隔）</span>
+            <input id="memTags" type="text" placeholder="手机端, 日常, 心动" />
+          </label>
+          <label class="form-field">
+            <span>正文</span>
+            <textarea id="memContent" rows="5" placeholder="记下此刻想一起留存的瞬间..." required></textarea>
+          </label>
+          <p class="error-text" id="memError" hidden></p>
+          <div class="composer-actions">
+            <button id="btnCancelMemory" class="btn-secondary" type="button">取消</button>
+            <button id="btnSubmitMemory" class="btn-primary" type="submit">同步到云端</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
