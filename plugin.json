@@ -1,0 +1,19 @@
+{
+  "name": "cloud-soul",
+  "displayName": "CloudSoul · 云端人设与记忆资源库",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Bring your AI persona, memories, and assets across every device via S3.",
+  "author": {
+    "name": "LvAzusa",
+    "url": "https://github.com/LvAzusa"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/LvAzusa/cloud-soul",
+  "repository": "https://github.com/LvAzusa/cloud-soul",
+  "suggestedPrompts": [
+    "查看当前人设卡与云端同步状态，并同步最新记忆",
+    "把这段重要信息存入云端核心记忆或主题记忆",
+    "搜索云端记忆和资源库，并拉取相关文件到本地"
+  ]
+}

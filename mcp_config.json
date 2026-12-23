@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cloud-soul": {
+      "command": "node",
+      "args": ["./dist/mcp-server.js"]
+    }
+  }
+}

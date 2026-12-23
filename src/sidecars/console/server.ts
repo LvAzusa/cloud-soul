@@ -1,0 +1,742 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, PersonaAutoMemoryConfig, S3Config, SyncReport, ThemeSettings } from "../../types.js";
+import { VaultStore } from "../../storage/vault-store.js";
+import { S3ObjectStorage } from "../../sync/object-storage.js";
+import { CloudSyncEngine } from "../../sync/sync-engine.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONSOLE_DIR = path.resolve(__dirname, "../../../sidecars/console");
+const ASSETS_DIR = path.resolve(__dirname, "../../../assets");
+const STATIC_FILES: Record<string, { filePath: string; contentType: string }> = {
+  "/": { filePath: path.join(CONSOLE_DIR, "index.html"), contentType: "text/html; charset=utf-8" },
+  "/index.html": { filePath: path.join(CONSOLE_DIR, "index.html"), contentType: "text/html; charset=utf-8" },
+  "/styles.css": { filePath: path.join(CONSOLE_DIR, "styles.css"), contentType: "text/css; charset=utf-8" },
+  "/theme-studio.js": { filePath: path.join(CONSOLE_DIR, "theme-studio.js"), contentType: "application/javascript; charset=utf-8" },
+  "/app.js": { filePath: path.join(CONSOLE_DIR, "app.js"), contentType: "application/javascript; charset=utf-8" },
+  "/logo.svg": { filePath: path.join(ASSETS_DIR, "logo.svg"), contentType: "image/svg+xml" }
+};
+
+const PORT = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || "18920", 10);
+const UI_TOKEN = (
+  process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+  process.env.ANTIGRAVITY_SIDECAR_AUTH_TOKEN ||
+  process.env.ANTIGRAVITY_SIDECAR_WEB_TOKEN ||
+  ""
+).trim();
+
+const store = new VaultStore();
+const MAX_BODY_BYTES = 35 * 1024 * 1024; // 35 MB for base64 file uploads
+
+let syncInFlight: Promise<SyncReport> | null = null;
+let autoSyncTimer: ReturnType<typeof setInterval> | null = null;
+
+function runSerializedSync(): Promise<SyncReport> {
+  if (syncInFlight) return syncInFlight;
+  const engine = CloudSyncEngine.fromStore(store);
+  syncInFlight = engine.syncAll().finally(() => {
+    syncInFlight = null;
+  });
+  return syncInFlight;
+}
+
+function scheduleBackgroundAutoSync(): void {
+  if (autoSyncTimer) {
+    clearInterval(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+  const cfg = store.getConfig();
+  const minutes = Number(cfg.autoSyncIntervalMinutes ?? 5);
+  if (!Number.isFinite(minutes) || minutes <= 0) return;
+
+  const intervalMs = Math.max(60_000, Math.round(minutes * 60_000));
+  autoSyncTimer = setInterval(() => {
+    const latest = store.getConfig();
+    if (!latest.s3 || syncInFlight) return;
+    runSerializedSync().catch(() => {
+      // Errors are recorded in sync-state.json automatically
+    });
+  }, intervalMs);
+  autoSyncTimer.unref();
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(JSON.stringify(data));
+}
+
+function sendError(res: http.ServerResponse, status: number, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  sendJson(res, status, { ok: false, error: message });
+}
+
+function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessage): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error("Request payload too large (max 35 MB)."));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        resolve((text ? JSON.parse(text) : {}) as T);
+      } catch {
+        reject(new Error("Invalid JSON request body."));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function isAuthorized(req: http.IncomingMessage, url: URL): boolean {
+  if (!UI_TOKEN) return true;
+  const headerToken = String(req.headers["x-sidecar-token"] || req.headers["authorization"] || "")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+  const queryToken = url.searchParams.get("token") || "";
+  return headerToken === UI_TOKEN || queryToken === UI_TOKEN;
+}
+
+function getRedactedStatus() {
+  store.ensureFreshProjection();
+  const cfg = store.getConfig();
+  const state = store.getSyncState();
+  const activePersona = cfg.activePersonaId ? store.getPersona(cfg.activePersonaId) : null;
+  const cacheStats = store.getLocalCacheStats();
+  return {
+    deviceId: cfg.deviceId,
+    deviceName: cfg.deviceName,
+    vaultId: cfg.vaultId,
+    dataDir: store.paths.rootDir,
+    activePersonaId: cfg.activePersonaId,
+    activePersona: activePersona && !activePersona.deleted ? activePersona : null,
+    workspaceBindings: cfg.workspaceBindings,
+    autoSyncOnStart: cfg.autoSyncOnStart,
+    autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes ?? 5,
+    contextMode: cfg.contextMode ?? "compact",
+    devicePersonaSettings: cfg.devicePersonaSettings ?? {},
+    theme: cfg.theme ?? null,
+    isSyncing: Boolean(syncInFlight),
+    s3: cfg.s3
+      ? {
+          configured: true,
+          endpoint: cfg.s3.endpoint,
+          region: cfg.s3.region,
+          bucket: cfg.s3.bucket,
+          prefix: cfg.s3.prefix,
+          forcePathStyle: cfg.s3.forcePathStyle,
+          accessKeyIdHint: cfg.s3.accessKeyId
+            ? `${cfg.s3.accessKeyId.slice(0, 4)}***${cfg.s3.accessKeyId.slice(-3)}`
+            : "",
+          hasSecret: Boolean(cfg.s3.secretAccessKey)
+        }
+      : { configured: false },
+    syncState: {
+      lastSyncAt: state.lastSyncAt,
+      lastError: state.lastError
+    },
+    counts: {
+      personas: store.listPersonas().length,
+      memories: store.listMemories().length,
+      assets: store.listAssets().length
+    },
+    perPersonaCounts: store.getPerPersonaCounts(),
+    cacheStats
+  };
+}
+
+async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+  const method = (req.method || "GET").toUpperCase();
+  const pathname = url.pathname;
+
+  if (!isAuthorized(req, url)) {
+    return sendError(res, 401, "Unauthorized sidecar request.");
+  }
+
+  store.ensureFreshProjection();
+
+  // ---- Status, Settings & Context Preview ----
+  if (method === "GET" && pathname === "/api/status") {
+    return sendJson(res, 200, { ok: true, status: getRedactedStatus() });
+  }
+
+  if (method === "GET" && pathname === "/api/context-preview") {
+    const workspace = url.searchParams.get("workspace") || undefined;
+    const rawMode = url.searchParams.get("mode");
+    const modeOverride: ContextInjectMode | undefined =
+      rawMode === "compact" || rawMode === "full" ? rawMode : undefined;
+    const breakdown = store.buildSessionContextBreakdown(workspace, modeOverride);
+    if (!breakdown) {
+      return sendJson(res, 200, {
+        ok: true,
+        context: "",
+        mode: modeOverride ?? store.getConfig().contextMode ?? "compact",
+        chars: 0,
+        estimatedTokens: 0,
+        sections: []
+      });
+    }
+    return sendJson(res, 200, { ok: true, ...breakdown });
+  }
+
+  if (method === "POST" && pathname === "/api/settings") {
+    const body = await readJsonBody<{
+      deviceName?: string;
+      autoSyncOnStart?: boolean;
+      autoSyncIntervalMinutes?: number;
+      contextMode?: ContextInjectMode;
+    }>(req);
+    const prev = store.getConfig();
+    const interval =
+      body.autoSyncIntervalMinutes !== undefined
+        ? Math.max(0, Math.min(120, Math.round(Number(body.autoSyncIntervalMinutes))))
+        : prev.autoSyncIntervalMinutes;
+    const nextContextMode: ContextInjectMode =
+      body.contextMode === "compact" || body.contextMode === "full"
+        ? body.contextMode
+        : (prev.contextMode ?? "compact");
+    store.updateConfig({
+      deviceName: body.deviceName?.trim() || prev.deviceName,
+      autoSyncOnStart: body.autoSyncOnStart ?? prev.autoSyncOnStart,
+      autoSyncIntervalMinutes: interval,
+      contextMode: nextContextMode
+    });
+    scheduleBackgroundAutoSync();
+    return sendJson(res, 200, { ok: true, status: getRedactedStatus() });
+  }
+
+  if (method === "POST" && pathname === "/api/theme") {
+    const body = await readJsonBody<{ theme: ThemeSettings | null }>(req);
+    store.updateConfig({ theme: body.theme ?? undefined });
+    return sendJson(res, 200, { ok: true, theme: store.getConfig().theme ?? null });
+  }
+
+  if (method === "GET" && pathname === "/api/workspaces/discover") {
+    return sendJson(res, 200, { ok: true, workspaces: store.discoverWorkspaces() });
+  }
+
+  if (method === "POST" && pathname === "/api/workspaces/bind") {
+    const body = await readJsonBody<{
+      workspacePath: string;
+      personaId?: string | null;
+      unbind?: boolean;
+    }>(req);
+    if (!body.workspacePath?.trim()) {
+      return sendError(res, 400, "workspacePath is required.");
+    }
+    const cfg = body.unbind
+      ? store.unbindWorkspacePersona(body.workspacePath.trim())
+      : store.bindWorkspacePersona(body.workspacePath.trim(), body.personaId ?? null);
+    return sendJson(res, 200, { ok: true, workspaceBindings: cfg.workspaceBindings });
+  }
+
+  if (method === "POST" && pathname === "/api/cache/prune") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      return sendError(res, 400, "Cloud S3 must be configured before pruning local blob cache safely.");
+    }
+    const storage = new S3ObjectStorage(cfg.s3);
+    const keep = new Set<string>();
+    const assets = store.listAssets({ includeArchived: true });
+    const checked = new Set<string>();
+    for (const a of assets) {
+      const composite = `${a.personaId}:${a.sha256}`;
+      if (checked.has(composite)) continue;
+      checked.add(composite);
+      if (!store.isBlobCached(a.sha256, a.personaId)) continue;
+      const head = await storage.headObject(`personas/${a.personaId}/blobs/${a.sha256.slice(0, 2)}/${a.sha256}`);
+      if (!head.exists) {
+        // Never prune blobs that have not been safely uploaded to cloud yet
+        keep.add(composite);
+      }
+    }
+    const result = store.pruneLocalBlobCache(keep);
+    return sendJson(res, 200, {
+      ok: true,
+      ...result,
+      keptUnsynced: keep.size,
+      status: getRedactedStatus()
+    });
+  }
+
+  // ---- Personas ----
+  if (method === "GET" && pathname === "/api/personas") {
+    return sendJson(res, 200, {
+      ok: true,
+      activePersonaId: store.getConfig().activePersonaId,
+      workspaceBindings: store.getConfig().workspaceBindings,
+      devicePersonaSettings: store.getConfig().devicePersonaSettings ?? {},
+      personas: store.listPersonas()
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/personas") {
+    const body = await readJsonBody<{
+      id?: string;
+      name: string;
+      displayName?: string;
+      description?: string;
+      systemPrompt: string;
+      anchorSummary?: string;
+      avatarAssetId?: string;
+      tags?: string[];
+      autoMemory?: PersonaAutoMemoryConfig;
+    }>(req);
+    if (!body.name || !body.systemPrompt) {
+      return sendError(res, 400, "name and systemPrompt are required.");
+    }
+    const persona = store.savePersona(body);
+    return sendJson(res, 200, { ok: true, persona });
+  }
+
+  if (method === "POST" && pathname === "/api/personas/active") {
+    const body = await readJsonBody<{ personaId: string | null }>(req);
+    const cfg = store.setActivePersona(body.personaId ?? null);
+    return sendJson(res, 200, { ok: true, activePersonaId: cfg.activePersonaId });
+  }
+
+  const personaAvatarMatch = pathname.match(/^\/api\/personas\/([^/]+)\/avatar$/);
+  if (method === "POST" && personaAvatarMatch) {
+    const id = decodeURIComponent(personaAvatarMatch[1]);
+    const body = await readJsonBody<{ avatarAssetId?: string }>(req);
+    const persona = store.setPersonaAvatar(id, body.avatarAssetId || undefined);
+    return sendJson(res, 200, { ok: true, persona });
+  }
+
+  const personaRelMatch = pathname.match(/^\/api\/personas\/([^/]+)\/relationship$/);
+  if (method === "POST" && personaRelMatch) {
+    const id = decodeURIComponent(personaRelMatch[1]);
+    const body = await readJsonBody<{
+      intimacy?: number;
+      intimacyDelta?: number;
+      stage?: string;
+      relationshipLabel?: string;
+      userCallsign?: string;
+      mood?: string;
+      impression?: string;
+    }>(req);
+    const persona = store.updatePersonaRelationship(id, { ...body, updatedBy: "user" });
+    return sendJson(res, 200, { ok: true, persona });
+  }
+
+  const personaLocalMatch = pathname.match(/^\/api\/personas\/([^/]+)\/local-setting$/);
+  if (method === "POST" && personaLocalMatch) {
+    const id = decodeURIComponent(personaLocalMatch[1]);
+    const body = await readJsonBody<{
+      tonePreset: DeviceTonePreset;
+      customTone?: string;
+      addressOverride?: string;
+    }>(req);
+    const setting = store.setDevicePersonaSetting(id, body);
+    return sendJson(res, 200, {
+      ok: true,
+      setting,
+      devicePersonaSettings: store.getConfig().devicePersonaSettings ?? {}
+    });
+  }
+
+  const personaSnapDetailMatch = pathname.match(/^\/api\/personas\/([^/]+)\/snapshots\/([^/]+)$/);
+  if (method === "GET" && personaSnapDetailMatch) {
+    const id = decodeURIComponent(personaSnapDetailMatch[1]);
+    const filename = decodeURIComponent(personaSnapDetailMatch[2]);
+    const snapshot = store.readPersonaSnapshot(id, filename);
+    if (!snapshot) return sendError(res, 404, "Snapshot not found.");
+    return sendJson(res, 200, { ok: true, filename, snapshot });
+  }
+
+  const personaSnapMatch = pathname.match(/^\/api\/personas\/([^/]+)\/snapshots$/);
+  if (method === "GET" && personaSnapMatch) {
+    const id = decodeURIComponent(personaSnapMatch[1]);
+    const files = store.listPersonaSnapshots(id);
+    const snapshots = files.map((file) => {
+      const card = store.readPersonaSnapshot(id, file);
+      return {
+        filename: file,
+        version: card?.version ?? 0,
+        updatedAt: card?.updatedAt ?? "",
+        updatedByDevice: card?.updatedByDevice ?? "",
+        preview: (card?.anchorSummary || card?.systemPrompt || "").slice(0, 140)
+      };
+    });
+    return sendJson(res, 200, { ok: true, snapshots });
+  }
+
+  const personaRestoreMatch = pathname.match(/^\/api\/personas\/([^/]+)\/restore$/);
+  if (method === "POST" && personaRestoreMatch) {
+    const id = decodeURIComponent(personaRestoreMatch[1]);
+    const body = await readJsonBody<{ snapshot: string }>(req);
+    const persona = store.restorePersonaSnapshot(id, body.snapshot);
+    return sendJson(res, 200, { ok: true, persona });
+  }
+
+  const personaDelMatch = pathname.match(/^\/api\/personas\/([^/]+)$/);
+  if (method === "DELETE" && personaDelMatch) {
+    const id = decodeURIComponent(personaDelMatch[1]);
+    const deleted = store.deletePersona(id);
+    return sendJson(res, 200, { ok: true, persona: deleted });
+  }
+
+  // ---- Memories ----
+  if (method === "GET" && pathname === "/api/memories") {
+    const personaId = url.searchParams.get("personaId") || undefined;
+    const layer = (url.searchParams.get("layer") || undefined) as MemoryLayer | undefined;
+    const source = (url.searchParams.get("source") || undefined) as MemorySource | undefined;
+    const includeArchived = url.searchParams.get("includeArchived") === "true";
+    const q = (url.searchParams.get("q") || "").trim();
+    let memories = q
+      ? store.searchMemories({ query: q, personaId, layer, limit: 80 })
+      : store.listMemories({ personaId, layer, source, includeArchived, limit: 200 });
+    if (q && source) {
+      memories = memories.filter((m) => (m.source ?? "user") === source);
+    }
+    return sendJson(res, 200, { ok: true, memories });
+  }
+
+  if (method === "POST" && pathname === "/api/memories") {
+    const body = await readJsonBody<{
+      id?: string;
+      personaId?: string;
+      layer: MemoryLayer;
+      topic?: string;
+      title: string;
+      content: string;
+      tags?: string[];
+      linkedAssetIds?: string[];
+      importance?: number;
+      source?: MemorySource;
+      mood?: string;
+    }>(req);
+    const personaId = body.personaId || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    if (!body.title || !body.content) return sendError(res, 400, "title and content are required.");
+    const memory = store.upsertMemory({ ...body, personaId });
+    return sendJson(res, 200, { ok: true, memory });
+  }
+
+  const memArchiveMatch = pathname.match(/^\/api\/memories\/([^/]+)\/archive$/);
+  if (method === "POST" && memArchiveMatch) {
+    const id = decodeURIComponent(memArchiveMatch[1]);
+    const body = await readJsonBody<{ archived?: boolean }>(req);
+    const memory = store.archiveMemory(id, body.archived ?? true);
+    return sendJson(res, 200, { ok: true, memory });
+  }
+
+  // ---- Handoffs ----
+  if (method === "GET" && pathname === "/api/handoff") {
+    const personaId = url.searchParams.get("personaId") || store.getConfig().activePersonaId;
+    if (!personaId) return sendJson(res, 200, { ok: true, handoff: null });
+    return sendJson(res, 200, { ok: true, handoff: store.getLatestHandoff(personaId) });
+  }
+
+  if (method === "POST" && pathname === "/api/handoff") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      summary: string;
+      nextSteps?: string[];
+      linkedAssetIds?: string[];
+    }>(req);
+    const personaId = body.personaId || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    if (!body.summary?.trim()) return sendError(res, 400, "summary is required.");
+    const handoff = store.saveHandoff({
+      personaId,
+      summary: body.summary,
+      nextSteps: body.nextSteps,
+      linkedAssetIds: body.linkedAssetIds
+    });
+    return sendJson(res, 200, { ok: true, handoff });
+  }
+
+  // ---- Assets & Thumbnails ----
+  if (method === "GET" && pathname === "/api/assets") {
+    const personaId = url.searchParams.get("personaId") || undefined;
+    const includeArchived = url.searchParams.get("includeArchived") === "true";
+    const q = (url.searchParams.get("q") || "").trim();
+    const list = q
+      ? store.searchAssets({ query: q, personaId, limit: 80 })
+      : store.listAssets({ personaId, includeArchived, limit: 200 });
+    const assets = list.map((a) => ({
+      ...a,
+      cachedLocally: store.isBlobCached(a.sha256, a.personaId),
+      hasThumb: store.isThumbCached(a.sha256, a.personaId)
+    }));
+    return sendJson(res, 200, { ok: true, assets });
+  }
+
+  if (method === "POST" && pathname === "/api/assets/upload") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      filename: string;
+      mimeType?: string;
+      contentBase64: string;
+      thumbBase64?: string;
+      summary: string;
+      tags?: string[];
+      linkedMemoryIds?: string[];
+    }>(req);
+    const personaId = body.personaId || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    if (!body.filename || !body.contentBase64 || !body.summary) {
+      return sendError(res, 400, "filename, contentBase64, and summary are required.");
+    }
+    const buffer = Buffer.from(body.contentBase64, "base64");
+    const thumbBuffer = body.thumbBase64 ? Buffer.from(body.thumbBase64, "base64") : undefined;
+    const asset = store.saveAssetFromBuffer({
+      personaId,
+      filename: body.filename,
+      mimeType: body.mimeType,
+      buffer,
+      thumbBuffer,
+      summary: body.summary,
+      tags: body.tags,
+      linkedMemoryIds: body.linkedMemoryIds
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      asset: { ...asset, cachedLocally: true, hasThumb: store.isThumbCached(asset.sha256, asset.personaId) }
+    });
+  }
+
+  const assetThumbMatch = pathname.match(/^\/api\/assets\/([^/]+)\/thumb$/);
+  if (assetThumbMatch) {
+    const id = decodeURIComponent(assetThumbMatch[1]);
+    const asset = store.getAsset(id);
+    if (!asset) return sendError(res, 404, "Asset not found.");
+
+    if (method === "POST") {
+      const body = await readJsonBody<{ thumbBase64: string }>(req);
+      if (!body.thumbBase64) return sendError(res, 400, "thumbBase64 is required.");
+      store.saveThumbBuffer(asset.sha256, Buffer.from(body.thumbBase64, "base64"), asset.personaId);
+      return sendJson(res, 200, { ok: true, hasThumb: true });
+    }
+
+    if (method === "GET") {
+      // 1. Local thumbnail cache
+      if (store.isThumbCached(asset.sha256, asset.personaId)) {
+        const buf = fs.readFileSync(store.getThumbPath(asset.sha256, asset.personaId));
+        res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "private, max-age=86400" });
+        res.end(buf);
+        return;
+      }
+      // 2. Try lightweight thumbnail from S3 (never downloads full original blob!)
+      if (store.getConfig().s3) {
+        try {
+          const fetched = await CloudSyncEngine.fromStore(store).fetchAssetThumb(id);
+          if (fetched && fs.existsSync(fetched.localPath)) {
+            const buf = fs.readFileSync(fetched.localPath);
+            res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "private, max-age=86400" });
+            res.end(buf);
+            return;
+          }
+        } catch {
+          // Fall through
+        }
+      }
+      // 3. Fallback to local original blob ONLY if already cached on disk
+      if (store.isBlobCached(asset.sha256, asset.personaId)) {
+        const buf = fs.readFileSync(store.getBlobPath(asset.sha256, asset.personaId));
+        res.writeHead(200, {
+          "Content-Type": asset.mimeType || "application/octet-stream",
+          "Cache-Control": "private, max-age=3600"
+        });
+        res.end(buf);
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Thumbnail not available yet");
+      return;
+    }
+  }
+
+  const assetUpdateMatch = pathname.match(/^\/api\/assets\/([^/]+)\/update$/);
+  if (method === "POST" && assetUpdateMatch) {
+    const id = decodeURIComponent(assetUpdateMatch[1]);
+    const body = await readJsonBody<{ summary?: string; tags?: string[]; linkedMemoryIds?: string[] }>(req);
+    const asset = store.updateAsset(id, body);
+    return sendJson(res, 200, {
+      ok: true,
+      asset: {
+        ...asset,
+        cachedLocally: store.isBlobCached(asset.sha256, asset.personaId),
+        hasThumb: store.isThumbCached(asset.sha256, asset.personaId)
+      }
+    });
+  }
+
+  const assetFetchMatch = pathname.match(/^\/api\/assets\/([^/]+)\/fetch$/);
+  if (method === "POST" && assetFetchMatch) {
+    const id = decodeURIComponent(assetFetchMatch[1]);
+    const asset = store.getAsset(id);
+    if (!asset) return sendError(res, 404, "Asset not found.");
+    let downloaded = false;
+    if (!store.isBlobCached(asset.sha256, asset.personaId)) {
+      const resFetch = await CloudSyncEngine.fromStore(store).fetchAssetBlob(id);
+      downloaded = resFetch.downloaded;
+    }
+    const exportedPath = store.exportAssetToPath(id);
+    return sendJson(res, 200, { ok: true, downloaded, exportedPath });
+  }
+
+  const assetDownloadMatch = pathname.match(/^\/api\/assets\/([^/]+)\/download$/);
+  if (method === "GET" && assetDownloadMatch) {
+    const id = decodeURIComponent(assetDownloadMatch[1]);
+    const asset = store.getAsset(id);
+    if (!asset) return sendError(res, 404, "Asset not found.");
+    if (!store.isBlobCached(asset.sha256, asset.personaId)) {
+      await CloudSyncEngine.fromStore(store).fetchAssetBlob(id);
+    }
+    const blobPath = store.getBlobPath(asset.sha256, asset.personaId);
+    const buf = fs.readFileSync(blobPath);
+    res.writeHead(200, {
+      "Content-Type": asset.mimeType || "application/octet-stream",
+      "Content-Disposition": `inline; filename="${encodeURIComponent(asset.filename)}"`,
+      "Cache-Control": "private, max-age=86400"
+    });
+    res.end(buf);
+    return;
+  }
+
+  const assetArchiveMatch = pathname.match(/^\/api\/assets\/([^/]+)\/archive$/);
+  if (method === "POST" && assetArchiveMatch) {
+    const id = decodeURIComponent(assetArchiveMatch[1]);
+    const body = await readJsonBody<{ archived?: boolean }>(req);
+    const asset = store.archiveAsset(id, body.archived ?? true);
+    return sendJson(res, 200, { ok: true, asset });
+  }
+
+  // ---- S3 Config, Sync & Pairing ----
+  if (method === "POST" && pathname === "/api/s3/config") {
+    const body = await readJsonBody<{
+      endpoint: string;
+      region?: string;
+      bucket: string;
+      prefix?: string;
+      accessKeyId?: string;
+      secretAccessKey?: string;
+      forcePathStyle?: boolean;
+      deviceName?: string;
+      autoSyncOnStart?: boolean;
+      autoSyncIntervalMinutes?: number;
+    }>(req);
+
+    const prev = store.getConfig();
+    const s3: S3Config = {
+      endpoint: body.endpoint,
+      region: body.region || "auto",
+      bucket: body.bucket,
+      prefix: body.prefix || "cloud-soul",
+      accessKeyId: body.accessKeyId?.trim() || prev.s3?.accessKeyId || "",
+      secretAccessKey: body.secretAccessKey?.trim() || prev.s3?.secretAccessKey || "",
+      forcePathStyle: Boolean(body.forcePathStyle)
+    };
+    if (!s3.endpoint || !s3.bucket || !s3.accessKeyId || !s3.secretAccessKey) {
+      return sendError(res, 400, "endpoint, bucket, accessKeyId, and secretAccessKey are required.");
+    }
+    store.updateConfig({
+      s3,
+      deviceName: body.deviceName?.trim() || prev.deviceName,
+      autoSyncOnStart: body.autoSyncOnStart ?? prev.autoSyncOnStart,
+      autoSyncIntervalMinutes: body.autoSyncIntervalMinutes ?? prev.autoSyncIntervalMinutes
+    });
+    scheduleBackgroundAutoSync();
+    return sendJson(res, 200, { ok: true, status: getRedactedStatus() });
+  }
+
+  if (method === "POST" && pathname === "/api/s3/test") {
+    const result = await CloudSyncEngine.fromStore(store).testConnection();
+    return sendJson(res, 200, { ok: result.ok, result });
+  }
+
+  if (method === "POST" && pathname === "/api/sync") {
+    const report = await runSerializedSync();
+    return sendJson(res, 200, { ok: true, report, status: getRedactedStatus() });
+  }
+
+  if (method === "POST" && pathname === "/api/pairing/export") {
+    const pairingCode = store.exportPairingCode();
+    return sendJson(res, 200, { ok: true, pairingCode });
+  }
+
+  if (method === "POST" && pathname === "/api/pairing/import") {
+    const body = await readJsonBody<{ pairingCode: string; syncNow?: boolean }>(req);
+    if (!body.pairingCode) return sendError(res, 400, "pairingCode is required.");
+    store.importPairingCode(body.pairingCode);
+    scheduleBackgroundAutoSync();
+    const report = body.syncNow !== false ? await runSerializedSync() : null;
+    return sendJson(res, 200, { ok: true, report, status: getRedactedStatus() });
+  }
+
+  return sendError(res, 404, `Not found: ${method} ${pathname}`);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+
+  if (url.pathname.startsWith("/api/")) {
+    handleApi(req, res, url).catch((err) => sendError(res, 500, err));
+    return;
+  }
+
+  const staticEntry = STATIC_FILES[url.pathname];
+  if (staticEntry) {
+    if (!fs.existsSync(staticEntry.filePath)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("CloudSoul console asset not found.");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": staticEntry.contentType,
+      "Cache-Control": "no-store"
+    });
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      const html = fs.readFileSync(staticEntry.filePath, "utf8");
+      const tokenScript = `<script>window.__CS_TOKEN__ = ${JSON.stringify(UI_TOKEN)};</script>`;
+      const injected = html.includes("</head>")
+        ? html.replace("</head>", `  ${tokenScript}\n</head>`)
+        : tokenScript + html;
+      res.end(injected);
+      return;
+    }
+    res.end(fs.readFileSync(staticEntry.filePath));
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not found");
+});
+
+scheduleBackgroundAutoSync();
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`[cloud-soul] Sidecar console running at http://127.0.0.1:${PORT}`);
+});
+
+// Auto-exit when dist/sidecars/console/server.js is updated on disk so Antigravity restart_policy reloads it
+const selfPath = fileURLToPath(import.meta.url);
+const bootMtimeMs = fs.existsSync(selfPath) ? fs.statSync(selfPath).mtimeMs : 0;
+if (bootMtimeMs > 0) {
+  const watchTimer = setInterval(() => {
+    try {
+      const nowMtime = fs.statSync(selfPath).mtimeMs;
+      if (nowMtime !== bootMtimeMs && !syncInFlight) {
+        console.log("[cloud-soul] Detected updated server bundle on disk; restarting sidecar...");
+        server.close(() => process.exit(1));
+        setTimeout(() => process.exit(1), 1500).unref();
+      }
+    } catch {
+      // Ignore transient disk states during copy
+    }
+  }, 2500);
+  watchTimer.unref();
+}

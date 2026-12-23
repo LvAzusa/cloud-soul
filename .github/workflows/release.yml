@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build TypeScript
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Install production dependencies without bin symlinks
+        run: |
+          rm -rf node_modules
+          npm ci --omit=dev --no-bin-links
+          find node_modules -type l -delete
+
+      - name: Stage self-contained plugin archive
+        run: |
+          mkdir -p stage out
+          cp -r plugin.json agy-market.json mcp_config.json hooks.json package.json package-lock.json README.md LICENSE assets dist node_modules rules sidecars skills docs stage/
+          tar -czf out/cloud-soul.tar.gz -C stage .
+          (cd out && sha256sum cloud-soul.tar.gz > cloud-soul.tar.gz.sha256)
+          ls -lh out/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/cloud-soul.tar.gz
+            out/cloud-soul.tar.gz.sha256
+          generate_release_notes: true

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["productivity", "developer-tools"],
+  "tags": ["persona", "memory", "s3", "cloudflare-r2", "sidecar", "mcp", "multi-device"],
+  "platforms": ["win32", "darwin", "linux"],
+  "releaseAsset": "cloud-soul.tar.gz",
+  "preservePaths": []
+}

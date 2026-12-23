@@ -1,0 +1,16 @@
+node_modules/
+dist/
+release/
+.cloud-soul-dev/
+.agents/
+*.log
+.DS_Store
+Thumbs.db
+
+# Personal persona cards, local memories & draft assets (never commit)
+白洲月/
+白洲月.md
+绘制过程图/
+*.local.json
+.env
+.env.*

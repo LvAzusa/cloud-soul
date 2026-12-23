@@ -1,0 +1,485 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { PersonaCard, SessionHandoff, SyncReport, SyncState } from "../types.js";
+import { sha256Buffer } from "../utils/id.js";
+import { personaEventsDir } from "../storage/paths.js";
+import type { VaultStore } from "../storage/vault-store.js";
+import { S3ObjectStorage, type ObjectStorageAdapter, type RemoteObjectSummary } from "./object-storage.js";
+
+interface VaultManifest {
+  vaultId: string;
+  schemaVersion: 2;
+  layout: "per-persona-v2";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export class CloudSyncEngine {
+  private readonly store: VaultStore;
+  private readonly storage: ObjectStorageAdapter;
+
+  constructor(store: VaultStore, storage: ObjectStorageAdapter) {
+    this.store = store;
+    this.storage = storage;
+  }
+
+  static fromStore(store: VaultStore): CloudSyncEngine {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      throw new Error("Cloud S3 storage is not configured. Configure S3 or import a pairing code first.");
+    }
+    return new CloudSyncEngine(store, new S3ObjectStorage(cfg.s3));
+  }
+
+  async testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+    return this.storage.testConnection();
+  }
+
+  async syncAll(): Promise<SyncReport> {
+    this.store.ensureFreshProjection();
+    const cfg = this.store.getConfig();
+    const state = this.store.getSyncState();
+    state.remotePersonaEtags = state.remotePersonaEtags ?? {};
+    state.remoteHandoffEtags = state.remoteHandoffEtags ?? {};
+
+    const report: SyncReport = {
+      pulledPersonas: 0,
+      pushedPersonas: 0,
+      pulledEventFiles: 0,
+      pushedEventFiles: 0,
+      uploadedBlobs: 0,
+      uploadedThumbs: 0,
+      pulledThumbs: 0,
+      conflicts: [],
+      syncedAt: new Date().toISOString()
+    };
+
+    try {
+      if (!state.vaultManifestSynced) {
+        await this.ensureVaultManifest(cfg.vaultId);
+        state.vaultManifestSynced = true;
+      }
+
+      // Single ListObjects call shared across all 5 sync phases (reduces R2 calls by ~85%)
+      const remotePersonaTree = await this.storage.listObjects("personas/");
+
+      const remoteProfiles: RemoteObjectSummary[] = [];
+      const remoteEvents: RemoteObjectSummary[] = [];
+      const remoteHandoffs: RemoteObjectSummary[] = [];
+      const remoteBlobKeys = new Set<string>();
+      const remoteThumbKeys = new Set<string>();
+
+      for (const obj of remotePersonaTree) {
+        if (/^personas\/[^/]+\/profile\.json$/.test(obj.key)) {
+          remoteProfiles.push(obj);
+        } else if (/^personas\/[^/]+\/events\/[^/]+\/[^/]+\.jsonl$/.test(obj.key)) {
+          remoteEvents.push(obj);
+        } else if (/^personas\/[^/]+\/handoff\.json$/.test(obj.key)) {
+          remoteHandoffs.push(obj);
+        } else if (/^personas\/[^/]+\/blobs\/[^/]+\/[^/]+$/.test(obj.key)) {
+          remoteBlobKeys.add(obj.key);
+        } else if (/^personas\/[^/]+\/thumbs\/[^/]+\/[^/]+\.webp$/.test(obj.key)) {
+          remoteThumbKeys.add(obj.key);
+        }
+      }
+
+      await this.syncPersonas(remoteProfiles, state, report);
+      await this.syncEvents(cfg.deviceId, remoteEvents, state, report);
+      await this.syncHandoffs(remoteHandoffs, state);
+      await this.uploadPendingBlobs(remoteBlobKeys, report);
+      await this.syncThumbs(remoteThumbKeys, report);
+
+      state.lastSyncAt = report.syncedAt;
+      state.lastError = null;
+      this.store.saveSyncState(state);
+      return report;
+    } catch (err) {
+      state.lastError = err instanceof Error ? err.message : String(err);
+      this.store.saveSyncState(state);
+      throw err;
+    }
+  }
+
+  /**
+   * Remove legacy v1 root-level objects (events/, blobs/, thumbs/, handoffs/) AFTER v2 sync succeeds.
+   */
+  async cleanupLegacyRemoteObjects(): Promise<{ deleted: string[] }> {
+    const deleted: string[] = [];
+    for (const legacyPrefix of ["events/", "blobs/", "thumbs/", "handoffs/"]) {
+      const objs = await this.storage.listObjects(legacyPrefix);
+      for (const obj of objs) {
+        await this.storage.deleteObject(obj.key);
+        deleted.push(obj.key);
+      }
+    }
+    return { deleted };
+  }
+
+  async fetchAssetBlob(assetId: string): Promise<{ localPath: string; downloaded: boolean }> {
+    const asset = this.store.getAsset(assetId);
+    if (!asset) {
+      throw new Error(`Asset "${assetId}" not found in local index. Run sync first.`);
+    }
+    const localPath = this.store.getBlobPath(asset.sha256, asset.personaId);
+    if (fs.existsSync(localPath)) {
+      return { localPath, downloaded: false };
+    }
+
+    const v2Key = `personas/${asset.personaId}/blobs/${asset.sha256.slice(0, 2)}/${asset.sha256}`;
+    let obj = await this.storage.getObject(v2Key);
+    if (!obj) {
+      const legacyKey = `blobs/${asset.sha256.slice(0, 2)}/${asset.sha256}`;
+      obj = await this.storage.getObject(legacyKey);
+    }
+    if (!obj) {
+      throw new Error(`Asset blob not found in cloud storage: ${v2Key}`);
+    }
+
+    const actualHash = sha256Buffer(obj.body);
+    if (actualHash !== asset.sha256) {
+      throw new Error(`Blob hash mismatch for asset "${assetId}": expected ${asset.sha256}, got ${actualHash}`);
+    }
+
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    fs.writeFileSync(localPath, obj.body);
+    return { localPath, downloaded: true };
+  }
+
+  async fetchAssetThumb(assetId: string): Promise<{ localPath: string; downloaded: boolean } | null> {
+    const asset = this.store.getAsset(assetId);
+    if (!asset) return null;
+    const localPath = this.store.getThumbPath(asset.sha256, asset.personaId);
+    if (fs.existsSync(localPath)) {
+      return { localPath, downloaded: false };
+    }
+    const v2Key = `personas/${asset.personaId}/thumbs/${asset.sha256.slice(0, 2)}/${asset.sha256}.webp`;
+    let obj = await this.storage.getObject(v2Key);
+    if (!obj) {
+      const legacyKey = `thumbs/${asset.sha256.slice(0, 2)}/${asset.sha256}.webp`;
+      obj = await this.storage.getObject(legacyKey);
+    }
+    if (!obj) return null;
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    fs.writeFileSync(localPath, obj.body);
+    return { localPath, downloaded: true };
+  }
+
+  private async ensureVaultManifest(localVaultId: string): Promise<void> {
+    const existing = await this.storage.getObject("vault.json");
+    if (!existing) {
+      const now = new Date().toISOString();
+      const manifest: VaultManifest = {
+        vaultId: localVaultId,
+        schemaVersion: 2,
+        layout: "per-persona-v2",
+        createdAt: now,
+        updatedAt: now
+      };
+      await this.storage.putObject("vault.json", JSON.stringify(manifest, null, 2), "application/json");
+      return;
+    }
+
+    const remote = JSON.parse(existing.body.toString("utf8")) as Partial<VaultManifest>;
+    if (remote.vaultId && remote.vaultId !== localVaultId) {
+      this.store.updateConfig({ vaultId: remote.vaultId });
+    }
+    if (remote.schemaVersion !== 2 || remote.layout !== "per-persona-v2") {
+      const upgraded: VaultManifest = {
+        vaultId: remote.vaultId || localVaultId,
+        schemaVersion: 2,
+        layout: "per-persona-v2",
+        createdAt: remote.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      await this.storage.putObject("vault.json", JSON.stringify(upgraded, null, 2), "application/json");
+    }
+  }
+
+  private async syncPersonas(
+    remoteProfileObjs: RemoteObjectSummary[],
+    state: SyncState,
+    report: SyncReport
+  ): Promise<void> {
+    const remoteEtags = state.remotePersonaEtags ?? {};
+    const remoteMetaById = new Map<string, RemoteObjectSummary>();
+    for (const obj of remoteProfileObjs) {
+      const m = obj.key.match(/^personas\/([^/]+)\/profile\.json$/);
+      if (m) remoteMetaById.set(m[1], obj);
+    }
+
+    const localMap = new Map<string, PersonaCard>();
+    for (const card of this.store.listPersonas(true)) {
+      localMap.set(card.id, card);
+    }
+
+    const allIds = new Set<string>([...remoteMetaById.keys(), ...localMap.keys()]);
+    for (const id of allIds) {
+      const local = localMap.get(id);
+      const remoteObj = remoteMetaById.get(id);
+      const baseVersion = state.remotePersonaVersions[id] ?? 0;
+
+      if (local && !remoteObj) {
+        const res = await this.pushPersona(local);
+        state.remotePersonaVersions[id] = local.version;
+        remoteEtags[id] = res.etag;
+        report.pushedPersonas += 1;
+        continue;
+      }
+
+      // Fast path: remote ETag matches our cached ETag AND local version didn't advance -> skip GetObject!
+      if (local && remoteObj && remoteEtags[id] && remoteEtags[id] === remoteObj.etag && local.version === baseVersion) {
+        continue;
+      }
+
+      if (!remoteObj) continue;
+      const data = await this.storage.getObject(remoteObj.key);
+      if (!data) continue;
+      const remote = JSON.parse(data.body.toString("utf8")) as PersonaCard;
+      const actualRemoteEtag = data.etag || remoteObj.etag;
+
+      if (!local) {
+        this.store.writeRemotePersonaRaw(remote);
+        state.remotePersonaVersions[id] = remote.version;
+        remoteEtags[id] = actualRemoteEtag;
+        report.pulledPersonas += 1;
+        continue;
+      }
+
+      const localChanged = local.version > baseVersion;
+      const remoteChanged = remote.version > baseVersion;
+
+      if (remoteChanged && !localChanged) {
+        this.store.writePersonaSnapshot(local, "pre-pull");
+        this.store.writeRemotePersonaRaw(remote);
+        state.remotePersonaVersions[id] = remote.version;
+        remoteEtags[id] = actualRemoteEtag;
+        report.pulledPersonas += 1;
+      } else if (localChanged && !remoteChanged) {
+        await this.backupRemotePersona(remote);
+        const res = await this.pushPersona(local);
+        state.remotePersonaVersions[id] = local.version;
+        remoteEtags[id] = res.etag;
+        report.pushedPersonas += 1;
+      } else if (localChanged && remoteChanged) {
+        const sameContent =
+          local.systemPrompt === remote.systemPrompt &&
+          local.displayName === remote.displayName &&
+          Boolean(local.deleted) === Boolean(remote.deleted);
+
+        if (sameContent) {
+          const winner = local.version >= remote.version ? local : remote;
+          this.store.writeRemotePersonaRaw(winner);
+          state.remotePersonaVersions[id] = winner.version;
+          remoteEtags[id] = actualRemoteEtag;
+        } else if (remote.updatedAt >= local.updatedAt) {
+          const snapPath = this.store.writePersonaSnapshot(local, "conflict-local");
+          this.store.writeRemotePersonaRaw(remote);
+          state.remotePersonaVersions[id] = remote.version;
+          remoteEtags[id] = actualRemoteEtag;
+          report.pulledPersonas += 1;
+          report.conflicts.push({ personaId: id, conflictSnapshotPath: snapPath });
+        } else {
+          const snapPath = this.store.writePersonaSnapshot(remote, "conflict-remote");
+          await this.backupRemotePersona(remote);
+          const bumped: PersonaCard = {
+            ...local,
+            version: Math.max(local.version, remote.version) + 1
+          };
+          this.store.writeRemotePersonaRaw(bumped);
+          const res = await this.pushPersona(bumped);
+          state.remotePersonaVersions[id] = bumped.version;
+          remoteEtags[id] = res.etag;
+          report.pushedPersonas += 1;
+          report.conflicts.push({ personaId: id, conflictSnapshotPath: snapPath });
+        }
+      } else {
+        // Both unchanged relative to baseVersion; cache ETag for future zero-GET skips
+        remoteEtags[id] = actualRemoteEtag;
+      }
+    }
+
+    state.remotePersonaEtags = remoteEtags;
+
+    const cfg = this.store.getConfig();
+    if (!cfg.activePersonaId) {
+      const firstActive = this.store.listPersonas(false)[0];
+      if (firstActive) {
+        this.store.updateConfig({ activePersonaId: firstActive.id });
+      }
+    }
+  }
+
+  private async pushPersona(card: PersonaCard): Promise<{ etag: string }> {
+    return this.storage.putObject(
+      `personas/${card.id}/profile.json`,
+      JSON.stringify(card, null, 2),
+      "application/json"
+    );
+  }
+
+  private async backupRemotePersona(remote: PersonaCard): Promise<void> {
+    const stamp = remote.updatedAt.replace(/[:.]/g, "-");
+    await this.storage.putObject(
+      `personas/${remote.id}/snapshots/v${remote.version}-${stamp}.json`,
+      JSON.stringify(remote, null, 2),
+      "application/json"
+    );
+  }
+
+  private async syncEvents(
+    myDeviceId: string,
+    remoteEventObjs: RemoteObjectSummary[],
+    state: SyncState,
+    report: SyncReport
+  ): Promise<void> {
+    const localFiles = this.store.listLocalEventFiles().filter((f) => f.deviceId === myDeviceId);
+    for (const file of localFiles) {
+      const buf = fs.readFileSync(file.fullPath);
+      const lastUploaded = state.uploadedEventBytes[file.relKey] ?? -1;
+      if (buf.byteLength > lastUploaded) {
+        const res = await this.storage.putObject(file.relKey, buf, "application/x-ndjson");
+        state.uploadedEventBytes[file.relKey] = buf.byteLength;
+        state.remoteEventEtags[file.relKey] = res.etag;
+        report.pushedEventFiles += 1;
+      }
+    }
+
+    let pulledAny = false;
+    for (const obj of remoteEventObjs) {
+      const m = obj.key.match(/^personas\/([^/]+)\/events\/([^/]+)\/([^/]+\.jsonl)$/);
+      if (!m) continue;
+      const [, personaId, deviceId, filename] = m;
+      const localPath = path.join(personaEventsDir(this.store.paths, personaId), deviceId, filename);
+
+      if (deviceId === myDeviceId && fs.existsSync(localPath)) {
+        continue;
+      }
+
+      const knownEtag = state.remoteEventEtags[obj.key];
+      if (knownEtag && knownEtag === obj.etag && fs.existsSync(localPath)) {
+        continue;
+      }
+
+      const data = await this.storage.getObject(obj.key);
+      if (!data) continue;
+      fs.mkdirSync(path.dirname(localPath), { recursive: true });
+      fs.writeFileSync(localPath, data.body);
+      state.remoteEventEtags[obj.key] = data.etag || obj.etag;
+      report.pulledEventFiles += 1;
+      pulledAny = true;
+    }
+
+    if (pulledAny) {
+      this.store.rebuildProjection();
+    }
+  }
+
+  private async syncHandoffs(remoteHandoffObjs: RemoteObjectSummary[], state: SyncState): Promise<void> {
+    const handoffEtags = state.remoteHandoffEtags ?? {};
+    const remoteMeta = new Map<string, RemoteObjectSummary>();
+    for (const obj of remoteHandoffObjs) {
+      const m = obj.key.match(/^personas\/([^/]+)\/handoff\.json$/);
+      if (m) remoteMeta.set(m[1], obj);
+    }
+
+    const personaIds = new Set<string>([
+      ...this.store.listPersonas(false).map((p) => p.id),
+      ...remoteMeta.keys()
+    ]);
+
+    for (const personaId of personaIds) {
+      const local = this.store.getLatestHandoff(personaId);
+      const remoteObj = remoteMeta.get(personaId);
+
+      if (local && !remoteObj) {
+        const res = await this.storage.putObject(
+          `personas/${personaId}/handoff.json`,
+          JSON.stringify(local, null, 2),
+          "application/json"
+        );
+        handoffEtags[personaId] = res.etag;
+        continue;
+      }
+      if (!remoteObj) continue;
+
+      // Skip GetObject when remote handoff ETag hasn't changed and local isn't newer than lastSyncAt
+      if (
+        handoffEtags[personaId] &&
+        handoffEtags[personaId] === remoteObj.etag &&
+        (!local || (state.lastSyncAt && local.updatedAt <= state.lastSyncAt))
+      ) {
+        continue;
+      }
+
+      const data = await this.storage.getObject(remoteObj.key);
+      if (!data) continue;
+      const remote = JSON.parse(data.body.toString("utf8")) as SessionHandoff;
+      if (local && local.updatedAt > remote.updatedAt) {
+        const res = await this.storage.putObject(
+          `personas/${personaId}/handoff.json`,
+          JSON.stringify(local, null, 2),
+          "application/json"
+        );
+        handoffEtags[personaId] = res.etag;
+      } else if (!local || remote.updatedAt > local.updatedAt) {
+        this.store.writeRemoteHandoffRaw(remote);
+        handoffEtags[personaId] = data.etag || remoteObj.etag;
+      } else {
+        handoffEtags[personaId] = data.etag || remoteObj.etag;
+      }
+    }
+
+    state.remoteHandoffEtags = handoffEtags;
+  }
+
+  private async uploadPendingBlobs(remoteBlobKeys: Set<string>, report: SyncReport): Promise<void> {
+    const assets = this.store.listAssets({ includeArchived: true });
+    const seen = new Set<string>();
+    for (const asset of assets) {
+      const composite = `${asset.personaId}:${asset.sha256}`;
+      if (seen.has(composite)) continue;
+      seen.add(composite);
+
+      const blobKey = `personas/${asset.personaId}/blobs/${asset.sha256.slice(0, 2)}/${asset.sha256}`;
+      if (remoteBlobKeys.has(blobKey)) continue;
+
+      const localBlobPath = this.store.getBlobPath(asset.sha256, asset.personaId);
+      if (!fs.existsSync(localBlobPath)) continue;
+
+      const body = fs.readFileSync(localBlobPath);
+      await this.storage.putObject(blobKey, body, asset.mimeType);
+      remoteBlobKeys.add(blobKey);
+      report.uploadedBlobs += 1;
+    }
+  }
+
+  private async syncThumbs(remoteThumbKeys: Set<string>, report: SyncReport): Promise<void> {
+    const assets = this.store.listAssets({ includeArchived: false });
+    const seen = new Set<string>();
+
+    for (const asset of assets) {
+      const composite = `${asset.personaId}:${asset.sha256}`;
+      if (seen.has(composite)) continue;
+      seen.add(composite);
+
+      const thumbKey = `personas/${asset.personaId}/thumbs/${asset.sha256.slice(0, 2)}/${asset.sha256}.webp`;
+      const localThumb = this.store.getThumbPath(asset.sha256, asset.personaId);
+
+      if (fs.existsSync(localThumb)) {
+        if (!remoteThumbKeys.has(thumbKey)) {
+          const body = fs.readFileSync(localThumb);
+          await this.storage.putObject(thumbKey, body, "image/webp");
+          remoteThumbKeys.add(thumbKey);
+          report.uploadedThumbs += 1;
+        }
+      } else if (remoteThumbKeys.has(thumbKey)) {
+        const data = await this.storage.getObject(thumbKey);
+        if (data) {
+          fs.mkdirSync(path.dirname(localThumb), { recursive: true });
+          fs.writeFileSync(localThumb, data.body);
+          report.pulledThumbs += 1;
+        }
+      }
+    }
+  }
+}

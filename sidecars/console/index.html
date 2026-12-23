@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloudSoul 控制台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="wallpaperLayer" class="wallpaper-layer"></div>
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-logo" src="./logo.svg" alt="CloudSoul" />
+      <div class="brand-text">
+        <div class="brand-title">
+          <span>CloudSoul</span>
+          <span id="syncDot" class="status-dot" title="同步状态"></span>
+        </div>
+        <div id="brandSub" class="brand-sub">正在连接本地 Vault...</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btnContextTop" class="btn-secondary btn-icon" title="预览新对话注入上下文">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+      <button id="btnThemeStudio" class="btn-secondary btn-icon" title="外观与主题工作室（6 套预设 + 自定义属性）">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c2.76 0 5-2.24 5-5 0-4.42-4.03-8-9-8Z"/></svg>
+      </button>
+      <button id="btnQuickMode" class="btn-secondary btn-icon" title="快速切换暗色 / 亮色主题">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <button id="btnSyncTop" class="btn-primary btn-sm" title="与云端对象存储执行双向同步">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        <span>同步</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="tabs-wrap">
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="personas">人设 <span id="cntPersonas" class="tab-count">0</span></button>
+      <button class="tab" data-tab="memories">记忆 <span id="cntMemories" class="tab-count">0</span></button>
+      <button class="tab" data-tab="assets">资源 <span id="cntAssets" class="tab-count">0</span></button>
+      <button class="tab" data-tab="cloud">云端</button>
+    </nav>
+  </div>
+
+  <main>
+    <!-- 1. Personas Tab -->
+    <section id="tab-personas" class="section active">
+      <div id="heroPersona" class="card hero-card"></div>
+
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+            <span>所有人设卡</span>
+          </strong>
+          <button id="btnOpenNewPersona" class="btn-primary btn-sm">+ 新建人设卡</button>
+        </div>
+        <div id="personaList" class="stack"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <div>
+            <strong class="title-with-ico">
+              <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg></span>
+              <span>工作区专属绑定</span>
+            </strong>
+            <div class="muted">为特定项目目录指定专属人设，或单独禁用人设注入</div>
+          </div>
+          <button id="btnAddWorkspaceBind" class="btn-secondary btn-sm">+ 绑定工作区</button>
+        </div>
+        <div id="workspaceBindList" class="stack"></div>
+      </div>
+    </section>
+
+    <!-- 2. Memories Tab -->
+    <section id="tab-memories" class="section">
+      <div class="vault-scope-bar">
+        <div class="row" style="gap:6px;flex:1;min-width:0">
+          <span class="badge topic">独立记忆库</span>
+          <select id="memVaultSelect" class="vault-scope-select"></select>
+        </div>
+        <span id="memVaultSummary" class="muted" style="font-size:11px"></span>
+      </div>
+      <div id="handoffBanner" class="handoff-banner" style="display:none"></div>
+
+      <div class="card">
+        <div class="row between">
+          <div class="search-box">
+            <span class="search-ico">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            </span>
+            <input id="mSearch" placeholder="实时全文检索记忆（支持中英文）..." />
+          </div>
+          <button id="btnToggleMemOrder" class="btn-secondary btn-sm" style="display:none" title="切换时间轴排序（最新优先 / 最早优先）">最新优先</button>
+          <button id="btnToggleMemView" class="btn-secondary btn-sm" title="切换卡片 / 回忆时间轴视图">时间轴</button>
+          <button id="btnOpenNewMemory" class="btn-primary btn-sm">+ 新增记忆</button>
+        </div>
+
+        <div class="row between">
+          <div id="mLayerChips" class="chips">
+            <button class="chip active" data-layer="">全部</button>
+            <button class="chip" data-layer="core">L0 核心</button>
+            <button class="chip" data-layer="topic">L1 主题</button>
+            <button class="chip" data-layer="journal">L2 手记</button>
+            <button id="btnFilterAutoMem" class="chip" type="button" style="display:inline-flex;align-items:center;gap:4px">
+              <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+              <span>自主回忆</span>
+            </button>
+          </div>
+          <label class="switch">
+            <input id="mShowArchived" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>显示已归档</span>
+          </label>
+        </div>
+
+        <div id="memoryList" class="stack"></div>
+      </div>
+    </section>
+
+    <!-- 3. Assets Gallery Tab -->
+    <section id="tab-assets" class="section">
+      <div class="vault-scope-bar">
+        <div class="row" style="gap:6px;flex:1;min-width:0">
+          <span class="badge journal">独立资源库</span>
+          <select id="assetVaultSelect" class="vault-scope-select"></select>
+        </div>
+        <span id="assetVaultSummary" class="muted" style="font-size:11px"></span>
+      </div>
+      <div class="card">
+        <div id="dropzone" class="dropzone">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <div><strong>拖拽文件到这里、点击选择，或直接按 Ctrl+V 粘贴图片</strong></div>
+          <div class="muted">自动 SHA-256 去重 · 自动生成 ~25KB 轻量缩略图 · 跨机省流秒开画廊</div>
+          <input id="aFileInput" type="file" multiple style="display:none" />
+        </div>
+        <div id="thumbBackfillBar" class="info-bar" style="display:none">
+          <span id="thumbBackfillText"></span>
+          <button id="btnBackfillThumbs" class="btn-primary btn-sm">一键生成并同步缩略图</button>
+        </div>
+
+        <div id="uploadQueueBox" class="stack" style="display:none">
+          <div id="uploadQueueSummary" class="muted"></div>
+          <div class="grid2">
+            <label class="field">语义摘要（单文件必填；多文件将作为统一说明前缀）
+              <input id="aUploadSummary" placeholder="例如：Gemini 新形态高清立绘" />
+            </label>
+            <label class="field">标签（逗号分隔）
+              <input id="aUploadTags" placeholder="立绘, 新衣服, 素材" />
+            </label>
+          </div>
+          <div id="uploadProgressWrap" class="progress-bar" style="display:none">
+            <div id="uploadProgressFill" class="progress-fill"></div>
+          </div>
+          <div class="row between">
+            <label class="switch">
+              <input id="aUploadAutoSync" type="checkbox" checked />
+              <span class="switch-track"></span>
+              <span>入库后立即同步上云</span>
+            </label>
+            <div class="row">
+              <button id="btnCancelUpload" class="btn-secondary btn-sm">取消</button>
+              <button id="btnConfirmUpload" class="btn-primary btn-sm">开始入库</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="search-box">
+            <span class="search-ico">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            </span>
+            <input id="aSearch" placeholder="按文件名、摘要或形态关键词搜索..." />
+          </div>
+          <button id="btnToggleAssetView" class="btn-secondary btn-icon" title="切换画廊 / 列表视图">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          </button>
+        </div>
+
+        <div id="assetTagChips" class="chips"></div>
+        <div id="assetContainer" class="asset-grid"></div>
+      </div>
+    </section>
+
+    <!-- 4. Cloud & Multi-Device Pairing Tab -->
+    <section id="tab-cloud" class="section">
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+            <span>本机与云端状态</span>
+          </strong>
+          <span id="cloudStatusBadge" class="badge">未配置</span>
+        </div>
+        <div class="grid3">
+          <div class="stat-box">
+            <span id="statCacheCount" class="stat-val">0</span>
+            <span class="stat-lbl">本地缓存资源</span>
+          </div>
+          <div class="stat-box">
+            <span id="statCacheSize" class="stat-val">0 MB</span>
+            <span class="stat-lbl">缓存占用</span>
+          </div>
+          <div class="stat-box">
+            <span id="statLastSync" class="stat-val">从未</span>
+            <span class="stat-lbl">上次同步</span>
+          </div>
+        </div>
+        <div id="deviceMeta" class="muted mono"></div>
+        <div class="grid2">
+          <label class="field">会话注入模式（Token 预算控制）
+            <select id="selContextMode">
+              <option value="compact">精简省流（推荐）</option>
+              <option value="full">完整上下文</option>
+            </select>
+            <span class="muted" style="font-size:10.5px;font-weight:400">精简模式折叠资源列表与冗长摘要，省约 30-45% Token</span>
+          </label>
+          <label class="field">后台低频自动同步间隔
+            <select id="selAutoSyncInterval">
+              <option value="0">关闭后台定时同步</option>
+              <option value="3">每 3 分钟检查增量</option>
+              <option value="5">每 5 分钟检查增量（推荐）</option>
+              <option value="15">每 15 分钟检查增量</option>
+            </select>
+          </label>
+        </div>
+        <div class="row between">
+          <span class="muted" style="font-size:11.5px">磁盘瘦身：仅清理已确认上云的本地原图，缩略图与记忆完整保留</span>
+          <button id="btnPruneCache" class="btn-secondary btn-sm">清理本地原图缓存</button>
+        </div>
+        <div class="row between">
+          <label class="switch">
+            <input id="chkAutoSyncStart" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>新会话启动时自动拉取云端增量</span>
+          </label>
+          <label class="switch">
+            <input id="chkAutoSyncWrite" type="checkbox" checked />
+            <span class="switch-track"></span>
+            <span>保存变更后自动推送</span>
+          </label>
+        </div>
+        <div id="syncFeedback" class="muted"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></span>
+            <span>S3 兼容对象存储设置</span>
+          </strong>
+          <div class="row" style="gap:4px">
+            <button class="btn-secondary btn-sm preset" data-preset="r2">R2</button>
+            <button class="btn-secondary btn-sm preset" data-preset="oss">OSS</button>
+            <button class="btn-secondary btn-sm preset" data-preset="cos">COS</button>
+            <button class="btn-secondary btn-sm preset" data-preset="minio">MinIO</button>
+          </div>
+        </div>
+        <div class="grid2">
+          <label class="field">本机设备昵称<input id="sDeviceName" placeholder="例如：主力台式机 / 笔记本" /></label>
+          <label class="field">目录前缀 Prefix<input id="sPrefix" value="cloud-soul" /></label>
+        </div>
+        <label class="field">Endpoint URL<input id="sEndpoint" placeholder="https://<ACCOUNT_ID>.r2.cloudflarestorage.com" /></label>
+        <div class="grid2">
+          <label class="field">Bucket 名称<input id="sBucket" placeholder="cloud-soul-vault" /></label>
+          <label class="field">Region<input id="sRegion" value="auto" /></label>
+        </div>
+        <div class="grid2">
+          <label class="field">Access Key ID<input id="sAccessKey" placeholder="留空保留已存密钥" /></label>
+          <label class="field">Secret Access Key<input id="sSecretKey" type="password" placeholder="留空保留已存密钥" /></label>
+        </div>
+        <label class="switch">
+          <input id="sPathStyle" type="checkbox" />
+          <span class="switch-track"></span>
+          <span>Force Path Style（仅 MinIO 等自建对象存储需要开启）</span>
+        </label>
+        <div class="row">
+          <button id="btnSaveS3" class="btn-primary">保存配置</button>
+          <button id="btnTestS3" class="btn-secondary">测试连通性</button>
+          <button id="btnSyncNow" class="btn-secondary">立即双向同步</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>
+            <span>多台电脑一键配对</span>
+          </strong>
+          <button id="btnTogglePairMask" class="btn-ghost btn-sm">显示/隐藏内容</button>
+        </div>
+        <div class="muted">① 本机生成配对码并复制 → ② 另一台电脑安装 CloudSoul → ③ 粘贴导入即可共享全部人设、记忆与资源索引。</div>
+        <textarea id="pairCode" class="mono blur-secret" placeholder="cloud-soul://pair/v1/...（含访问凭证，切勿公开分享）"></textarea>
+        <div class="row">
+          <button id="btnExportPair" class="btn-secondary">生成配对码</button>
+          <button id="btnCopyPair" class="btn-secondary">复制</button>
+          <button id="btnImportPair" class="btn-primary">导入配对码并同步</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Generic Modal -->
+  <div id="modalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div id="modalBox" class="modal">
+      <div class="modal-header">
+        <span id="modalTitle" class="modal-title"></span>
+        <button id="btnCloseModal" class="btn-ghost btn-icon" title="关闭 (Esc)">
+          <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="./theme-studio.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

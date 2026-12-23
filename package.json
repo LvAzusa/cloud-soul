@@ -1,0 +1,32 @@
+{
+  "name": "cloud-soul",
+  "version": "0.1.0",
+  "description": "Bring your AI persona, memories, and assets across every device via S3.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/LvAzusa/cloud-soul",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LvAzusa/cloud-soul.git"
+  },
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/test/*.test.js",
+    "start:mcp": "node dist/mcp-server.js",
+    "start:sidecar": "node dist/sidecars/console/server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2"
+  }
+}

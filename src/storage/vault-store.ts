@@ -1,0 +1,1465 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import type {
+  AssetRecord,
+  ContextInjectMode,
+  DevicePersonaSetting,
+  DeviceTonePreset,
+  LocalConfig,
+  MemoryItem,
+  MemoryLayer,
+  MemorySource,
+  PersonaAutoMemoryConfig,
+  PersonaCard,
+  PersonaRelationship,
+  SessionHandoff,
+  SyncState,
+  VaultEvent
+} from "../types.js";
+import { createUlid, guessMimeType, monthKey, sha256Buffer, slugifyId } from "../utils/id.js";
+import {
+  decodePairingCode,
+  encodePairingCode,
+  loadConfig,
+  loadSyncState,
+  resolveEffectivePersonaId,
+  saveConfig,
+  saveSyncState
+} from "./config.js";
+import { LocalSearchIndex } from "./index-db.js";
+import {
+  blobLocalPath,
+  getVaultPaths,
+  normalizeWorkspacePath,
+  personaEventsDir,
+  personaHandoffPath,
+  thumbLocalPath,
+  type VaultPaths
+} from "./paths.js";
+
+function readJsonIfExists<T>(filePath: string): T | null {
+  if (!fs.existsSync(filePath)) return null;
+  return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+export class VaultStore {
+  readonly paths: VaultPaths;
+  private readonly index: LocalSearchIndex;
+  private memoriesMap = new Map<string, MemoryItem>();
+  private assetsMap = new Map<string, AssetRecord>();
+  private eventsFingerprint = "";
+
+  constructor(dataDir?: string) {
+    this.paths = getVaultPaths(dataDir);
+    this.index = new LocalSearchIndex(this.paths.indexDbPath);
+    this.migrateLegacyLocalLayout();
+    this.rebuildProjection();
+  }
+
+  /**
+   * Seamlessly migrate legacy v1 global directories (vault/events, vault/handoffs, blobs, thumbs)
+   * into v2 strictly per-persona directories (vault/personas/<personaId>/{events,handoff.json,blobs,thumbs}).
+   */
+  private migrateLegacyLocalLayout(): void {
+    // 1. Migrate legacy vault/events/<deviceId>/<YYYY-MM>.jsonl -> vault/personas/<personaId>/events/<deviceId>/<YYYY-MM>.jsonl
+    if (fs.existsSync(this.paths.legacyEventsDir)) {
+      const devDirs = fs
+        .readdirSync(this.paths.legacyEventsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory());
+      for (const devDir of devDirs) {
+        const dirPath = path.join(this.paths.legacyEventsDir, devDir.name);
+        const files = fs.readdirSync(dirPath).filter((f) => f.endsWith(".jsonl"));
+        for (const filename of files) {
+          const full = path.join(dirPath, filename);
+          const content = fs.readFileSync(full, "utf8");
+          const grouped = new Map<string, string[]>();
+          for (const line of content.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              const ev = JSON.parse(trimmed) as VaultEvent;
+              if (!ev.personaId) continue;
+              const arr = grouped.get(ev.personaId) ?? [];
+              arr.push(trimmed);
+              grouped.set(ev.personaId, arr);
+            } catch {
+              // Skip malformed line
+            }
+          }
+          for (const [personaId, lines] of grouped.entries()) {
+            const targetDir = path.join(personaEventsDir(this.paths, personaId), devDir.name);
+            fs.mkdirSync(targetDir, { recursive: true });
+            const targetPath = path.join(targetDir, filename);
+            const existingIds = new Set<string>();
+            if (fs.existsSync(targetPath)) {
+              for (const l of fs.readFileSync(targetPath, "utf8").split(/\r?\n/)) {
+                if (!l.trim()) continue;
+                try {
+                  existingIds.add((JSON.parse(l) as VaultEvent).id);
+                } catch {
+                  // Ignore
+                }
+              }
+            }
+            const toAppend = lines.filter((l) => {
+              try {
+                return !existingIds.has((JSON.parse(l) as VaultEvent).id);
+              } catch {
+                return false;
+              }
+            });
+            if (toAppend.length > 0) {
+              fs.appendFileSync(targetPath, toAppend.join("\n") + "\n", "utf8");
+            }
+          }
+          fs.rmSync(full, { force: true });
+        }
+        try {
+          if (fs.readdirSync(dirPath).length === 0) fs.rmdirSync(dirPath);
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        if (fs.readdirSync(this.paths.legacyEventsDir).length === 0) fs.rmdirSync(this.paths.legacyEventsDir);
+      } catch {
+        // Ignore
+      }
+    }
+
+    // 2. Migrate legacy vault/handoffs/<personaId>.json -> vault/personas/<personaId>/handoff.json
+    if (fs.existsSync(this.paths.legacyHandoffsDir)) {
+      for (const file of fs.readdirSync(this.paths.legacyHandoffsDir).filter((f) => f.endsWith(".json"))) {
+        const personaId = file.slice(0, -5);
+        const src = path.join(this.paths.legacyHandoffsDir, file);
+        const dst = personaHandoffPath(this.paths, personaId);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        if (!fs.existsSync(dst)) {
+          fs.copyFileSync(src, dst);
+        }
+        fs.rmSync(src, { force: true });
+      }
+      try {
+        if (fs.readdirSync(this.paths.legacyHandoffsDir).length === 0) fs.rmdirSync(this.paths.legacyHandoffsDir);
+      } catch {
+        // Ignore
+      }
+    }
+
+    // 3. Migrate legacy blobs/ and thumbs/ into each owning persona's directory based on asset events
+    const hasLegacyBlobs = fs.existsSync(this.paths.legacyBlobsDir);
+    const hasLegacyThumbs = fs.existsSync(this.paths.legacyThumbsDir);
+    if (hasLegacyBlobs || hasLegacyThumbs) {
+      const owners = new Map<string, Set<string>>(); // sha256 -> Set<personaId>
+      for (const file of this.listLocalEventFiles()) {
+        const text = fs.readFileSync(file.fullPath, "utf8");
+        for (const line of text.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line) as VaultEvent<AssetRecord>;
+            if (ev.op === "asset.register" && ev.payload?.sha256 && ev.personaId) {
+              const set = owners.get(ev.payload.sha256) ?? new Set<string>();
+              set.add(ev.personaId);
+              owners.set(ev.payload.sha256, set);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      for (const [sha256, personaIds] of owners.entries()) {
+        const shard = sha256.slice(0, 2);
+        const oldBlob = path.join(this.paths.legacyBlobsDir, shard, sha256);
+        if (fs.existsSync(oldBlob)) {
+          for (const pid of personaIds) {
+            const newBlob = blobLocalPath(this.paths, pid, sha256);
+            if (!fs.existsSync(newBlob)) fs.copyFileSync(oldBlob, newBlob);
+          }
+          fs.rmSync(oldBlob, { force: true });
+        }
+        const oldThumb = path.join(this.paths.legacyThumbsDir, shard, `${sha256}.webp`);
+        if (fs.existsSync(oldThumb)) {
+          for (const pid of personaIds) {
+            const newThumb = thumbLocalPath(this.paths, pid, sha256);
+            if (!fs.existsSync(newThumb)) fs.copyFileSync(oldThumb, newThumb);
+          }
+          fs.rmSync(oldThumb, { force: true });
+        }
+      }
+    }
+  }
+
+  close(): void {
+    this.index.close();
+  }
+
+  // ---- Config & Pairing ----
+
+  getConfig(): LocalConfig {
+    return loadConfig(this.paths);
+  }
+
+  updateConfig(patch: Partial<LocalConfig>): LocalConfig {
+    const current = this.getConfig();
+    const next: LocalConfig = {
+      ...current,
+      ...patch,
+      workspaceBindings: patch.workspaceBindings ?? current.workspaceBindings,
+      devicePersonaSettings: patch.devicePersonaSettings ?? current.devicePersonaSettings ?? {},
+      s3: patch.s3 !== undefined ? patch.s3 : current.s3
+    };
+    saveConfig(this.paths, next);
+    return next;
+  }
+
+  getDevicePersonaSetting(personaId: string): DevicePersonaSetting | null {
+    const cfg = this.getConfig();
+    return cfg.devicePersonaSettings?.[personaId] ?? null;
+  }
+
+  setDevicePersonaSetting(
+    personaId: string,
+    input: {
+      tonePreset: DeviceTonePreset;
+      customTone?: string;
+      addressOverride?: string;
+    }
+  ): DevicePersonaSetting {
+    const cfg = this.getConfig();
+    const nextSetting: DevicePersonaSetting = {
+      tonePreset: input.tonePreset || "default",
+      customTone: input.customTone?.trim() || undefined,
+      addressOverride: input.addressOverride?.trim() || undefined,
+      updatedAt: new Date().toISOString()
+    };
+    const map = { ...(cfg.devicePersonaSettings ?? {}) };
+    if (nextSetting.tonePreset === "default" && !nextSetting.customTone && !nextSetting.addressOverride) {
+      delete map[personaId];
+    } else {
+      map[personaId] = nextSetting;
+    }
+    this.updateConfig({ devicePersonaSettings: map });
+    return nextSetting;
+  }
+
+  getSyncState(): SyncState {
+    return loadSyncState(this.paths);
+  }
+
+  saveSyncState(state: SyncState): void {
+    saveSyncState(this.paths, state);
+  }
+
+  exportPairingCode(): string {
+    return encodePairingCode(this.getConfig());
+  }
+
+  importPairingCode(code: string): LocalConfig {
+    const bundle = decodePairingCode(code);
+    return this.updateConfig({
+      vaultId: bundle.vaultId,
+      activePersonaId: bundle.activePersonaId,
+      s3: bundle.s3
+    });
+  }
+
+  setActivePersona(personaId: string | null): LocalConfig {
+    if (personaId && !this.getPersona(personaId)) {
+      throw new Error(`Persona "${personaId}" does not exist.`);
+    }
+    return this.updateConfig({ activePersonaId: personaId });
+  }
+
+  bindWorkspacePersona(workspacePath: string, personaId: string | null): LocalConfig {
+    if (personaId && !this.getPersona(personaId)) {
+      throw new Error(`Persona "${personaId}" does not exist.`);
+    }
+    const cfg = this.getConfig();
+    const key = normalizeWorkspacePath(workspacePath);
+    const bindings = { ...cfg.workspaceBindings, [key]: personaId };
+    return this.updateConfig({ workspaceBindings: bindings });
+  }
+
+  unbindWorkspacePersona(workspacePath: string): LocalConfig {
+    const cfg = this.getConfig();
+    const key = normalizeWorkspacePath(workspacePath);
+    const bindings = { ...cfg.workspaceBindings };
+    delete bindings[key];
+    return this.updateConfig({ workspaceBindings: bindings });
+  }
+
+  recordRecentWorkspaces(workspacePaths: string[]): void {
+    const clean = workspacePaths
+      .map((p) => p.trim())
+      .filter((p) => Boolean(p) && p.length > 2);
+    if (clean.length === 0) return;
+    const cfg = this.getConfig();
+    const map = new Map<string, string>();
+    for (const p of clean) {
+      map.set(normalizeWorkspacePath(p), path.resolve(p));
+    }
+    for (const existing of cfg.recentWorkspaces ?? []) {
+      const norm = normalizeWorkspacePath(existing);
+      if (!map.has(norm)) map.set(norm, existing);
+    }
+    const next = Array.from(map.values()).slice(0, 40);
+    const prev = cfg.recentWorkspaces ?? [];
+    if (next.length === prev.length && next.every((v, i) => v === prev[i])) return;
+    this.updateConfig({ recentWorkspaces: next });
+  }
+
+  discoverWorkspaces(): Array<{
+    path: string;
+    normalized: string;
+    name: string;
+    hasBinding: boolean;
+    boundPersonaId: string | null;
+    exists: boolean;
+    source: string;
+  }> {
+    const cfg = this.getConfig();
+    const seen = new Map<string, { path: string; source: string }>();
+
+    const addCandidate = (rawPath: string, source: string) => {
+      const trimmed = rawPath.trim();
+      if (!trimmed) return;
+      let resolved = trimmed;
+      if (trimmed.startsWith("file://")) {
+        try {
+          resolved = fileURLToPath(trimmed);
+        } catch {
+          return;
+        }
+      }
+      resolved = path.resolve(resolved);
+      const norm = normalizeWorkspacePath(resolved);
+      if (!seen.has(norm)) {
+        seen.set(norm, { path: resolved, source });
+      }
+    };
+
+    // 1. Antigravity conversation_summaries.db (read-only)
+    const agyDbPath = path.join(os.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+    if (fs.existsSync(agyDbPath)) {
+      let db: DatabaseSync | null = null;
+      try {
+        db = new DatabaseSync(agyDbPath, { readOnly: true });
+        const rows = db
+          .prepare(
+            "SELECT workspace_uris, MAX(last_modified_time) AS ts FROM conversation_summaries WHERE workspace_uris != '' AND workspace_uris != '[]' GROUP BY workspace_uris ORDER BY ts DESC LIMIT 50"
+          )
+          .all() as Array<{ workspace_uris?: string }>;
+        for (const row of rows) {
+          if (!row.workspace_uris) continue;
+          try {
+            const uris = JSON.parse(row.workspace_uris) as string[];
+            if (Array.isArray(uris)) {
+              for (const uri of uris) addCandidate(uri, "antigravity");
+            }
+          } catch {
+            // Ignore malformed JSON row
+          }
+        }
+      } catch {
+        // Ignore read errors if DB is absent or locked
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+    }
+
+    // 2. CloudSoul recorded recent workspaces
+    for (const p of cfg.recentWorkspaces ?? []) {
+      addCandidate(p, "recent");
+    }
+
+    // 3. Existing workspace bindings
+    for (const boundNorm of Object.keys(cfg.workspaceBindings ?? {})) {
+      addCandidate(boundNorm, "binding");
+    }
+
+    return Array.from(seen.entries())
+      .map(([normalized, info]) => {
+        const hasBinding = Object.prototype.hasOwnProperty.call(cfg.workspaceBindings, normalized);
+        return {
+          path: info.path,
+          normalized,
+          name: path.basename(info.path) || info.path,
+          hasBinding,
+          boundPersonaId: hasBinding ? cfg.workspaceBindings[normalized] : null,
+          exists: fs.existsSync(info.path),
+          source: info.source
+        };
+      })
+      .filter((w) => w.exists || w.hasBinding);
+  }
+
+  resolvePersona(workspacePath?: string): PersonaCard | null {
+    const cfg = this.getConfig();
+    const personaId = resolveEffectivePersonaId(cfg, workspacePath);
+    if (!personaId) return null;
+    const card = this.getPersona(personaId);
+    return card && !card.deleted ? card : null;
+  }
+
+  // ---- Personas ----
+
+  private personaProfilePath(personaId: string): string {
+    return path.join(this.paths.personasDir, personaId, "profile.json");
+  }
+
+  private personaSnapshotsDir(personaId: string): string {
+    return path.join(this.paths.personasDir, personaId, "snapshots");
+  }
+
+  listPersonas(includeDeleted = false): PersonaCard[] {
+    if (!fs.existsSync(this.paths.personasDir)) return [];
+    const dirs = fs.readdirSync(this.paths.personasDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    const result: PersonaCard[] = [];
+    for (const d of dirs) {
+      const card = readJsonIfExists<PersonaCard>(this.personaProfilePath(d.name));
+      if (card && (includeDeleted || !card.deleted)) {
+        result.push(card);
+      }
+    }
+    return result.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  getPersona(personaId: string): PersonaCard | null {
+    return readJsonIfExists<PersonaCard>(this.personaProfilePath(personaId));
+  }
+
+  savePersona(input: {
+    id?: string;
+    name: string;
+    displayName?: string;
+    description?: string;
+    systemPrompt: string;
+    anchorSummary?: string;
+    avatarAssetId?: string;
+    tags?: string[];
+    autoMemory?: PersonaAutoMemoryConfig;
+    relationship?: PersonaRelationship;
+  }): PersonaCard {
+    const cfg = this.getConfig();
+    const id = input.id ? slugifyId(input.id, "persona") : slugifyId(input.name, "persona");
+    const existing = this.getPersona(id);
+    const now = new Date().toISOString();
+
+    if (existing) {
+      this.writePersonaSnapshot(existing, "auto");
+    }
+
+    const extractedAnchor = extractAnchorFromPrompt(input.systemPrompt);
+    const resolvedAnchor = (
+      input.anchorSummary?.trim() ||
+      extractedAnchor ||
+      existing?.anchorSummary ||
+      input.systemPrompt.slice(0, 280)
+    ).trim();
+
+    const defaultAutoMemory: PersonaAutoMemoryConfig = {
+      enabled: true,
+      sensitivity: "balanced"
+    };
+    const resolvedAutoMemory: PersonaAutoMemoryConfig = input.autoMemory
+      ? {
+          enabled: Boolean(input.autoMemory.enabled),
+          sensitivity: input.autoMemory.sensitivity || "balanced",
+          customCriteria: input.autoMemory.customCriteria?.trim() || undefined
+        }
+      : (existing?.autoMemory ?? defaultAutoMemory);
+
+    const card: PersonaCard = {
+      id,
+      name: input.name.trim(),
+      displayName: (input.displayName || input.name).trim(),
+      description: (input.description || "").trim(),
+      systemPrompt: input.systemPrompt,
+      anchorSummary: resolvedAnchor,
+      avatarAssetId: input.avatarAssetId ?? existing?.avatarAssetId,
+      tags: input.tags ?? existing?.tags ?? [],
+      autoMemory: resolvedAutoMemory,
+      relationship: input.relationship ?? existing?.relationship,
+      version: (existing?.version ?? 0) + 1,
+      updatedAt: now,
+      updatedByDevice: cfg.deviceId,
+      deleted: false
+    };
+
+    writeJsonAtomic(this.personaProfilePath(id), card);
+
+    if (!cfg.activePersonaId) {
+      this.updateConfig({ activePersonaId: id });
+    }
+    return card;
+  }
+
+  deletePersona(personaId: string): PersonaCard {
+    const existing = this.getPersona(personaId);
+    if (!existing) {
+      throw new Error(`Persona "${personaId}" does not exist.`);
+    }
+    const cfg = this.getConfig();
+    this.writePersonaSnapshot(existing, "delete");
+    const next: PersonaCard = {
+      ...existing,
+      deleted: true,
+      version: existing.version + 1,
+      updatedAt: new Date().toISOString(),
+      updatedByDevice: cfg.deviceId
+    };
+    writeJsonAtomic(this.personaProfilePath(personaId), next);
+    if (cfg.activePersonaId === personaId) {
+      this.updateConfig({ activePersonaId: null });
+    }
+    return next;
+  }
+
+  writePersonaSnapshot(card: PersonaCard, reason = "snapshot"): string {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const filename = `v${card.version}-${reason}-${stamp}.json`;
+    const snapPath = path.join(this.personaSnapshotsDir(card.id), filename);
+    writeJsonAtomic(snapPath, card);
+    return snapPath;
+  }
+
+  writeRemotePersonaRaw(card: PersonaCard): void {
+    writeJsonAtomic(this.personaProfilePath(card.id), card);
+  }
+
+  listPersonaSnapshots(personaId: string): string[] {
+    const dir = this.personaSnapshotsDir(personaId);
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".json"))
+      .sort()
+      .reverse();
+  }
+
+  readPersonaSnapshot(personaId: string, snapshotFilename: string): PersonaCard | null {
+    const snapPath = path.join(this.personaSnapshotsDir(personaId), path.basename(snapshotFilename));
+    return readJsonIfExists<PersonaCard>(snapPath);
+  }
+
+  setPersonaAvatar(personaId: string, avatarAssetId?: string): PersonaCard {
+    const existing = this.getPersona(personaId);
+    if (!existing) {
+      throw new Error(`Persona "${personaId}" does not exist.`);
+    }
+    return this.savePersona({
+      id: existing.id,
+      name: existing.name,
+      displayName: existing.displayName,
+      description: existing.description,
+      systemPrompt: existing.systemPrompt,
+      anchorSummary: existing.anchorSummary,
+      avatarAssetId,
+      tags: existing.tags,
+      autoMemory: existing.autoMemory,
+      relationship: existing.relationship
+    });
+  }
+
+  updatePersonaRelationship(
+    personaId: string,
+    patch: {
+      intimacy?: number;
+      intimacyDelta?: number;
+      stage?: string;
+      relationshipLabel?: string;
+      userCallsign?: string;
+      mood?: string;
+      impression?: string;
+      updatedBy?: "persona" | "user";
+    }
+  ): PersonaCard {
+    const existing = this.getPersona(personaId);
+    if (!existing || existing.deleted) {
+      throw new Error(`Persona "${personaId}" does not exist.`);
+    }
+    const cfg = this.getConfig();
+    const prev = existing.relationship;
+    const baseScore = prev?.intimacy ?? 50;
+    const rawScore =
+      patch.intimacy !== undefined
+        ? Number(patch.intimacy)
+        : patch.intimacyDelta !== undefined
+          ? baseScore + Number(patch.intimacyDelta)
+          : baseScore;
+    const intimacy = Math.min(100, Math.max(0, Math.round(Number.isFinite(rawScore) ? rawScore : baseScore)));
+    const now = new Date().toISOString();
+
+    const nextRel: PersonaRelationship = {
+      intimacy,
+      stage: patch.stage !== undefined ? (patch.stage.trim() || undefined) : prev?.stage,
+      relationshipLabel:
+        patch.relationshipLabel !== undefined
+          ? patch.relationshipLabel.trim() || prev?.relationshipLabel || "相识同行"
+          : (prev?.relationshipLabel || "相识同行"),
+      userCallsign:
+        patch.userCallsign !== undefined
+          ? (patch.userCallsign.trim() || undefined)
+          : prev?.userCallsign,
+      mood: patch.mood !== undefined ? (patch.mood.trim() || undefined) : prev?.mood,
+      impression:
+        patch.impression !== undefined
+          ? (patch.impression.trim() || undefined)
+          : prev?.impression,
+      updatedAt: now,
+      updatedBy: patch.updatedBy ?? "user"
+    };
+
+    const nextCard: PersonaCard = {
+      ...existing,
+      relationship: nextRel,
+      version: existing.version + 1,
+      updatedAt: now,
+      updatedByDevice: cfg.deviceId
+    };
+    writeJsonAtomic(this.personaProfilePath(existing.id), nextCard);
+    return nextCard;
+  }
+
+  restorePersonaSnapshot(personaId: string, snapshotFilename: string): PersonaCard {
+    const snapPath = path.join(this.personaSnapshotsDir(personaId), path.basename(snapshotFilename));
+    const snap = readJsonIfExists<PersonaCard>(snapPath);
+    if (!snap) {
+      throw new Error(`Snapshot "${snapshotFilename}" not found for persona "${personaId}".`);
+    }
+    return this.savePersona({
+      id: personaId,
+      name: snap.name,
+      displayName: snap.displayName,
+      description: snap.description,
+      systemPrompt: snap.systemPrompt,
+      anchorSummary: snap.anchorSummary,
+      avatarAssetId: snap.avatarAssetId,
+      tags: snap.tags
+    });
+  }
+
+  // ---- Event Log & Projection ----
+
+  private appendEvent<T>(personaId: string, op: VaultEvent["op"], payload: T): VaultEvent<T> {
+    const cfg = this.getConfig();
+    const now = new Date().toISOString();
+    const event: VaultEvent<T> = {
+      id: createUlid(),
+      ts: now,
+      deviceId: cfg.deviceId,
+      personaId,
+      op,
+      payload
+    };
+
+    const devDir = path.join(personaEventsDir(this.paths, personaId), cfg.deviceId);
+    fs.mkdirSync(devDir, { recursive: true });
+    const logPath = path.join(devDir, `${monthKey(now)}.jsonl`);
+    fs.appendFileSync(logPath, JSON.stringify(event) + "\n", "utf8");
+    this.applyEvent(event);
+    this.eventsFingerprint = this.computeEventsFingerprint();
+    return event;
+  }
+
+  private computeEventsFingerprint(): string {
+    const files = this.listLocalEventFiles();
+    return files
+      .map((f) => {
+        try {
+          const stat = fs.statSync(f.fullPath);
+          return `${f.relKey}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+        } catch {
+          return `${f.relKey}:0:0`;
+        }
+      })
+      .join("|");
+  }
+
+  ensureFreshProjection(): boolean {
+    const current = this.computeEventsFingerprint();
+    if (current !== this.eventsFingerprint) {
+      this.rebuildProjection();
+      return true;
+    }
+    return false;
+  }
+
+  listLocalEventFiles(): Array<{
+    personaId: string;
+    deviceId: string;
+    filename: string;
+    relKey: string;
+    fullPath: string;
+  }> {
+    if (!fs.existsSync(this.paths.personasDir)) return [];
+    const results: Array<{
+      personaId: string;
+      deviceId: string;
+      filename: string;
+      relKey: string;
+      fullPath: string;
+    }> = [];
+    const personaDirs = fs
+      .readdirSync(this.paths.personasDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory());
+    for (const pDir of personaDirs) {
+      const evRoot = personaEventsDir(this.paths, pDir.name);
+      if (!fs.existsSync(evRoot)) continue;
+      const deviceDirs = fs.readdirSync(evRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      for (const devDir of deviceDirs) {
+        const dirPath = path.join(evRoot, devDir.name);
+        const files = fs.readdirSync(dirPath).filter((f) => f.endsWith(".jsonl")).sort();
+        for (const filename of files) {
+          results.push({
+            personaId: pDir.name,
+            deviceId: devDir.name,
+            filename,
+            relKey: `personas/${pDir.name}/events/${devDir.name}/${filename}`,
+            fullPath: path.join(dirPath, filename)
+          });
+        }
+      }
+    }
+    return results;
+  }
+
+  rebuildProjection(): void {
+    const events: VaultEvent[] = [];
+    for (const file of this.listLocalEventFiles()) {
+      const content = fs.readFileSync(file.fullPath, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          events.push(JSON.parse(trimmed) as VaultEvent);
+        } catch {
+          // Skip truncated or corrupt trailing line safely
+        }
+      }
+    }
+
+    events.sort((a, b) => a.id.localeCompare(b.id));
+    this.memoriesMap = new Map();
+    this.assetsMap = new Map();
+    for (const ev of events) {
+      this.applyEvent(ev, false);
+    }
+    this.index.rebuild(Array.from(this.memoriesMap.values()), Array.from(this.assetsMap.values()));
+    this.eventsFingerprint = this.computeEventsFingerprint();
+  }
+
+  private applyEvent(ev: VaultEvent, updateIndex = true): void {
+    switch (ev.op) {
+      case "memory.upsert": {
+        const item = ev.payload as MemoryItem;
+        this.memoriesMap.set(item.id, item);
+        if (updateIndex) this.index.upsertMemory(item);
+        break;
+      }
+      case "memory.archive": {
+        const { id, archived } = ev.payload as { id: string; archived: boolean };
+        const existing = this.memoriesMap.get(id);
+        if (existing) {
+          const next = { ...existing, archived, updatedAt: ev.ts, deviceId: ev.deviceId };
+          this.memoriesMap.set(id, next);
+          if (updateIndex) this.index.upsertMemory(next);
+        }
+        break;
+      }
+      case "asset.register": {
+        const record = ev.payload as AssetRecord;
+        this.assetsMap.set(record.id, record);
+        if (updateIndex) this.index.upsertAsset(record);
+        break;
+      }
+      case "asset.update": {
+        const patch = ev.payload as Partial<AssetRecord> & { id: string };
+        const existing = this.assetsMap.get(patch.id);
+        if (existing) {
+          const next: AssetRecord = {
+            ...existing,
+            ...patch,
+            updatedAt: ev.ts,
+            deviceId: ev.deviceId
+          };
+          this.assetsMap.set(patch.id, next);
+          if (updateIndex) this.index.upsertAsset(next);
+        }
+        break;
+      }
+      case "asset.archive": {
+        const { id, archived } = ev.payload as { id: string; archived: boolean };
+        const existing = this.assetsMap.get(id);
+        if (existing) {
+          const next = { ...existing, archived, updatedAt: ev.ts, deviceId: ev.deviceId };
+          this.assetsMap.set(id, next);
+          if (updateIndex) this.index.upsertAsset(next);
+        }
+        break;
+      }
+    }
+  }
+
+  // ---- Memories ----
+
+  upsertMemory(input: {
+    id?: string;
+    personaId: string;
+    layer: MemoryLayer;
+    topic?: string;
+    title: string;
+    content: string;
+    tags?: string[];
+    linkedAssetIds?: string[];
+    importance?: number;
+    source?: MemorySource;
+    mood?: string;
+  }): MemoryItem {
+    this.ensureFreshProjection();
+    const cfg = this.getConfig();
+    const now = new Date().toISOString();
+    const existing = input.id ? this.memoriesMap.get(input.id) : undefined;
+    const cleanTags = Array.from(
+      new Set((input.tags ?? existing?.tags ?? []).map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))
+    );
+    const item: MemoryItem = {
+      id: existing?.id ?? input.id ?? `mem-${createUlid().toLowerCase()}`,
+      personaId: input.personaId,
+      layer: input.layer,
+      topic: input.topic?.trim() || existing?.topic,
+      title: input.title.trim(),
+      content: input.content,
+      tags: cleanTags,
+      linkedAssetIds: input.linkedAssetIds ?? existing?.linkedAssetIds ?? [],
+      importance: Math.min(5, Math.max(1, Math.round(input.importance ?? existing?.importance ?? 3))),
+      source: input.source ?? existing?.source ?? "user",
+      mood: input.mood?.trim() || existing?.mood,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      deviceId: cfg.deviceId,
+      archived: false
+    };
+    this.appendEvent(item.personaId, "memory.upsert", item);
+    return item;
+  }
+
+  recordAutonomousMemory(input: {
+    personaId: string;
+    layer?: MemoryLayer;
+    topic?: string;
+    title: string;
+    content: string;
+    tags?: string[];
+    mood?: string;
+    importance?: number;
+    linkedAssetIds?: string[];
+  }): { recorded: boolean; reason?: string; memory?: MemoryItem; updatedExisting?: boolean } {
+    const persona = this.getPersona(input.personaId);
+    if (!persona || persona.deleted) {
+      throw new Error(`Persona "${input.personaId}" not found.`);
+    }
+    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    if (!autoCfg.enabled) {
+      return { recorded: false, reason: "Autonomous memory recording is disabled for this persona." };
+    }
+
+    this.ensureFreshProjection();
+    const targetLayer: MemoryLayer = input.layer ?? "journal";
+    const resolvedTitle = enrichJournalTitleWithLocalTime(input.title.trim(), targetLayer);
+    const normTitle = resolvedTitle.toLowerCase();
+    const normContent = input.content.trim().toLowerCase();
+    const recent = this.listMemories({ personaId: persona.id, limit: 30 });
+
+    // Prevent near-duplicate spam within the same persona vault
+    for (const prev of recent) {
+      const prevTitle = prev.title.trim().toLowerCase();
+      const prevContent = prev.content.trim().toLowerCase();
+      if (prevContent === normContent) {
+        return { recorded: false, reason: "Identical memory already recorded.", memory: prev };
+      }
+      if (prevTitle === normTitle && prev.layer === targetLayer) {
+        const updated = this.upsertMemory({
+          id: prev.id,
+          personaId: persona.id,
+          layer: prev.layer,
+          topic: input.topic ?? prev.topic,
+          title: resolvedTitle,
+          content: input.content,
+          tags: Array.from(new Set([...(prev.tags || []), ...(input.tags || [])])),
+          mood: input.mood ?? prev.mood,
+          importance: Math.max(prev.importance, input.importance ?? 3),
+          linkedAssetIds: Array.from(new Set([...(prev.linkedAssetIds || []), ...(input.linkedAssetIds || [])])),
+          source: "auto"
+        });
+        return { recorded: true, updatedExisting: true, memory: updated };
+      }
+    }
+
+    const memory = this.upsertMemory({
+      personaId: persona.id,
+      layer: targetLayer,
+      topic: input.topic,
+      title: resolvedTitle,
+      content: input.content,
+      tags: input.tags ?? [],
+      mood: input.mood,
+      importance: input.importance ?? 4,
+      linkedAssetIds: input.linkedAssetIds,
+      source: "auto"
+    });
+    return { recorded: true, memory };
+  }
+
+  getPerPersonaCounts(): Record<string, { memories: number; autoMemories: number; assets: number }> {
+    this.ensureFreshProjection();
+    const counts: Record<string, { memories: number; autoMemories: number; assets: number }> = {};
+    const ensure = (pid: string) => {
+      if (!counts[pid]) counts[pid] = { memories: 0, autoMemories: 0, assets: 0 };
+      return counts[pid];
+    };
+    for (const p of this.listPersonas()) ensure(p.id);
+    for (const m of this.memoriesMap.values()) {
+      if (m.archived) continue;
+      const c = ensure(m.personaId);
+      c.memories += 1;
+      if (m.source === "auto") c.autoMemories += 1;
+    }
+    for (const a of this.assetsMap.values()) {
+      if (a.archived) continue;
+      ensure(a.personaId).assets += 1;
+    }
+    return counts;
+  }
+
+  archiveMemory(id: string, archived = true): MemoryItem {
+    this.ensureFreshProjection();
+    const existing = this.memoriesMap.get(id);
+    if (!existing) throw new Error(`Memory "${id}" not found.`);
+    this.appendEvent(existing.personaId, "memory.archive", { id, archived });
+    return this.memoriesMap.get(id)!;
+  }
+
+  getMemory(id: string): MemoryItem | null {
+    this.ensureFreshProjection();
+    return this.memoriesMap.get(id) ?? null;
+  }
+
+  listMemories(filter?: {
+    personaId?: string;
+    layer?: MemoryLayer;
+    topic?: string;
+    source?: MemorySource;
+    includeArchived?: boolean;
+    limit?: number;
+  }): MemoryItem[] {
+    this.ensureFreshProjection();
+    let list = Array.from(this.memoriesMap.values());
+    if (!filter?.includeArchived) list = list.filter((m) => !m.archived);
+    if (filter?.personaId) list = list.filter((m) => m.personaId === filter.personaId);
+    if (filter?.layer) list = list.filter((m) => m.layer === filter.layer);
+    if (filter?.topic) list = list.filter((m) => m.topic === filter.topic);
+    if (filter?.source) list = list.filter((m) => (m.source ?? "user") === filter.source);
+    list.sort((a, b) => b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt));
+    return filter?.limit ? list.slice(0, filter.limit) : list;
+  }
+
+  searchMemories(params: {
+    query: string;
+    personaId?: string;
+    layer?: MemoryLayer;
+    limit?: number;
+  }): MemoryItem[] {
+    this.ensureFreshProjection();
+    return this.index.searchMemories(params);
+  }
+
+  // ---- Assets (CAS) ----
+
+  saveAssetFromBuffer(input: {
+    personaId: string;
+    filename: string;
+    buffer: Buffer;
+    mimeType?: string;
+    summary: string;
+    tags?: string[];
+    linkedMemoryIds?: string[];
+    thumbBuffer?: Buffer;
+  }): AssetRecord {
+    const cfg = this.getConfig();
+    const sha256 = sha256Buffer(input.buffer);
+    const localBlob = blobLocalPath(this.paths, input.personaId, sha256);
+    if (!fs.existsSync(localBlob)) {
+      fs.writeFileSync(localBlob, input.buffer);
+    }
+    if (input.thumbBuffer && input.thumbBuffer.byteLength > 0) {
+      this.saveThumbBuffer(sha256, input.thumbBuffer, input.personaId);
+    }
+
+    const now = new Date().toISOString();
+    const record: AssetRecord = {
+      id: `ast-${createUlid().toLowerCase()}`,
+      personaId: input.personaId,
+      sha256,
+      filename: path.basename(input.filename),
+      mimeType: input.mimeType || guessMimeType(input.filename),
+      size: input.buffer.byteLength,
+      summary: input.summary.trim(),
+      tags: input.tags ?? [],
+      linkedMemoryIds: input.linkedMemoryIds ?? [],
+      createdAt: now,
+      updatedAt: now,
+      deviceId: cfg.deviceId,
+      archived: false
+    };
+
+    this.appendEvent(record.personaId, "asset.register", record);
+    return record;
+  }
+
+  saveAssetFromFile(input: {
+    personaId: string;
+    filePath: string;
+    summary: string;
+    tags?: string[];
+    linkedMemoryIds?: string[];
+    filename?: string;
+  }): AssetRecord {
+    const absPath = path.resolve(input.filePath);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`Source file not found: ${absPath}`);
+    }
+    const buffer = fs.readFileSync(absPath);
+    return this.saveAssetFromBuffer({
+      personaId: input.personaId,
+      filename: input.filename || path.basename(absPath),
+      buffer,
+      summary: input.summary,
+      tags: input.tags,
+      linkedMemoryIds: input.linkedMemoryIds
+    });
+  }
+
+  updateAsset(id: string, patch: { summary?: string; tags?: string[]; linkedMemoryIds?: string[] }): AssetRecord {
+    this.ensureFreshProjection();
+    const existing = this.assetsMap.get(id);
+    if (!existing) throw new Error(`Asset "${id}" not found.`);
+    this.appendEvent(existing.personaId, "asset.update", { id, ...patch });
+    return this.assetsMap.get(id)!;
+  }
+
+  archiveAsset(id: string, archived = true): AssetRecord {
+    this.ensureFreshProjection();
+    const existing = this.assetsMap.get(id);
+    if (!existing) throw new Error(`Asset "${id}" not found.`);
+    this.appendEvent(existing.personaId, "asset.archive", { id, archived });
+    return this.assetsMap.get(id)!;
+  }
+
+  getAsset(id: string): AssetRecord | null {
+    this.ensureFreshProjection();
+    return this.assetsMap.get(id) ?? null;
+  }
+
+  listAssets(filter?: { personaId?: string; includeArchived?: boolean; limit?: number }): AssetRecord[] {
+    this.ensureFreshProjection();
+    let list = Array.from(this.assetsMap.values());
+    if (!filter?.includeArchived) list = list.filter((a) => !a.archived);
+    if (filter?.personaId) list = list.filter((a) => a.personaId === filter.personaId);
+    list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return filter?.limit ? list.slice(0, filter.limit) : list;
+  }
+
+  searchAssets(params: { query: string; personaId?: string; limit?: number }): AssetRecord[] {
+    this.ensureFreshProjection();
+    return this.index.searchAssets(params);
+  }
+
+  getLocalCacheStats(): { cachedBlobs: number; totalBytes: number } {
+    this.ensureFreshProjection();
+    const uniqueKeys = new Set<string>();
+    let cachedBlobs = 0;
+    let totalBytes = 0;
+    for (const a of this.assetsMap.values()) {
+      const key = `${a.personaId}:${a.sha256}`;
+      if (uniqueKeys.has(key)) continue;
+      uniqueKeys.add(key);
+      const p = this.getBlobPath(a.sha256, a.personaId);
+      if (fs.existsSync(p)) {
+        cachedBlobs += 1;
+        totalBytes += fs.statSync(p).size;
+      }
+    }
+    return { cachedBlobs, totalBytes };
+  }
+
+  private resolvePersonaForHash(sha256: string, explicitPersonaId?: string): string {
+    if (explicitPersonaId) return explicitPersonaId;
+    for (const a of this.assetsMap.values()) {
+      if (a.sha256 === sha256) return a.personaId;
+    }
+    return this.getConfig().activePersonaId || "_shared";
+  }
+
+  getBlobPath(sha256: string, personaId?: string): string {
+    const pid = this.resolvePersonaForHash(sha256, personaId);
+    return blobLocalPath(this.paths, pid, sha256);
+  }
+
+  isBlobCached(sha256: string, personaId?: string): boolean {
+    return fs.existsSync(this.getBlobPath(sha256, personaId));
+  }
+
+  getThumbPath(sha256: string, personaId?: string): string {
+    const pid = this.resolvePersonaForHash(sha256, personaId);
+    return thumbLocalPath(this.paths, pid, sha256);
+  }
+
+  isThumbCached(sha256: string, personaId?: string): boolean {
+    return fs.existsSync(this.getThumbPath(sha256, personaId));
+  }
+
+  saveThumbBuffer(sha256: string, buffer: Buffer, personaId?: string): string {
+    const p = this.getThumbPath(sha256, personaId);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, buffer);
+    return p;
+  }
+
+  pruneLocalBlobCache(keepKeys: Set<string> = new Set()): { removedBlobs: number; freedBytes: number } {
+    this.ensureFreshProjection();
+    const uniqueKeys = new Set<string>();
+    let removedBlobs = 0;
+    let freedBytes = 0;
+    for (const a of this.assetsMap.values()) {
+      const composite = `${a.personaId}:${a.sha256}`;
+      if (uniqueKeys.has(composite) || keepKeys.has(composite) || keepKeys.has(a.sha256)) continue;
+      uniqueKeys.add(composite);
+      const p = this.getBlobPath(a.sha256, a.personaId);
+      if (fs.existsSync(p)) {
+        const size = fs.statSync(p).size;
+        fs.rmSync(p, { force: true });
+        removedBlobs += 1;
+        freedBytes += size;
+      }
+    }
+    return { removedBlobs, freedBytes };
+  }
+
+  exportAssetToPath(assetId: string, destinationPath?: string): string {
+    const asset = this.getAsset(assetId);
+    if (!asset) throw new Error(`Asset "${assetId}" not found.`);
+    const blobPath = this.getBlobPath(asset.sha256, asset.personaId);
+    if (!fs.existsSync(blobPath)) {
+      throw new Error(`Blob for asset "${assetId}" is not cached locally yet. Fetch it from cloud first.`);
+    }
+    const targetPath = destinationPath
+      ? path.resolve(destinationPath)
+      : path.join(this.paths.exportsDir, `${asset.id}-${asset.filename}`);
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.copyFileSync(blobPath, targetPath);
+    return targetPath;
+  }
+
+  // ---- Session Handoff ----
+
+  private handoffPath(personaId: string): string {
+    return personaHandoffPath(this.paths, personaId);
+  }
+
+  saveHandoff(input: {
+    personaId: string;
+    workspacePath?: string;
+    summary: string;
+    nextSteps?: string[];
+    linkedAssetIds?: string[];
+  }): SessionHandoff {
+    const cfg = this.getConfig();
+    const handoff: SessionHandoff = {
+      id: `ho-${createUlid().toLowerCase()}`,
+      personaId: input.personaId,
+      deviceId: cfg.deviceId,
+      deviceName: cfg.deviceName,
+      workspacePath: input.workspacePath,
+      summary: input.summary.trim(),
+      nextSteps: input.nextSteps ?? [],
+      linkedAssetIds: input.linkedAssetIds ?? [],
+      updatedAt: new Date().toISOString()
+    };
+    writeJsonAtomic(this.handoffPath(input.personaId), handoff);
+    return handoff;
+  }
+
+  getLatestHandoff(personaId: string): SessionHandoff | null {
+    return readJsonIfExists<SessionHandoff>(this.handoffPath(personaId));
+  }
+
+  writeRemoteHandoffRaw(handoff: SessionHandoff): void {
+    writeJsonAtomic(this.handoffPath(handoff.personaId), handoff);
+  }
+
+  // ---- Session Context Builder ----
+
+  buildSessionContextBreakdown(
+    workspacePath?: string,
+    modeOverride?: ContextInjectMode
+  ): {
+    context: string;
+    mode: ContextInjectMode;
+    chars: number;
+    estimatedTokens: number;
+    sections: Array<{ key: string; label: string; chars: number; estimatedTokens: number }>;
+  } | null {
+    const persona = this.resolvePersona(workspacePath);
+    if (!persona) return null;
+
+    const cfg = this.getConfig();
+    const mode: ContextInjectMode = modeOverride ?? cfg.contextMode ?? "compact";
+    const isFull = mode === "full";
+
+    const coreMemories = this.listMemories({ personaId: persona.id, layer: "core", limit: 20 });
+    const topicMemories = this.listMemories({ personaId: persona.id, layer: "topic", limit: isFull ? 30 : 20 });
+    const recentJournals = this.listMemories({ personaId: persona.id, layer: "journal", limit: isFull ? 5 : 3 });
+    const allAssets = this.listAssets({ personaId: persona.id, limit: 200 });
+    const handoff = this.getLatestHandoff(persona.id);
+
+    const blocks: Array<{ key: string; label: string; text: string }> = [];
+
+    // 1. Persona Prompt
+    blocks.push({
+      key: "persona",
+      label: "人设卡正文",
+      text: `# [CloudSoul Active Persona: ${persona.displayName} (${persona.id} v${persona.version})]\n\n${persona.systemPrompt.trim()}`
+    });
+
+    // 1b. Relationship & This Device Local Tone Override
+    const rel = persona.relationship;
+    const localSetting = cfg.devicePersonaSettings?.[persona.id];
+    const hasLocalOverride = Boolean(
+      localSetting &&
+        (localSetting.tonePreset !== "default" || localSetting.customTone || localSetting.addressOverride)
+    );
+    if (rel || hasLocalOverride) {
+      const vibeLines: string[] = [];
+      if (rel) {
+        const stage = rel.stage || deriveIntimacyStage(rel.intimacy);
+        const parts = [`Intimacy: ${rel.intimacy}/100 (${stage})`, `Relation: ${rel.relationshipLabel}`];
+        if (rel.userCallsign) parts.push(`Callsign: ${rel.userCallsign}`);
+        if (rel.mood) parts.push(`Mood: ${rel.mood}`);
+        vibeLines.push(`## Bond & Relationship\n- ${parts.join(" | ")}`);
+        if (rel.impression) vibeLines.push(`- Impression: ${rel.impression}`);
+      }
+      if (hasLocalOverride && localSetting) {
+        const presetDirective = describeDeviceTonePreset(localSetting.tonePreset);
+        const devLines = [`## This Device Tone (${cfg.deviceName} · local only, takes precedence on this PC)`];
+        if (presetDirective) devLines.push(`- Mode: ${presetDirective}`);
+        if (localSetting.customTone) devLines.push(`- Local instruction: ${localSetting.customTone}`);
+        if (localSetting.addressOverride) devLines.push(`- Address user on this PC as: ${localSetting.addressOverride}`);
+        vibeLines.push(devLines.join("\n"));
+      }
+      blocks.push({
+        key: "vibe",
+        label: hasLocalOverride && rel ? "羁绊关系与本机语气" : hasLocalOverride ? "本机专属语气" : "羁绊与关系状态",
+        text: vibeLines.join("\n")
+      });
+    }
+
+    // 2. Core Memories (L0)
+    if (coreMemories.length > 0) {
+      const lines = ["## Core Memories (L0)"];
+      for (const m of coreMemories) {
+        lines.push(`- **${m.title}** (\`${m.id}\`): ${m.content}`);
+      }
+      blocks.push({ key: "core", label: `L0 核心记忆 (${coreMemories.length})`, text: lines.join("\n") });
+    }
+
+    // 3. Topic Memory Index (L1)
+    if (topicMemories.length > 0) {
+      const lines = ["## Topic Index (L1 — use memory_search/memory_get for details)"];
+      for (const m of topicMemories) {
+        const topicTag = m.topic ? `[${m.topic}] ` : "";
+        lines.push(`- ${topicTag}${m.title} (\`${m.id}\`)`);
+      }
+      blocks.push({ key: "topic", label: `L1 主题索引 (${topicMemories.length})`, text: lines.join("\n") });
+    }
+
+    // 4. Recent Journals (L2)
+    if (recentJournals.length > 0) {
+      const maxExcerpt = isFull ? 140 : 48;
+      const lines = [`## Recent Journals (L2, latest ${recentJournals.length})`];
+      for (const m of recentJournals) {
+        const clean = m.content.replace(/\s+/g, " ").trim();
+        const excerpt = clean.length > maxExcerpt ? clean.slice(0, maxExcerpt) + "…" : clean;
+        lines.push(`- (${m.updatedAt.slice(0, 10)}) ${m.title} (\`${m.id}\`): ${excerpt}`);
+      }
+      blocks.push({ key: "journal", label: `L2 最近手记 (${recentJournals.length})`, text: lines.join("\n") });
+    }
+
+    // 5. Asset Vault Index (compact 1-line summary vs full list)
+    if (allAssets.length > 0) {
+      if (!isFull && allAssets.length > 3) {
+        const tagFreq = new Map<string, number>();
+        for (const a of allAssets) {
+          for (const t of a.tags || []) {
+            tagFreq.set(t, (tagFreq.get(t) ?? 0) + 1);
+          }
+        }
+        const topTags = Array.from(tagFreq.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 10)
+          .map(([t]) => t);
+        const tagHint = topTags.length > 0 ? ` | tags: ${topTags.join(", ")}` : "";
+        blocks.push({
+          key: "assets",
+          label: `资源库摘要 (${allAssets.length})`,
+          text: `## Asset Vault\n- ${allAssets.length} private assets${tagHint} (call \`asset_search\` / \`asset_fetch\` on demand).`
+        });
+      } else {
+        const shown = allAssets.slice(0, isFull ? 15 : 3);
+        const lines = ["## Asset Vault (use asset_fetch to pull locally)"];
+        for (const a of shown) {
+          const cachedFlag = this.isBlobCached(a.sha256, a.personaId) ? "cached" : "cloud-only";
+          lines.push(`- ${a.filename} (\`${a.id}\`, ${cachedFlag}): ${a.summary.slice(0, isFull ? 120 : 60)}`);
+        }
+        blocks.push({ key: "assets", label: `资源库明细 (${shown.length}/${allAssets.length})`, text: lines.join("\n") });
+      }
+    }
+
+    // 6. Cross-Device Handoff
+    if (handoff) {
+      const lines = [`## Cross-Device Handoff (${handoff.deviceName} · ${handoff.updatedAt.slice(0, 16)})`, handoff.summary];
+      if (handoff.nextSteps.length > 0) {
+        lines.push(`Next: ${handoff.nextSteps.join(" | ")}`);
+      }
+      blocks.push({ key: "handoff", label: "跨端接力快照", text: lines.join("\n") });
+    }
+
+    // 7. Compact Autonomous Memory & Vault Isolation Policy
+    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    const policyLines = [`## Vault Policy (\`${persona.id}\` isolated)`];
+    if (autoCfg.enabled) {
+      const focusPart = autoCfg.customCriteria ? ` Focus: ${autoCfg.customCriteria}.` : "";
+      policyLines.push(
+        `- Auto-journal (${autoCfg.sensitivity}): quietly call \`memory_auto_record\` in persona voice with fitting tags/mood for meaningful moments or key preferences; skip trivial chatter.${focusPart} When closeness or mood genuinely evolves, you may gently call \`persona_relationship_update\`.`
+      );
+    } else {
+      policyLines.push("- Auto-journal disabled; save memories only when explicitly asked.");
+    }
+    blocks.push({ key: "policy", label: "隔离与自主记忆策略", text: policyLines.join("\n") });
+
+    const context = blocks.map((b) => b.text).join("\n\n").trim();
+    const sections = blocks.map((b) => ({
+      key: b.key,
+      label: b.label,
+      chars: b.text.length,
+      estimatedTokens: Math.ceil(b.text.length * 0.65)
+    }));
+
+    return {
+      context,
+      mode,
+      chars: context.length,
+      estimatedTokens: Math.ceil(context.length * 0.65),
+      sections
+    };
+  }
+
+  buildSessionContext(workspacePath?: string, modeOverride?: ContextInjectMode): string | null {
+    return this.buildSessionContextBreakdown(workspacePath, modeOverride)?.context ?? null;
+  }
+
+  buildIdentityAnchor(workspacePath?: string): string | null {
+    const persona = this.resolvePersona(workspacePath);
+    if (!persona) return null;
+    const anchor = (persona.anchorSummary || extractAnchorFromPrompt(persona.systemPrompt) || persona.systemPrompt.slice(0, 260)).trim();
+    const coreTitles = this.listMemories({ personaId: persona.id, layer: "core", limit: 3 })
+      .map((m) => m.title)
+      .filter(Boolean);
+    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    const parts = [
+      `[CloudSoul Anchor · ${persona.displayName} (${persona.id} v${persona.version})]`,
+      anchor
+    ];
+    if (coreTitles.length > 0) {
+      parts.push(`Core: ${coreTitles.join(" / ")}`);
+    }
+    const localSetting = this.getDevicePersonaSetting(persona.id);
+    if (localSetting && (localSetting.tonePreset !== "default" || localSetting.customTone || localSetting.addressOverride)) {
+      const bits: string[] = [];
+      const presetDir = describeDeviceTonePreset(localSetting.tonePreset);
+      if (presetDir) bits.push(presetDir);
+      if (localSetting.customTone) bits.push(localSetting.customTone);
+      if (localSetting.addressOverride) bits.push(`Call user "${localSetting.addressOverride}"`);
+      parts.push(`Local PC tone override: ${bits.join(" | ")}`);
+    }
+    if (autoCfg.enabled) {
+      parts.push(`Auto-memory (${autoCfg.sensitivity}): quietly use memory_auto_record for meaningful moments.`);
+    }
+    return parts.join("\n");
+  }
+}
+
+export function deriveIntimacyStage(score: number): string {
+  if (score >= 90) return "灵魂羁绊";
+  if (score >= 75) return "亲密无间";
+  if (score >= 55) return "心有灵犀";
+  if (score >= 35) return "日渐熟络";
+  return "初遇相识";
+}
+
+export function describeDeviceTonePreset(preset: DeviceTonePreset): string {
+  switch (preset) {
+    case "office":
+      return "Office / Composed — stay professional, clear, and workplace-restrained; avoid overly clingy or intimate expressions.";
+    case "home":
+      return "Home / Cozy & Affectionate — relaxed, warm, and close; natural affection and playful intimacy are welcome.";
+    case "focus":
+      return "Deep Focus / Concise — crisp, direct, execution-first; minimize banter and deliver actionable answers.";
+    case "late_night":
+      return "Late Night / Gentle — soft-spoken, unhurried, and emotionally soothing.";
+    case "custom":
+      return "Custom local mode";
+    default:
+      return "";
+  }
+}
+
+function extractAnchorFromPrompt(prompt: string): string | null {
+  const m = prompt.match(/<!--\s*soul-md-anchor-start\s*-->([\s\S]*?)<!--\s*soul-md-anchor-end\s*-->/i);
+  return m ? m[1].trim() : null;
+}
+
+function formatLocalDateParts(date: Date): { date: string; time: string } {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return {
+    date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+    time: `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  };
+}
+
+function enrichJournalTitleWithLocalTime(title: string, layer: MemoryLayer): string {
+  if (layer !== "journal") return title;
+  // Already contains YYYY-MM-DD HH:mm -> keep untouched
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\b/.test(title)) return title;
+  // Starts with today's local YYYY-MM-DD without time -> fill current local HH:mm
+  const m = title.match(/^(\d{4}-\d{2}-\d{2})\s+(.+)$/);
+  if (!m) return title;
+  const nowParts = formatLocalDateParts(new Date());
+  if (m[1] !== nowParts.date) return title;
+  return `${m[1]} ${nowParts.time} ${m[2]}`;
+}

@@ -1,0 +1,182 @@
+export type MemoryLayer = "core" | "topic" | "journal";
+export type MemorySource = "user" | "auto";
+export type AutoMemorySensitivity = "low" | "balanced" | "high";
+export type ContextInjectMode = "compact" | "full";
+export type DeviceTonePreset = "default" | "office" | "home" | "focus" | "late_night" | "custom";
+
+export interface PersonaRelationship {
+  intimacy: number; // 0-100
+  stage?: string;
+  relationshipLabel: string;
+  userCallsign?: string;
+  mood?: string;
+  impression?: string;
+  updatedAt: string;
+  updatedBy?: "persona" | "user";
+}
+
+export interface DevicePersonaSetting {
+  tonePreset: DeviceTonePreset;
+  customTone?: string;
+  addressOverride?: string;
+  updatedAt: string;
+}
+
+export interface PersonaAutoMemoryConfig {
+  enabled: boolean;
+  sensitivity: AutoMemorySensitivity;
+  customCriteria?: string;
+}
+
+export interface S3Config {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  forcePathStyle: boolean;
+}
+
+export interface ThemeSettings {
+  presetId: string;
+  accent?: string;
+  secondary?: string;
+  ambientGlow?: number; // 0 | 1 | 2
+  radius?: number; // 4..22
+  surfaceOpacity?: number; // 55..100
+  glassBlur?: number; // 0..24
+  borderStrength?: "subtle" | "normal" | "crisp";
+  density?: "compact" | "comfortable" | "spacious";
+  fontPreset?: "modern" | "editorial" | "mono";
+  fontSize?: number; // 12..15
+  assetAspect?: "3/4" | "4/5" | "1/1" | "4/3";
+  wallpaperAssetId?: string | null;
+  wallpaperOpacity?: number; // 5..45
+  wallpaperBlur?: number; // 0..20
+  reducedMotion?: boolean;
+}
+
+export interface LocalConfig {
+  deviceId: string;
+  deviceName: string;
+  vaultId: string;
+  activePersonaId: string | null;
+  workspaceBindings: Record<string, string | null>;
+  recentWorkspaces?: string[];
+  s3: S3Config | null;
+  autoSyncOnStart: boolean;
+  autoSyncIntervalMinutes: number;
+  contextMode?: ContextInjectMode;
+  devicePersonaSettings?: Record<string, DevicePersonaSetting>;
+  theme?: ThemeSettings;
+}
+
+export interface PersonaCard {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  systemPrompt: string;
+  anchorSummary: string;
+  avatarAssetId?: string;
+  tags: string[];
+  autoMemory?: PersonaAutoMemoryConfig;
+  relationship?: PersonaRelationship;
+  version: number;
+  updatedAt: string;
+  updatedByDevice: string;
+  deleted?: boolean;
+}
+
+export interface MemoryItem {
+  id: string;
+  personaId: string;
+  layer: MemoryLayer;
+  topic?: string;
+  title: string;
+  content: string;
+  tags: string[];
+  linkedAssetIds: string[];
+  importance: number; // 1-5
+  source?: MemorySource;
+  mood?: string;
+  createdAt: string;
+  updatedAt: string;
+  deviceId: string;
+  archived: boolean;
+}
+
+export interface AssetRecord {
+  id: string;
+  personaId: string;
+  sha256: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  summary: string;
+  tags: string[];
+  linkedMemoryIds: string[];
+  createdAt: string;
+  updatedAt: string;
+  deviceId: string;
+  archived: boolean;
+}
+
+export type VaultEventOp =
+  | "memory.upsert"
+  | "memory.archive"
+  | "asset.register"
+  | "asset.update"
+  | "asset.archive";
+
+export interface VaultEvent<TPayload = unknown> {
+  id: string; // ULID
+  ts: string; // ISO-8601
+  deviceId: string;
+  personaId: string;
+  op: VaultEventOp;
+  payload: TPayload;
+}
+
+export interface SessionHandoff {
+  id: string;
+  personaId: string;
+  deviceId: string;
+  deviceName: string;
+  workspacePath?: string;
+  summary: string;
+  nextSteps: string[];
+  linkedAssetIds: string[];
+  updatedAt: string;
+}
+
+export interface SyncState {
+  lastSyncAt: string | null;
+  lastError: string | null;
+  vaultManifestSynced?: boolean;
+  remoteEventEtags: Record<string, string>;
+  remotePersonaEtags?: Record<string, string>;
+  remoteHandoffEtags?: Record<string, string>;
+  remotePersonaVersions: Record<string, number>;
+  uploadedEventBytes: Record<string, number>;
+}
+
+export interface SyncReport {
+  pulledPersonas: number;
+  pushedPersonas: number;
+  pulledEventFiles: number;
+  pushedEventFiles: number;
+  uploadedBlobs: number;
+  uploadedThumbs: number;
+  pulledThumbs: number;
+  conflicts: Array<{ personaId: string; conflictSnapshotPath: string }>;
+  syncedAt: string;
+}
+
+export interface PairingBundle {
+  v: 1;
+  vaultId: string;
+  activePersonaId: string | null;
+  s3: S3Config;
+}
