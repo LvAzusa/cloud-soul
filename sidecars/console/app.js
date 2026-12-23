@@ -466,6 +466,7 @@ function openThemeStudioModal() {
   };
 
   const bindStudioEvents = (body) => {
+    enhanceAllNativeSelects(body);
     const patch = (delta, rerender = false) => {
       setTheme({ ...state.theme, ...delta }, true);
       if (rerender) {
@@ -594,6 +595,7 @@ function openThemeStudioModal() {
 $("btnThemeStudio").addEventListener("click", openThemeStudioModal);
 
 function switchTab(tabName) {
+  closeActiveCustomDropdown();
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "tab-" + tabName));
 }
@@ -613,13 +615,14 @@ function closeActiveCustomDropdown() {
   }
 }
 
-function mountCustomSelect(container, { options, value, placeholder = "请选择...", onChange }) {
+function mountCustomSelect(container, { options, getOptions, value, compact = false, allowWider = false, placeholder = "请选择...", onChange }) {
   let currentValue = value;
   let menuEl = null;
   let isOpen = false;
   let focusedIdx = -1;
+  const resolveOptions = () => (typeof getOptions === "function" ? getOptions() : options) || [];
 
-  container.className = "cs-select";
+  container.className = `cs-select${compact ? " compact" : ""}`;
   container.innerHTML = `
     <button type="button" class="cs-select-trigger" aria-haspopup="listbox" aria-expanded="false">
       <span class="cs-select-value">
@@ -634,13 +637,15 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
   const valBadge = container.querySelector(".cs-opt-badge");
 
   const renderTrigger = () => {
-    const hit = options.find((o) => o.value === currentValue) || options[0];
+    const opts = resolveOptions();
+    const hit = opts.find((o) => o.value === currentValue) || opts[0];
     if (!hit) {
       valText.textContent = placeholder;
       trigger.title = placeholder;
       valBadge.style.display = "none";
       return;
     }
+    currentValue = hit.value;
     valText.textContent = hit.label;
     trigger.title = hit.sub ? `${hit.label} — ${hit.sub}` : hit.label;
     if (hit.badge) {
@@ -655,17 +660,25 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
   const positionMenu = () => {
     if (!menuEl || !isOpen) return;
     const rect = trigger.getBoundingClientRect();
-    const modalRect = $("modalBox")?.getBoundingClientRect();
+    const inModal = Boolean(container.closest(".modal"));
+    const modalRect = inModal ? $("modalBox")?.getBoundingClientRect() : null;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const maxWidth = modalRect ? Math.min(rect.width, modalRect.width - 24) : Math.min(rect.width, vw - 16);
-    const width = Math.max(120, maxWidth);
+    let width;
+    if (modalRect) {
+      width = Math.max(120, Math.min(rect.width, modalRect.width - 24));
+    } else if (allowWider) {
+      const naturalW = Math.min(340, vw - 16);
+      width = Math.max(rect.width, Math.min(naturalW, Math.max(rect.width, 230)));
+    } else {
+      width = Math.max(120, Math.min(rect.width, vw - 16));
+    }
     const left = Math.max(8, Math.min(rect.left, vw - width - 8));
 
     const spaceBelow = vh - rect.bottom - 12;
     const spaceAbove = rect.top - 12;
     const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(110, Math.min(250, openUp ? spaceAbove : spaceBelow));
+    const maxHeight = Math.max(96, Math.min(260, openUp ? spaceAbove : spaceBelow));
 
     menuEl.style.width = `${width}px`;
     menuEl.style.maxWidth = `${width}px`;
@@ -709,6 +722,8 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
 
   const openMenu = () => {
     closeActiveCustomDropdown();
+    const opts = resolveOptions();
+    if (!opts.length) return;
     isOpen = true;
     activeDropdownCleanup = closeMenu;
     container.classList.add("open");
@@ -717,24 +732,34 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
     menuEl = document.createElement("div");
     menuEl.className = "cs-select-menu open";
     menuEl.setAttribute("role", "listbox");
-    menuEl.innerHTML = options.map((o, i) => `
-      <button type="button" class="cs-select-option ${o.value === currentValue ? "selected" : ""}" data-cs-idx="${i}" role="option" aria-selected="${o.value === currentValue}" title="${esc(o.sub ? `${o.label}\n${o.sub}` : o.label)}">
-        <div class="cs-opt-top">
-          <span class="cs-opt-label">${esc(o.label)}</span>
-          ${o.badge ? `<span class="cs-opt-badge ${esc(o.badgeClass || "")}">${esc(o.badge)}</span>` : ""}
-        </div>
-        ${o.sub ? `<div class="cs-opt-sub">${esc(o.sub)}</div>` : ""}
-      </button>
-    `).join("");
+    const checkSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+    menuEl.innerHTML = opts.map((o, i) => {
+      const isSel = o.value === currentValue;
+      if (compact) {
+        return `
+          <button type="button" class="cs-select-option compact ${isSel ? "selected" : ""}" data-cs-idx="${i}" role="option" aria-selected="${isSel}" title="${esc(o.label)}">
+            <span class="cs-opt-label">${esc(o.label)}</span>
+            ${isSel ? `<span class="cs-opt-check">${checkSvg}</span>` : ""}
+          </button>`;
+      }
+      return `
+        <button type="button" class="cs-select-option ${isSel ? "selected" : ""}" data-cs-idx="${i}" role="option" aria-selected="${isSel}" title="${esc(o.sub ? `${o.label}\n${o.sub}` : o.label)}">
+          <div class="cs-opt-top">
+            <span class="cs-opt-label">${esc(o.label)}</span>
+            ${o.badge ? `<span class="cs-opt-badge ${esc(o.badgeClass || "")}">${esc(o.badge)}</span>` : ""}
+          </div>
+          ${o.sub ? `<div class="cs-opt-sub">${esc(o.sub)}</div>` : ""}
+        </button>`;
+    }).join("");
 
     document.body.appendChild(menuEl);
-    focusedIdx = Math.max(0, options.findIndex((o) => o.value === currentValue));
+    focusedIdx = Math.max(0, opts.findIndex((o) => o.value === currentValue));
     positionMenu();
 
     menuEl.querySelectorAll("[data-cs-idx]").forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        selectOption(options[Number(btn.dataset.csIdx)]);
+        selectOption(opts[Number(btn.dataset.csIdx)]);
       };
     });
 
@@ -754,16 +779,18 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
   });
 
   trigger.addEventListener("keydown", (e) => {
+    const opts = resolveOptions();
+    if (!opts.length) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!isOpen) { openMenu(); return; }
       const delta = e.key === "ArrowDown" ? 1 : -1;
-      focusedIdx = (focusedIdx + delta + options.length) % options.length;
+      focusedIdx = (focusedIdx + delta + opts.length) % opts.length;
       menuEl.querySelectorAll(".cs-select-option").forEach((el, idx) => el.classList.toggle("focused", idx === focusedIdx));
       menuEl.querySelectorAll(".cs-select-option")[focusedIdx]?.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter" && isOpen && focusedIdx >= 0 && options[focusedIdx]) {
+    } else if (e.key === "Enter" && isOpen && focusedIdx >= 0 && opts[focusedIdx]) {
       e.preventDefault();
-      selectOption(options[focusedIdx]);
+      selectOption(opts[focusedIdx]);
     }
   });
 
@@ -774,8 +801,46 @@ function mountCustomSelect(container, { options, value, placeholder = "请选择
       currentValue = nextVal;
       renderTrigger();
     },
+    sync: renderTrigger,
     close: closeMenu
   };
+}
+
+function enhanceNativeSelect(selectEl) {
+  if (!selectEl || selectEl.dataset.csEnhanced === "1") {
+    selectEl?._csSync?.();
+    return;
+  }
+  selectEl.dataset.csEnhanced = "1";
+  const isVault = selectEl.classList.contains("vault-scope-select");
+  const wrapper = document.createElement("div");
+  selectEl.classList.add("cs-native-hidden");
+  selectEl.tabIndex = -1;
+  selectEl.setAttribute("aria-hidden", "true");
+  selectEl.insertAdjacentElement("afterend", wrapper);
+
+  const ctrl = mountCustomSelect(wrapper, {
+    compact: true,
+    allowWider: isVault,
+    value: selectEl.value,
+    getOptions: () => Array.from(selectEl.options).map((o) => ({ value: o.value, label: o.textContent || o.value })),
+    onChange: (val) => {
+      selectEl.value = val;
+      selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  });
+  if (isVault) wrapper.classList.add("vault-scope-select");
+
+  selectEl._csSync = () => ctrl.setValue(selectEl.value);
+  selectEl.addEventListener("change", () => ctrl.setValue(selectEl.value));
+}
+
+function enhanceAllNativeSelects(root = document) {
+  root.querySelectorAll("select").forEach((sel) => enhanceNativeSelect(sel));
+}
+
+function syncNativeSelect(el) {
+  if (el && typeof el._csSync === "function") el._csSync();
 }
 
 function isModalOpen() {
@@ -790,6 +855,7 @@ function openModal({ title, bodyHtml, footerHtml = "", wide = false, onMount }) 
   $("modalBox").classList.toggle("wide", Boolean(wide));
   $("modalBackdrop").classList.add("open");
   if (onMount) onMount($("modalBody"), $("modalFooter"));
+  enhanceAllNativeSelects($("modalBody"));
 }
 
 function closeModal() {
@@ -893,7 +959,10 @@ function renderVaultScopeSelectors() {
 
   for (const selId of ["memVaultSelect", "assetVaultSelect"]) {
     const el = $(selId);
-    if (el) el.innerHTML = optionsHtml;
+    if (el) {
+      el.innerHTML = optionsHtml;
+      syncNativeSelect(el);
+    }
   }
 
   const curCounts = curId ? (state.perPersonaCounts[curId] || { memories: 0, autoMemories: 0, assets: 0 }) : { memories: 0, autoMemories: 0, assets: 0 };
@@ -958,7 +1027,11 @@ async function loadStatus() {
   $("chkAutoSyncStart").checked = Boolean(status.autoSyncOnStart);
   $("chkAutoSyncWrite").checked = state.autoSyncWrite;
   $("selAutoSyncInterval").value = String(status.autoSyncIntervalMinutes ?? 5);
-  if ($("selContextMode")) $("selContextMode").value = status.contextMode || "compact";
+  syncNativeSelect($("selAutoSyncInterval"));
+  if ($("selContextMode")) {
+    $("selContextMode").value = status.contextMode || "compact";
+    syncNativeSelect($("selContextMode"));
+  }
 
   if (status.s3.configured) {
     $("sEndpoint").value = status.s3.endpoint || "";
@@ -1471,6 +1544,7 @@ function openLocalToneModal(card, initialPreset) {
           const tpl = templates[Number(btn.dataset.ltTpl)];
           if (!tpl) return;
           presetSel.value = tpl.preset;
+          syncNativeSelect(presetSel);
           syncPresetDesc();
           body.querySelector("#ltCustomTone").value = tpl.tone;
         };
@@ -2912,6 +2986,7 @@ window.addEventListener("focus", () => {
   refreshAll().catch(() => {});
 });
 
+enhanceAllNativeSelects(document);
 refreshAll().catch((e) => {
   $("brandSub").textContent = "连接异常：" + (e?.message || String(e));
   toast(e?.message || String(e), "err");
