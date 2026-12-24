@@ -1,9 +1,9 @@
-const CACHE_NAME = "cloud-soul-shell-v4";
+const CACHE_NAME = "cloud-soul-shell-v8";
 const SHELL_ASSETS = [
   "/",
-  "/index.html",
   "/styles.css",
   "/app.js",
+  "/theme-studio.js",
   "/manifest.webmanifest",
   "/icons/apple-touch-icon.png",
   "/icons/icon-192.png"
@@ -49,6 +49,10 @@ self.addEventListener("fetch", (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request))
+      .catch(() =>
+        caches.match(request).then((hit) =>
+          hit || (request.mode === "navigate" ? caches.match("/") : undefined)
+        )
+      )
   );
 });

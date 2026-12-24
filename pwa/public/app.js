@@ -3,11 +3,17 @@
  * injection; Markdown is rendered by a small safe renderer (no raw HTML passthrough).
  */
 
+import {
+  initThemeStudio,
+  syncThemeStudioData,
+  updateThemeSettings
+} from "./theme-studio.js";
+
 const TAB_META = {
   chat: { title: "对话", subtitle: "随时续上云端记忆与对话" },
   journal: { title: "手记", subtitle: "多端零冲突回忆时间轴" },
   gallery: { title: "资源库", subtitle: "轻缩略图秒开 · 点击查看原图" },
-  status: { title: "状态", subtitle: "云端配置、人设与待确认队列" }
+  status: { title: "我的", subtitle: "人设羁绊、主题外观与云端金库" }
 };
 
 const LAYER_LABELS = { core: "核心", topic: "主题", journal: "手记" };
@@ -41,7 +47,7 @@ const state = {
   memoryShowArchived: false,
   memoryQuery: "",
   memoryNewestFirst: true,
-  memoryView: "cards",
+  memoryView: "timeline",
   editingMemoryId: null,
   memoryAssetSelection: new Set(),
   memoryDraftContext: null, // { proposalMessageId } when saving a proposal via the modal
@@ -70,6 +76,105 @@ const state = {
   lightboxAssetId: null,
   approvalDraft: null
 };
+
+const modalCloseTimers = new Map();
+
+function svgIcon(name, extraClass = "") {
+  return `<svg class="icon${extraClass ? ` ${extraClass}` : ""}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+}
+
+function updateModalBodyState() {
+  const anyOpen = Array.from(document.querySelectorAll(".modal-backdrop")).some(
+    (el) => !el.hidden && !el.classList.contains("is-closing")
+  );
+  document.body.classList.toggle("modal-open", anyOpen);
+}
+
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const pending = modalCloseTimers.get(el);
+  if (pending) {
+    clearTimeout(pending);
+    modalCloseTimers.delete(el);
+  }
+  el.hidden = false;
+  el.classList.remove("is-closing", "is-dragging");
+  const surface = el.querySelector(":scope > .modal-surface");
+  if (surface) {
+    surface.style.removeProperty("transition");
+    surface.style.removeProperty("transform");
+  }
+  // Force a style flush so the opening transition always plays from its start state.
+  void el.offsetWidth;
+  el.classList.add("is-open");
+  updateModalBodyState();
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (!el || el.hidden) return;
+  el.classList.remove("is-open", "is-dragging");
+  el.classList.add("is-closing");
+  updateModalBodyState();
+  const pending = modalCloseTimers.get(el);
+  if (pending) clearTimeout(pending);
+  const timer = setTimeout(() => {
+    el.hidden = true;
+    el.classList.remove("is-closing", "is-open", "is-dragging");
+    const surface = el.querySelector(":scope > .modal-surface");
+    if (surface) {
+      surface.style.removeProperty("transition");
+      surface.style.removeProperty("transform");
+    }
+    modalCloseTimers.delete(el);
+    updateModalBodyState();
+  }, 390);
+  modalCloseTimers.set(el, timer);
+}
+
+function shakeLoginCard() {
+  const card = document.querySelector("#loginModal .login-card");
+  if (!card) return;
+  card.classList.remove("is-shaking");
+  void card.offsetWidth;
+  card.classList.add("is-shaking");
+  card.addEventListener(
+    "animationend",
+    () => {
+      card.classList.remove("is-shaking");
+    },
+    { once: true }
+  );
+  setTimeout(() => card.classList.remove("is-shaking"), 500);
+}
+
+function updateTabIndicator() {
+  const indicator = document.getElementById("tabIndicator");
+  const mobileButtons = Array.from(document.querySelectorAll(".mobile-nav-btn"));
+  if (!indicator || mobileButtons.length === 0) return;
+  const activeIndex = Math.max(
+    0,
+    mobileButtons.findIndex((btn) => btn.classList.contains("active"))
+  );
+  indicator.style.transform = `translate3d(${activeIndex * 100}%, 0, 0)`;
+  mobileButtons.forEach((btn) => {
+    if (btn.classList.contains("active")) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+}
+
+function updateMemorySegmentIndicator() {
+  const seg = document.getElementById("memoryLayerFilters");
+  const thumb = document.getElementById("memorySegmentThumb");
+  if (!seg || !thumb) return;
+  const active = seg.querySelector(".seg-btn.active");
+  if (!active) return;
+  const width = active.offsetWidth;
+  if (!width) return;
+  thumb.style.width = `${width}px`;
+  thumb.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+}
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -152,7 +257,11 @@ function showToast(message) {
 
 class AuthRequiredError extends Error {}
 function showLogin() {
-  document.getElementById("loginModal").hidden = false;
+  openModal("loginModal");
+  setTimeout(() => {
+    const input = document.getElementById("loginPassword");
+    if (input && !document.getElementById("loginModal").hidden) input.focus();
+  }, 120);
 }
 
 /** fetch wrapper: surfaces 401 by showing the login modal and throwing AuthRequiredError. */
@@ -236,7 +345,7 @@ function renderMarkdown(text) {
         i += 1;
       }
       i += 1; // closing fence (or end)
-      html += `<div class="md-code-block"><div class="md-code-head"><span>${escapeHtml(lang || "code")}</span><button type="button" class="md-copy" data-copy-code>复制</button></div><pre><code>${escapeHtml(code.join("\n"))}</code></pre></div>`;
+      html += `<div class="md-code-block"><div class="md-code-head"><span>${escapeHtml(lang || "code")}</span><button type="button" class="md-copy" data-copy-code>${svgIcon("copy")}<span>复制</span></button></div><pre><code>${escapeHtml(code.join("\n"))}</code></pre></div>`;
       continue;
     }
 
@@ -360,6 +469,9 @@ function normalizeStoredSession(raw) {
             }
           : {}),
         ...(m.reasoning ? { reasoning: String(m.reasoning) } : {}),
+        ...(Number.isFinite(Number(m.reasoningMs)) && Number(m.reasoningMs) > 0
+          ? { reasoningMs: Number(m.reasoningMs) }
+          : {}),
         ...(m.partial ? { partial: true } : {}),
         ...(m.error ? { error: String(m.error) } : {}),
         ...(m.endpointId ? { endpointId: String(m.endpointId) } : {}),
@@ -568,8 +680,8 @@ function renderSessionMenu() {
           <span class="session-name">${escapeHtml(s.name)}</span>
           <small>${s.messages.length} 条 · ${escapeHtml(formatShortDate(s.updatedAt) || "")}</small>
         </button>
-        <button type="button" class="session-icon-btn" data-rename-session="${escapeHtml(s.id)}" title="重命名" aria-label="重命名会话">✎</button>
-        <button type="button" class="session-icon-btn" data-delete-session="${escapeHtml(s.id)}" title="删除" aria-label="删除会话">🗑</button>
+        <button type="button" class="session-icon-btn" data-rename-session="${escapeHtml(s.id)}" title="重命名" aria-label="重命名会话">${svgIcon("edit")}</button>
+        <button type="button" class="session-icon-btn" data-delete-session="${escapeHtml(s.id)}" title="删除" aria-label="删除会话">${svgIcon("trash")}</button>
       </div>`
     )
     .join("");
@@ -590,14 +702,18 @@ function renderEndpointSelector() {
     state.endpointChoice = "";
   }
   select.innerHTML =
-    `<option value="">自动容错（主→备）</option>` +
+    `<option value="">自动容错</option>` +
     enabled
       .map(
         (e) =>
-          `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}${e.isPrimary ? "（主）" : ""} · ${escapeHtml(e.model)}</option>`
+          `<option value="${escapeHtml(e.id)}" title="${escapeHtml(e.name)}${e.isPrimary ? "（主）" : ""} · ${escapeHtml(e.model)}">${escapeHtml(e.name)}${e.isPrimary ? "（主）" : ""} · ${escapeHtml(e.model)}</option>`
       )
       .join("");
   select.value = state.endpointChoice;
+  const selectedEndpoint = enabled.find((e) => e.id === state.endpointChoice);
+  select.title = selectedEndpoint
+    ? `${selectedEndpoint.name}${selectedEndpoint.isPrimary ? "（主）" : ""} · ${selectedEndpoint.model}`
+    : "自动容错（主→备）· 主端点失败时自动切换备用端点";
 }
 
 function renderHandoffStrip() {
@@ -619,7 +735,7 @@ function renderHandoffStrip() {
       const title = handoff.sourceSessionTitle
         ? ` · ${escapeHtml(handoff.sourceSessionTitle)}`
         : "";
-      bar.innerHTML = `<span class="handoff-auto-text">${auto ? "✓ 已自动续上来自" : "✓ 已接入来自"} <strong>${source}</strong> 的接力${title}</span>${
+      bar.innerHTML = `<span class="handoff-auto-text">${svgIcon("check")}${auto ? "已自动续上来自" : "已接入来自"} <strong>${source}</strong> 的接力${title}</span>${
         isHandoffActive(handoff)
           ? `<button type="button" class="btn-secondary btn-xs" id="btnHandoffBarComplete">标记完成接力</button>`
           : ""
@@ -646,7 +762,7 @@ function renderAttachmentBar() {
       (item) => `<div class="attach-chip">
         <img src="${escapeHtml(item.dataUrl)}" alt="${escapeHtml(item.name || "图片")}" />
         <span class="attach-name">${escapeHtml(truncate(item.name || "图片", 18))}</span>
-        <button type="button" class="attach-remove" data-remove-attachment="${escapeHtml(item.id)}" aria-label="移除图片">✕</button>
+        <button type="button" class="attach-remove" data-remove-attachment="${escapeHtml(item.id)}" aria-label="移除图片">${svgIcon("close")}</button>
       </div>`
     )
     .join("");
@@ -663,12 +779,12 @@ function renderProposalCard(msg) {
   if (!holder || !holder.proposal) return "";
   const p = holder.proposal;
   if (holder.state === "saved") {
-    return `<div class="proposal-card saved"><span class="proposal-saved">✓ 已存入手记：${escapeHtml(p.title)}</span></div>`;
+    return `<div class="proposal-card saved"><span class="proposal-saved">${svgIcon("check")}已存入手记：${escapeHtml(p.title)}</span></div>`;
   }
   if (holder.state === "ignored") return "";
   return `<div class="proposal-card">
     <div class="proposal-head">
-      <span class="proposal-badge">✨ 想记下这段回忆</span>
+      <span class="proposal-badge">${svgIcon("sparkles")}想记下这段回忆</span>
       <span class="proposal-meta">${p.mood ? `${escapeHtml(p.mood)} · ` : ""}重要度 ${escapeHtml(String(p.importance ?? 4))}</span>
     </div>
     <strong class="proposal-title">${escapeHtml(p.title)}</strong>
@@ -676,7 +792,7 @@ function renderProposalCard(msg) {
     <div class="tag-row">${(p.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
     <div class="proposal-actions">
       <button type="button" class="btn-primary btn-xs" data-chat-action="proposal-save">一键入库</button>
-      <button type="button" class="btn-secondary btn-xs" data-chat-action="proposal-edit">编辑后存</button>
+      <button type="button" class="btn-secondary btn-xs" data-chat-action="proposal-edit">编辑</button>
       <button type="button" class="btn-secondary btn-xs" data-chat-action="proposal-ignore">忽略</button>
     </div>
   </div>`;
@@ -710,8 +826,12 @@ function messageHtml(msg) {
       : isStreaming
         ? `<span class="thinking-dots">思考中…</span>`
         : "";
+  const reasoningSeconds =
+    typeof msg.reasoningMs === "number" && msg.reasoningMs > 0
+      ? ` ${(msg.reasoningMs / 1000).toFixed(1)}s`
+      : "";
   const reasoningHtml = msg.reasoning
-    ? `<details class="reasoning-block"><summary>思考过程</summary><div class="reasoning-text">${escapeHtml(msg.reasoning)}</div></details>`
+    ? `<details class="reasoning-block"><summary>${svgIcon("brain", "reasoning-summary-icon")}<span>已思考${reasoningSeconds}</span>${svgIcon("chevron-right", "reasoning-chevron")}</summary><div class="reasoning-text">${escapeHtml(msg.reasoning)}</div></details>`
     : "";
   const partialHtml = msg.partial
     ? `<div class="partial-actions">
@@ -751,13 +871,13 @@ function renderChatFeed() {
       ? `已加载 ${state.vault?.counts?.memories ?? 0} 条云端记忆，当前有 ${endpoints.length} 个可用模型端点。发一句消息，或点下方按钮从相册/资源库添加一张图片。`
       : "已加载云端记忆，但还没有可用的模型端点。请在桌面端完成 PWA 运行配置，或在 .dev.vars 填入 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL。";
     feed.innerHTML = `<div class="empty-card">
-      <div class="star-badge">✦</div>
+      <div class="star-badge">${svgIcon("sparkles")}</div>
       <h2>${escapeHtml(name)} · 云端小屋</h2>
       <p>${escapeHtml(desc)}</p>
       ${
         isHandoffActive(state.vault?.handoff)
           ? session?.handoffContext?.handoffId === state.vault?.handoff?.id
-            ? `<p class="empty-hint">✓ 已带入接力快照，发一句消息就能接着聊；也可点击右上角「接力」查看或标记完成。</p>`
+            ? `<p class="empty-hint">已带入接力快照，发一句消息就能接着聊；也可点击上方「接力」查看或标记完成。</p>`
             : `<p class="empty-hint">检测到待接力快照，可点击右上角「接力」查看，或直接新开对话自动续上。</p>`
           : ""
       }
@@ -805,7 +925,10 @@ function renderChatAll() {
 
 function setSendState(streaming) {
   const btn = document.getElementById("btnSendChat");
-  btn.textContent = streaming ? "停止" : "发送";
+  const label = document.getElementById("btnSendLabel");
+  if (label) label.textContent = streaming ? "停止生成" : "发送消息";
+  btn.setAttribute("aria-label", streaming ? "停止生成" : "发送消息");
+  btn.setAttribute("aria-pressed", String(Boolean(streaming)));
   btn.classList.toggle("stop-btn", streaming);
   document.getElementById("btnSummarizeMemory").disabled = streaming;
 }
@@ -854,10 +977,14 @@ function handleChatEvent(ev, assistant) {
       break;
     }
     case "reasoning": {
+      if (!assistant.reasoningStartedAt) assistant.reasoningStartedAt = Date.now();
       assistant.reasoning = (assistant.reasoning || "") + ev.content;
       break;
     }
     case "delta": {
+      if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
+        assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
+      }
       assistant.content = (assistant.content || "") + ev.content;
       updateStreamingMessageDom(assistant);
       scrollFeedToBottom();
@@ -883,6 +1010,9 @@ function handleChatEvent(ev, assistant) {
       break;
     }
     case "done": {
+      if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
+        assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
+      }
       assistant.model = ev.model || assistant.model;
       assistant.endpointId = ev.endpointId || assistant.endpointId;
       assistant.endpointName = ev.endpointName || assistant.endpointName;
@@ -1188,9 +1318,10 @@ async function summarizeChatToMemory() {
     return;
   }
   const btn = document.getElementById("btnSummarizeMemory");
+  const btnLabel = document.getElementById("btnSummarizeLabel");
   state.summarizing = true;
   btn.disabled = true;
-  btn.textContent = "提炼中...";
+  if (btnLabel) btnLabel.textContent = "提炼中…";
   try {
     const res = await api("/api/chat/summarize-memory", {
       method: "POST",
@@ -1214,7 +1345,7 @@ async function summarizeChatToMemory() {
   } finally {
     state.summarizing = false;
     btn.disabled = Boolean(state.streaming);
-    btn.textContent = "AI 提炼手记";
+    if (btnLabel) btnLabel.textContent = "AI 提炼";
   }
 }
 
@@ -1355,7 +1486,7 @@ function renderHandoffNoticeCard() {
   const steps = (handoff.nextSteps || []).slice(0, 4);
   card.innerHTML = `
     <div class="handoff-notice-head">
-      <span class="handoff-notice-badge">🤝 接力</span>
+      <span class="handoff-notice-badge">${svgIcon("handoff")}接力</span>
       <strong>收到接力快照 · 来自 ${escapeHtml(handoff.deviceName || "未知设备")}${handoff.sourceSessionTitle ? " · " + escapeHtml(handoff.sourceSessionTitle) : ""}</strong>
     </div>
     <p class="handoff-notice-summary">${escapeHtml(handoff.summary || "")}</p>
@@ -1511,11 +1642,11 @@ function openHandoffModal() {
   hint.hidden = true;
   hint.textContent = "";
   document.getElementById("handoffError").hidden = true;
-  document.getElementById("handoffModal").hidden = false;
+  openModal("handoffModal");
 }
 
 function closeHandoffModal() {
-  document.getElementById("handoffModal").hidden = true;
+  closeModal("handoffModal");
 }
 
 async function submitHandoffFromModal(openNewChat) {
@@ -1596,13 +1727,15 @@ async function generateHandoffDraftWithAi() {
     return;
   }
   const btn = document.getElementById("btnHandoffAiDraft");
+  const btnLabel = document.getElementById("btnHandoffAiDraftLabel");
   const errorEl = document.getElementById("handoffError");
   const hintEl = document.getElementById("handoffDraftHint");
   errorEl.hidden = true;
   hintEl.hidden = true;
   btn.disabled = true;
-  const originalText = btn.textContent;
-  btn.textContent = "提炼中...";
+  const originalText = btnLabel ? btnLabel.textContent : btn.textContent;
+  if (btnLabel) btnLabel.textContent = "提炼中…";
+  else btn.textContent = "提炼中…";
   try {
     const res = await api("/api/chat/summarize-handoff", {
       method: "POST",
@@ -1639,7 +1772,8 @@ async function generateHandoffDraftWithAi() {
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = originalText;
+    if (btnLabel) btnLabel.textContent = originalText;
+    else btn.textContent = originalText;
   }
 }
 
@@ -1820,11 +1954,11 @@ function openAssetPicker() {
         )
         .join("")
     : `<p class="form-hint">资源库中还没有图片，先去「资源库」上传一张吧。</p>`;
-  document.getElementById("assetPickerModal").hidden = false;
+  openModal("assetPickerModal");
 }
 
 function closeAssetPicker() {
-  document.getElementById("assetPickerModal").hidden = true;
+  closeModal("assetPickerModal");
 }
 
 async function pickGalleryAsset(asset) {
@@ -1874,7 +2008,40 @@ function memoryDayKey(m) {
   return String(m.createdAt || m.updatedAt || "").slice(0, 10) || "未知日期";
 }
 
-function memoryCardHtml(m, assetsById) {
+function memoryClock(m) {
+  const match = /^\d{4}-\d{2}-\d{2}[ T](\d{2}:\d{2})/.exec(m.title || "");
+  if (match) return match[1];
+  const d = new Date(m.createdAt || m.updatedAt || 0);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function memoryDayLabel(day) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const target = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(target.getTime())) return day;
+  const diffDays = Math.round((today.getTime() - target.getTime()) / 86400000);
+  let suffix = "";
+  if (diffDays === 0) suffix = "今天";
+  else if (diffDays === 1) suffix = "昨天";
+  else if (diffDays === 2) suffix = "前天";
+  else if (diffDays > 2 && diffDays < 7) suffix = `${diffDays} 天前`;
+  return suffix ? `${day} · ${suffix}` : day;
+}
+
+function memoryImportanceHtml(n) {
+  const count = Math.max(1, Math.min(5, Number(n) || 3));
+  let stars = "";
+  for (let i = 1; i <= 5; i += 1) {
+    stars += `<svg class="icon importance-star${i <= count ? " is-on" : ""}" aria-hidden="true"><use href="#i-star"></use></svg>`;
+  }
+  return `<div class="memory-importance" aria-label="重要度 ${count} 星">${stars}</div>`;
+}
+
+function memoryCardHtml(m, assetsById, opts = {}) {
   const linkedAssets = (m.linkedAssetIds || []).map((id) => assetsById.get(id)).filter(Boolean);
   const linkedHtml = linkedAssets.length
     ? `<div class="linked-thumbs">${linkedAssets
@@ -1885,29 +2052,36 @@ function memoryCardHtml(m, assetsById) {
         .join("")}</div>`
     : "";
   const pending = hasPendingApproval("memory.archive", m.id);
-  return `<article class="memory-card ${m.archived ? "archived" : ""}" data-memory-id="${escapeHtml(m.id)}">
-    <div class="memory-head">
-      <h3>${escapeHtml(m.title)}</h3>
-      <div class="memory-badges">
+  const clock = opts.timeline ? memoryClock(m) : "";
+  const layer = ["core", "topic", "journal"].includes(m.layer) ? m.layer : "journal";
+  const tagHtml = (m.tags || [])
+    .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
+    .join("");
+  return `<article class="memory-card ${opts.timeline ? "timeline-card" : ""} ${m.archived ? "archived" : ""}" data-memory-id="${escapeHtml(m.id)}">
+    ${opts.timeline ? '<span class="timeline-node" aria-hidden="true"></span>' : ""}
+    <div class="memory-card-top">
+      <div class="memory-meta-left">
+        ${clock ? `<span class="memory-time">${escapeHtml(clock)}</span>` : ""}
+        ${m.mood ? `<span class="badge mood">${escapeHtml(m.mood)}</span>` : ""}
+        ${m.source === "auto" ? `<span class="badge auto-pill">自主回忆</span>` : ""}
         ${pending ? `<span class="badge pending-pill">待桌面确认</span>` : ""}
         ${m.archived ? `<span class="badge archived-pill">已归档</span>` : ""}
-        ${m.source === "auto" ? `<span class="badge auto-pill">自主回忆</span>` : ""}
-        ${m.mood ? `<span class="badge mood">${escapeHtml(m.mood)}</span>` : ""}
-        <span class="badge layer-${escapeHtml(m.layer)}">${LAYER_LABELS[m.layer] || escapeHtml(m.layer)}</span>
+        <span class="badge layer-${layer}">${LAYER_LABELS[layer] || escapeHtml(layer)}</span>
       </div>
+      ${memoryImportanceHtml(m.importance)}
     </div>
-    <div class="memory-body">${escapeHtml(m.content)}</div>
+    <h3>${escapeHtml(m.title)}</h3>
+    <p class="memory-body">${escapeHtml(m.content)}</p>
     ${linkedHtml}
-    <div class="tag-row">
-      ${(m.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}
-    </div>
+    ${tagHtml ? `<div class="tag-row">${tagHtml}</div>` : ""}
     <div class="memory-foot">
-      <span>${escapeHtml(formatDate(m.updatedAt || m.createdAt))}</span>
-      <span>重要度 ${"★".repeat(Math.max(1, Math.min(5, m.importance || 3)))}</span>
-    </div>
-    <div class="memory-actions">
-      ${m.archived ? "" : `<button class="btn-ghost btn-xs" data-memory-action="edit" type="button">编辑</button>`}
-      ${!m.archived && !pending ? `<button class="btn-ghost btn-xs danger-text" data-memory-action="request-archive" type="button">申请归档</button>` : ""}
+      <div class="memory-foot-meta">
+        <span>${escapeHtml(formatDate(m.updatedAt || m.createdAt) || "未记录时间")}</span>
+      </div>
+      <div class="memory-actions">
+        ${m.archived ? "" : `<button class="btn-ghost btn-xs" data-memory-action="edit" type="button">${svgIcon("edit")}<span>编辑</span></button>`}
+        ${!m.archived && !pending ? `<button class="btn-ghost btn-xs danger-text" data-memory-action="request-archive" type="button">${svgIcon("archive")}<span>申请归档</span></button>` : ""}
+      </div>
     </div>
   </article>`;
 }
@@ -1916,12 +2090,33 @@ function renderMemories() {
   const listEl = document.getElementById("memoryList");
   const allMemories = state.vault?.memories || [];
   const assetsById = new Map((state.vault?.assets || []).map((a) => [a.id, a]));
+  listEl.classList.toggle("timeline-view", state.memoryView === "timeline");
+
+  document.querySelectorAll("#memoryLayerFilters .seg-btn").forEach((btn) => {
+    const active = btn.dataset.layer === state.memoryLayer;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  const autoChip = document.getElementById("chipAutoMemory");
+  if (autoChip) {
+    autoChip.classList.toggle("active", state.memoryAutoOnly);
+    autoChip.setAttribute("aria-pressed", String(state.memoryAutoOnly));
+  }
+  const archivedCheck = document.getElementById("chkMemoryArchived");
+  if (archivedCheck) archivedCheck.checked = state.memoryShowArchived;
+  const timelineBtn = document.getElementById("btnMemoryViewTimeline");
+  const cardsBtn = document.getElementById("btnMemoryViewCards");
+  if (timelineBtn) timelineBtn.classList.toggle("active", state.memoryView === "timeline");
+  if (cardsBtn) cardsBtn.classList.toggle("active", state.memoryView === "cards");
+  const sortLabel = document.getElementById("btnSortLabel");
+  if (sortLabel) sortLabel.textContent = state.memoryNewestFirst ? "最新优先" : "最早优先";
+  requestAnimationFrame(updateMemorySegmentIndicator);
 
   if (allMemories.length === 0) {
     listEl.innerHTML = `<div class="empty-card">
-      <div class="star-badge">📔</div>
+      <div class="star-badge">${svgIcon("journal")}</div>
       <h2>暂无云端回忆</h2>
-      <p>连接真实 R2 金库后，所有 core / topic / journal 记忆都会自动重放显示在这里。也可以点右上角「＋ 写手记」写下第一条。</p>
+      <p>连接真实 R2 金库后，所有 core / topic / journal 记忆都会自动重放显示在这里。也可以点上方「写手记」写下第一条。</p>
     </div>`;
     return;
   }
@@ -1953,13 +2148,13 @@ function renderMemories() {
     for (const m of filtered) {
       const day = memoryDayKey(m);
       if (day !== currentDay) {
-        if (currentDay !== null) html += `</div></div>`;
-        html += `<div class="timeline-day"><div class="timeline-date"><span>${escapeHtml(day)}</span></div><div class="timeline-items">`;
+        if (currentDay !== null) html += `</div></div></section>`;
+        html += `<section class="timeline-day"><div class="timeline-date"><span class="timeline-date-dot" aria-hidden="true"></span><span>${escapeHtml(memoryDayLabel(day))}</span></div><div class="timeline-rail"><div class="timeline-items">`;
         currentDay = day;
       }
-      html += memoryCardHtml(m, assetsById);
+      html += memoryCardHtml(m, assetsById, { timeline: true });
     }
-    if (currentDay !== null) html += `</div></div>`;
+    if (currentDay !== null) html += `</div></div></section>`;
     html += `</div>`;
     listEl.innerHTML = html;
   } else {
@@ -1983,7 +2178,7 @@ function renderMemoryAssetPicker() {
     .map(
       (a) => `<button type="button" class="asset-pick ${state.memoryAssetSelection.has(a.id) ? "selected" : ""}" data-pick-asset="${escapeHtml(a.id)}" title="${escapeHtml(a.filename)}">
         <img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" />
-        <span class="pick-check" aria-hidden="true">✓</span>
+        <span class="pick-check" aria-hidden="true">${svgIcon("check")}</span>
       </button>`
     )
     .join("");
@@ -2009,12 +2204,12 @@ function openMemoryModal(prefill = {}) {
   document.getElementById("btnSubmitMemory").textContent = prefill.id ? "保存修改" : "同步到云端";
   updateMemoryTopicVisibility();
   renderMemoryAssetPicker();
-  document.getElementById("memoryModal").hidden = false;
+  openModal("memoryModal");
   setTimeout(() => document.getElementById("memTitle").focus(), 30);
 }
 
 function closeMemoryModal() {
-  document.getElementById("memoryModal").hidden = true;
+  closeModal("memoryModal");
   state.editingMemoryId = null;
   state.memoryDraftContext = null;
   document.getElementById("memEditId").value = "";
@@ -2046,14 +2241,21 @@ function assetCardHtml(asset) {
   const pending =
     hasPendingApproval("asset.archive", asset.id) ||
     hasPendingApproval("asset.set_avatar", asset.id);
+  const tagLine =
+    (asset.tags || [])
+      .slice(0, 3)
+      .map((tag) => `#${tag}`)
+      .join(" · ") ||
+    asset.summary ||
+    "未添加标签";
   return `<button class="asset-card" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-thumb-wrap">
-      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" />
-      ${asset.archived ? `<span class="thumb-flag">已归档</span>` : pending ? `<span class="thumb-flag">待确认</span>` : ""}
+      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
+      ${pending ? `<span class="thumb-flag">待桌面确认</span>` : asset.archived ? `<span class="thumb-flag archived">已归档</span>` : ""}
     </div>
-    <div class="asset-caption">
+    <div class="asset-scrim">
       <strong>${escapeHtml(asset.filename)}</strong>
-      <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
+      <p>${escapeHtml(tagLine)}</p>
     </div>
   </button>`;
 }
@@ -2064,10 +2266,10 @@ function assetRowHtml(asset) {
     hasPendingApproval("asset.set_avatar", asset.id);
   return `<button class="asset-row" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-row-thumb">
-      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" />
+      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
     </div>
     <div class="asset-row-info">
-      <strong>${escapeHtml(asset.filename)} ${asset.archived ? '<span class="badge archived-pill">已归档</span>' : pending ? '<span class="badge pending-pill">待确认</span>' : ""}</strong>
+      <strong>${escapeHtml(asset.filename)} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
       <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
       <div class="tag-row">${(asset.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
     </div>
@@ -2076,6 +2278,40 @@ function assetRowHtml(asset) {
       <span>${escapeHtml(formatShortDate(asset.createdAt))}</span>
     </div>
   </button>`;
+}
+
+function wireThumbLoading(root) {
+  if (!root) return;
+  root
+    .querySelectorAll(".asset-thumb-wrap img, .asset-row-thumb img")
+    .forEach((img) => {
+      const wrap = img.closest(".asset-thumb-wrap, .asset-row-thumb");
+      if (!wrap) return;
+      const loaded = () => wrap.classList.add("is-loaded");
+      const failed = () => wrap.classList.add("is-loaded", "is-error");
+      if (img.complete) {
+        if (img.naturalWidth > 0) loaded();
+        else failed();
+      } else {
+        img.addEventListener("load", loaded, { once: true });
+        img.addEventListener("error", failed, { once: true });
+      }
+    });
+}
+
+function visibleGalleryAssets() {
+  const allAssets = state.vault?.assets || [];
+  const scoped = allAssets.filter((a) => state.galleryShowArchived || !a.archived);
+  const q = state.galleryQuery.trim().toLowerCase();
+  let filtered = scoped.filter(
+    (a) => state.galleryTag === "全部" || (a.tags || []).includes(state.galleryTag)
+  );
+  if (q) {
+    filtered = filtered.filter((a) =>
+      `${a.filename}\n${a.summary || ""}\n${(a.tags || []).join(" ")}`.toLowerCase().includes(q)
+    );
+  }
+  return filtered;
 }
 
 function renderGallery() {
@@ -2099,9 +2335,9 @@ function renderGallery() {
     filterRow.innerHTML = "";
     countEl.textContent = "0 项资源";
     grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1">
-      <div class="star-badge">🖼️</div>
+      <div class="star-badge">${svgIcon("image")}</div>
       <h2>云端资源库暂无内容</h2>
-      <p>${allowUpload ? "点击右上角「＋ 上传图片」从手机相册添加第一张照片，或让电脑端同步资源。" : "桌面端已关闭手机端上传图片权限；可在电脑端同步资源，或开启上传权限后再试。"}</p>
+      <p>${allowUpload ? "点击右上角「上传」从手机相册添加第一张照片，或让电脑端同步资源。" : "桌面端已关闭手机端上传图片权限；可在电脑端同步资源，或开启上传权限后再试。"}</p>
     </div>`;
     return;
   }
@@ -2120,13 +2356,7 @@ function renderGallery() {
     )
     .join("");
 
-  const q = state.galleryQuery.trim().toLowerCase();
-  let filtered = scoped.filter((a) => state.galleryTag === "全部" || (a.tags || []).includes(state.galleryTag));
-  if (q) {
-    filtered = filtered.filter((a) =>
-      `${a.filename}\n${a.summary || ""}\n${(a.tags || []).join(" ")}`.toLowerCase().includes(q)
-    );
-  }
+  const filtered = visibleGalleryAssets();
   countEl.textContent = `${filtered.length} / ${scoped.length} 项资源`;
 
   if (filtered.length === 0) {
@@ -2137,6 +2367,7 @@ function renderGallery() {
   grid.innerHTML = filtered
     .map((asset) => (state.galleryView === "list" ? assetRowHtml(asset) : assetCardHtml(asset)))
     .join("");
+  wireThumbLoading(grid);
 }
 
 function openUploadModal() {
@@ -2152,13 +2383,13 @@ function openUploadModal() {
   document.getElementById("uploadFileMeta").textContent = "尚未选择（最大 15MB）";
   document.getElementById("uploadPreviewWrap").hidden = true;
   document.getElementById("uploadError").hidden = true;
-  document.getElementById("uploadAssetModal").hidden = false;
+  openModal("uploadAssetModal");
 }
 
 function closeUploadModal() {
   if (state.uploadDraft.previewUrl) URL.revokeObjectURL(state.uploadDraft.previewUrl);
   state.uploadDraft = { file: null, previewUrl: "", thumbBlob: null };
-  document.getElementById("uploadAssetModal").hidden = true;
+  closeModal("uploadAssetModal");
 }
 
 async function handleUploadFile(file) {
@@ -2198,31 +2429,45 @@ function renderLightboxActions(asset) {
   const archivePending = hasPendingApproval("asset.archive", asset.id);
   const isAvatar = state.vault?.persona?.avatarAssetId === asset.id;
   el.innerHTML = `
-    <button type="button" class="btn-secondary btn-sm" data-lb-action="download">下载原图</button>
-    <button type="button" class="btn-secondary btn-sm" data-lb-action="edit">编辑摘要/标签</button>
+    <button type="button" class="lb-tool" data-lb-action="download">${svgIcon("download")}<span>下载原图</span></button>
+    <button type="button" class="lb-tool" data-lb-action="set-wallpaper">${svgIcon("image")}<span>设为壁纸</span></button>
+    <button type="button" class="lb-tool" data-lb-action="edit">${svgIcon("edit")}<span>编辑</span></button>
     ${
       isAvatar
-        ? `<span class="pill ok-pill">当前头像</span>`
+        ? `<span class="lb-tool is-current">${svgIcon("check")}<span>当前头像</span></span>`
         : avatarPending
-          ? `<span class="pill pending-pill">头像申请待确认</span>`
-          : `<button type="button" class="btn-secondary btn-sm" data-lb-action="set-avatar">申请设为头像</button>`
+          ? `<span class="lb-tool is-pending">${svgIcon("clock")}<span>头像待确认</span></span>`
+          : `<button type="button" class="lb-tool" data-lb-action="set-avatar">${svgIcon("user")}<span>设头像</span></button>`
     }
     ${
       asset.archived
-        ? `<span class="pill archived-pill">已归档</span>`
+        ? `<span class="lb-tool is-muted">${svgIcon("archive")}<span>已归档</span></span>`
         : archivePending
-          ? `<span class="pill pending-pill">归档申请待确认</span>`
-          : `<button type="button" class="btn-danger btn-sm" data-lb-action="archive">申请归档/删除</button>`
+          ? `<span class="lb-tool is-pending">${svgIcon("clock")}<span>归档待确认</span></span>`
+          : `<button type="button" class="lb-tool danger" data-lb-action="archive">${svgIcon("archive")}<span>申请归档</span></button>`
     }
   `;
 }
 
-function openLightbox(asset) {
-  state.lightboxAssetId = asset.id;
+function lightboxSequence() {
+  const visible = visibleGalleryAssets();
+  if (visible.some((a) => a.id === state.lightboxAssetId)) return visible;
+  const all = state.vault?.assets || [];
+  if (all.some((a) => a.id === state.lightboxAssetId)) return all;
+  return visible;
+}
+
+function renderLightboxContent(asset, opts = {}) {
   document.getElementById("lightboxTitle").textContent = asset.filename;
   const img = document.getElementById("lightboxImg");
-  img.src = blobUrl(asset);
+  const nextSrc = blobUrl(asset);
+  if (img.getAttribute("src") !== nextSrc) img.src = nextSrc;
   img.alt = asset.filename;
+  if (opts.animate) {
+    img.classList.remove("is-entering");
+    void img.offsetWidth;
+    img.classList.add("is-entering");
+  }
   document.getElementById("lightboxSummary").textContent = asset.summary || "暂无摘要";
   document.getElementById("lightboxTags").innerHTML = (asset.tags || [])
     .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
@@ -2231,14 +2476,53 @@ function openLightbox(asset) {
     `${formatBytes(asset.size)} · ${formatDate(asset.createdAt)} · ${asset.archived ? "已归档 · " : ""}SHA256 ${asset.sha256.slice(0, 12)}…`;
   document.getElementById("lightboxEditForm").hidden = true;
   renderLightboxActions(asset);
-  document.getElementById("lightboxModal").hidden = false;
+
+  const sequence = lightboxSequence();
+  const index = sequence.findIndex((a) => a.id === asset.id);
+  const counter = document.getElementById("lightboxCounter");
+  if (counter) {
+    counter.textContent =
+      index >= 0 && sequence.length > 1
+        ? `${String(index + 1).padStart(2, "0")} / ${String(sequence.length).padStart(2, "0")}`
+        : "";
+  }
+  const prevBtn = document.getElementById("btnLightboxPrev");
+  const nextBtn = document.getElementById("btnLightboxNext");
+  if (prevBtn) prevBtn.disabled = sequence.length <= 1 || index < 0;
+  if (nextBtn) nextBtn.disabled = sequence.length <= 1 || index < 0;
+}
+
+function openLightbox(asset) {
+  const modal = document.getElementById("lightboxModal");
+  const alreadyOpen = !modal.hidden && modal.classList.contains("is-open");
+  state.lightboxAssetId = asset.id;
+  renderLightboxContent(asset, { animate: !alreadyOpen });
+  if (!alreadyOpen) openModal("lightboxModal");
+}
+
+function navigateLightbox(delta) {
+  const modal = document.getElementById("lightboxModal");
+  if (modal.hidden || !state.lightboxAssetId) return;
+  const sequence = lightboxSequence();
+  if (sequence.length <= 1) return;
+  const index = sequence.findIndex((a) => a.id === state.lightboxAssetId);
+  if (index < 0) return;
+  const nextIndex = (index + delta + sequence.length) % sequence.length;
+  const asset = sequence[nextIndex];
+  if (!asset) return;
+  state.lightboxAssetId = asset.id;
+  renderLightboxContent(asset, { animate: true });
 }
 
 function closeLightbox() {
-  document.getElementById("lightboxModal").hidden = true;
-  document.getElementById("lightboxImg").src = "";
+  closeModal("lightboxModal");
   document.getElementById("lightboxEditForm").hidden = true;
   state.lightboxAssetId = null;
+  setTimeout(() => {
+    if (state.lightboxAssetId) return;
+    const img = document.getElementById("lightboxImg");
+    if (img) img.removeAttribute("src");
+  }, 430);
 }
 
 async function downloadLightboxAsset() {
@@ -2274,12 +2558,12 @@ function openApprovalModal(draft) {
   document.getElementById("approvalPrompt").textContent = draft.prompt || "";
   document.getElementById("approvalReason").value = "";
   document.getElementById("approvalError").hidden = true;
-  document.getElementById("approvalModal").hidden = false;
+  openModal("approvalModal");
 }
 
 function closeApprovalModal() {
   state.approvalDraft = null;
-  document.getElementById("approvalModal").hidden = true;
+  closeModal("approvalModal");
 }
 
 function openPersonaEditModal() {
@@ -2294,11 +2578,11 @@ function openPersonaEditModal() {
   document.getElementById("peTags").value = (p.tags || []).join(", ");
   document.getElementById("peReason").value = "";
   document.getElementById("personaEditError").hidden = true;
-  document.getElementById("personaEditModal").hidden = false;
+  openModal("personaEditModal");
 }
 
 function closePersonaEditModal() {
-  document.getElementById("personaEditModal").hidden = true;
+  closeModal("personaEditModal");
 }
 
 // ---------------------------------------------------------------------------
@@ -2313,6 +2597,19 @@ function renderHealthDetails() {
   const text = document.getElementById("healthText");
   pill.classList.toggle("ok", Boolean(data.r2Bound));
   text.textContent = data.r2Bound ? "云端在线" : "Worker 在线";
+  pill.title = data.r2Bound ? "R2 金库已绑定 · 云端在线" : "Worker 在线 · R2 尚未绑定";
+  pill.setAttribute("aria-label", text.textContent);
+  const syncOrb = document.getElementById("syncOrb");
+  if (syncOrb) {
+    syncOrb.classList.toggle("offline", !data.r2Bound);
+    syncOrb.title = data.r2Bound ? "R2 云端已同步" : "R2 尚未绑定";
+  }
+  const vaultPill = document.getElementById("vaultSyncPill");
+  const vaultText = document.getElementById("vaultSyncText");
+  if (vaultPill && vaultText) {
+    vaultPill.classList.toggle("is-warn", !data.r2Bound);
+    vaultText.textContent = data.r2Bound ? "R2 加密热更新" : "Worker 在线";
+  }
   document.getElementById("navDeviceTag").textContent = data.deviceId || "mobile-pwa";
   document.getElementById("authWarnBanner").hidden = Boolean(data.authEnabled);
   document.getElementById("btnLogout").hidden = !(data.authEnabled && data.authenticated);
@@ -2349,6 +2646,15 @@ function renderHealthDetails() {
 function renderEndpoints() {
   const list = document.getElementById("endpointList");
   const endpoints = endpointList();
+  const summary = document.getElementById("endpointSummary");
+  if (summary) {
+    const enabledCount = endpoints.filter((e) => e.enabled).length;
+    summary.textContent = endpoints.length
+      ? `已配置 ${endpoints.length} 个模型端点 · ${enabledCount} 个可用${
+          enabledCount > 1 ? " · 自动容错" : ""
+        }`
+      : "尚未配置模型端点";
+  }
   if (endpoints.length === 0) {
     list.innerHTML = `<p class="form-hint">尚未配置模型端点。</p>`;
     return;
@@ -2423,15 +2729,36 @@ function renderPersonaDetails() {
 function renderApprovals() {
   const list = document.getElementById("approvalList");
   const approvals = state.vault?.approvals || [];
+  const pendingCount = approvals.filter((a) => a.status === "pending").length;
+  const countEl = document.getElementById("approvalCount");
+  if (countEl) {
+    countEl.textContent = pendingCount > 0 ? `${pendingCount} 项待确认` : `${approvals.length} 项记录`;
+  }
+  document.querySelectorAll(".nav-approval-dot").forEach((dot) => {
+    dot.hidden = pendingCount === 0;
+  });
+  document.querySelectorAll('.nav-btn[data-tab="status"]').forEach((btn) => {
+    btn.setAttribute(
+      "aria-label",
+      pendingCount > 0 ? `我的，${pendingCount} 项待桌面端确认` : "我的"
+    );
+  });
   if (approvals.length === 0) {
-    list.innerHTML = `<p class="form-hint">还没有申请。手机端的归档、头像、人设变更申请都会出现在这里，并等待电脑端确认。</p>`;
+    list.innerHTML = `<div class="approval-empty">${svgIcon("check")}<span>还没有待确认申请。归档、头像与人设变更申请会出现在这里，并等待电脑端确认。</span></div>`;
     return;
   }
+  const iconByAction = {
+    "memory.archive": "archive",
+    "asset.archive": "archive",
+    "asset.set_avatar": "user",
+    "persona.update": "edit",
+    "persona.delete": "trash"
+  };
   list.innerHTML = approvals
     .map(
       (a) => `<div class="approval-item status-${escapeHtml(a.status)}">
         <div class="approval-head">
-          <strong>${escapeHtml(ACTION_LABELS[a.action] || a.action)}</strong>
+          <strong>${svgIcon(iconByAction[a.action] || "info")}<span>${escapeHtml(ACTION_LABELS[a.action] || a.action)}</span></strong>
           <span class="badge approval-status status-${escapeHtml(a.status)}">${escapeHtml(APPROVAL_STATUS[a.status] || a.status)}</span>
         </div>
         <p class="approval-target">${escapeHtml(a.targetTitle || a.targetId)}</p>
@@ -2477,21 +2804,94 @@ function switchTab(tabId) {
         : meta.title;
     document.getElementById("pageSubtitle").textContent = meta.subtitle;
   }
+  updateTabIndicator();
+  const sessionMenu = document.getElementById("chatSessionMenu");
+  if (sessionMenu && tabId !== "chat") sessionMenu.open = false;
+  requestAnimationFrame(() => {
+    updateMemorySegmentIndicator();
+    if (tabId === "chat" && currentSession()?.messages?.length) scrollFeedToBottom();
+  });
 }
 
 function renderAvatar(el, asset) {
+  if (!el) return;
   if (asset) {
     el.innerHTML = `<img src="${thumbUrl(asset)}" alt="avatar" />`;
   } else {
-    el.textContent = "✦";
+    el.innerHTML = svgIcon("sparkles", "avatar-fallback");
   }
+}
+
+function renderProfileHero() {
+  const p = state.vault?.persona;
+  const nameEl = document.getElementById("profileName");
+  const versionEl = document.getElementById("profileVersion");
+  const moodEl = document.getElementById("profileMood");
+  const moodText = document.getElementById("profileMoodText");
+  const impressionEl = document.getElementById("profileImpression");
+  const stageEl = document.getElementById("bondStage");
+  const valueEl = document.getElementById("intimacyValue");
+  const fillEl = document.getElementById("intimacyFill");
+  const trackEl = document.getElementById("intimacyTrack");
+  const avatarEl = document.getElementById("profileAvatar");
+  const switchRow = document.getElementById("personaSwitchRow");
+  if (!nameEl) return;
+  if (!p) {
+    nameEl.textContent = "CloudSoul";
+    if (versionEl) versionEl.hidden = true;
+    if (moodEl) moodEl.hidden = true;
+    if (impressionEl) {
+      impressionEl.hidden = true;
+      impressionEl.textContent = "";
+    }
+    if (stageEl) stageEl.textContent = "等待加载";
+    if (valueEl) valueEl.textContent = "0 / 100";
+    if (fillEl) fillEl.style.width = "0%";
+    if (trackEl) trackEl.setAttribute("aria-valuenow", "0");
+    if (switchRow) switchRow.hidden = true;
+    renderAvatar(avatarEl, null);
+    return;
+  }
+  const vault = state.vault;
+  const rel = p.relationship || {};
+  const displayName = p.displayName || p.name || "CloudSoul";
+  nameEl.textContent = displayName;
+  if (versionEl) {
+    const version = Number(p.version);
+    versionEl.textContent = `v${Number.isFinite(version) && version > 0 ? version : 1}`;
+    versionEl.hidden = false;
+  }
+  const intimacy = Math.max(0, Math.min(100, Number(rel.intimacy) || 0));
+  if (stageEl) stageEl.textContent = rel.relationshipLabel || "初识羁绊";
+  if (valueEl) valueEl.textContent = `${intimacy} / 100`;
+  if (fillEl) fillEl.style.width = `${intimacy}%`;
+  if (trackEl) trackEl.setAttribute("aria-valuenow", String(intimacy));
+  if (moodEl && moodText) {
+    const mood = String(rel.mood || "").trim();
+    moodEl.hidden = !mood;
+    moodText.textContent = mood;
+  }
+  if (impressionEl) {
+    const impression = String(rel.impression || "").trim();
+    impressionEl.textContent = impression;
+    impressionEl.hidden = !impression;
+  }
+  const avatarAsset =
+    (vault.assets || []).find((a) => a.id === p.avatarAssetId) ||
+    (vault.assets || []).find((a) => (a.mimeType || "").startsWith("image/"));
+  renderAvatar(avatarEl, avatarAsset);
 }
 
 function renderPersonaHeader() {
   const vault = state.vault;
   const bondPill = document.getElementById("bondPill");
+  const bondText = document.getElementById("bondPillText");
+  const sidebarBond = document.getElementById("sidebarBond");
+  const sidebarBondText = document.getElementById("sidebarBondText");
+  renderProfileHero();
   if (!vault?.persona) {
     bondPill.hidden = true;
+    if (sidebarBond) sidebarBond.hidden = true;
     document.getElementById("brandName").textContent = "CloudSoul";
     return;
   }
@@ -2507,12 +2907,21 @@ function renderPersonaHeader() {
 
   if (p.relationship) {
     const rel = p.relationship;
-    const parts = [rel.relationshipLabel, `♥ ${rel.intimacy}`];
-    if (rel.mood) parts.push(rel.mood);
-    bondPill.textContent = parts.join(" · ");
+    const parts = [];
+    if (rel.relationshipLabel) parts.push(rel.relationshipLabel);
+    if (rel.intimacy !== undefined && rel.intimacy !== null) parts.push(String(rel.intimacy));
+    if (bondText) bondText.textContent = parts.join(" · ") || "羁绊";
+    else bondPill.textContent = parts.join(" · ") || "羁绊";
     bondPill.hidden = false;
+    if (sidebarBond && sidebarBondText) {
+      const sidebarParts = [rel.relationshipLabel || "心有灵犀"];
+      if (rel.intimacy !== undefined && rel.intimacy !== null) sidebarParts.push(String(rel.intimacy));
+      sidebarBondText.textContent = sidebarParts.join(" · ");
+      sidebarBond.hidden = false;
+    }
   } else {
     bondPill.hidden = true;
+    if (sidebarBond) sidebarBond.hidden = true;
   }
 
   if (currentTabId() === "chat") {
@@ -2527,6 +2936,12 @@ function renderAll() {
   renderMemories();
   renderGallery();
   renderStatus();
+  const meta = TAB_META[state.currentTab];
+  if (meta) {
+    const subtitleEl = document.getElementById("pageSubtitle");
+    if (subtitleEl) subtitleEl.textContent = meta.subtitle;
+  }
+  syncThemeStudioData();
 }
 
 // ---------------------------------------------------------------------------
@@ -2632,7 +3047,7 @@ async function checkHealthAndBoot() {
       showLogin();
       return;
     }
-    document.getElementById("loginModal").hidden = true;
+    closeModal("loginModal");
     await loadVaultData();
   } catch (err) {
     document.getElementById("healthText").textContent = "连接失败";
@@ -2687,6 +3102,175 @@ function autoResizeChatInput() {
   input.style.height = `${Math.min(140, input.scrollHeight)}px`;
 }
 
+function prefersReducedMotion() {
+  return (
+    document.documentElement.classList.contains("reduced-motion") ||
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+  );
+}
+
+function setupViewportTracking() {
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  let baselineHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
+  const sync = () => {
+    const height = vv ? vv.height : window.innerHeight;
+    const top = vv ? vv.offsetTop || 0 : 0;
+    const keyboardOpen = vv
+      ? Math.max(baselineHeight, window.innerHeight) - vv.height - top > 140
+      : false;
+    if (keyboardOpen) {
+      root.style.setProperty("--app-height", `${Math.round(height)}px`);
+      root.style.setProperty("--vv-top", `${Math.round(top)}px`);
+    } else {
+      root.style.removeProperty("--app-height");
+      root.style.removeProperty("--vv-top");
+    }
+    document.body.classList.toggle("keyboard-open", keyboardOpen);
+    updateMemorySegmentIndicator();
+    updateTabIndicator();
+  };
+  if (vv) {
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+  }
+  window.addEventListener("resize", sync);
+  window.addEventListener("orientationchange", () => {
+    setTimeout(() => {
+      baselineHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
+      sync();
+    }, 140);
+  });
+  sync();
+  if ("ResizeObserver" in window) {
+    const ro = new ResizeObserver(() => {
+      updateMemorySegmentIndicator();
+      updateTabIndicator();
+    });
+    const seg = document.getElementById("memoryLayerFilters");
+    if (seg) ro.observe(seg);
+    const bar = document.querySelector(".tab-bar");
+    if (bar) ro.observe(bar);
+  }
+}
+
+function setupSheetGestures() {
+  const isMobile = () => window.innerWidth < 840;
+  document
+    .querySelectorAll(".modal-backdrop:not(.login-backdrop)")
+    .forEach((backdrop) => {
+      const surface = backdrop.querySelector(":scope > .modal-surface");
+      if (!surface) return;
+      const zones = backdrop.querySelectorAll(".sheet-handle-zone, .sheet-swipe-header");
+      zones.forEach((zone) => {
+        let tracking = false;
+        let dragging = false;
+        let startX = 0;
+        let startY = 0;
+        let lastDy = 0;
+        let lastTime = 0;
+        let lastMoveY = 0;
+        let velocity = 0;
+
+        const clearSurface = () => {
+          surface.style.removeProperty("transition");
+          surface.style.removeProperty("transform");
+        };
+        const reset = () => {
+          tracking = false;
+          dragging = false;
+          lastDy = 0;
+          backdrop.classList.remove("is-dragging");
+          clearSurface();
+        };
+
+        zone.addEventListener(
+          "touchstart",
+          (e) => {
+            if (!isMobile()) return;
+            if (backdrop.hidden || !backdrop.classList.contains("is-open")) return;
+            if (e.touches.length !== 1) return;
+            if (e.target.closest("button, input, select, textarea, a, label")) return;
+            tracking = true;
+            dragging = false;
+            startX = e.touches[0].clientX;
+            startY = e.touches[0].clientY;
+            lastDy = 0;
+            lastMoveY = startY;
+            lastTime = performance.now();
+            velocity = 0;
+            surface.style.transition = "none";
+          },
+          { passive: true }
+        );
+
+        zone.addEventListener(
+          "touchmove",
+          (e) => {
+            if (!tracking) return;
+            if (e.touches.length !== 1) {
+              reset();
+              return;
+            }
+            const x = e.touches[0].clientX;
+            const y = e.touches[0].clientY;
+            const dx = x - startX;
+            const dy = y - startY;
+            if (!dragging && Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) {
+              reset();
+              return;
+            }
+            if (dy <= 0) {
+              lastDy = 0;
+              surface.style.transform = "translate3d(0, 0, 0)";
+              return;
+            }
+            dragging = true;
+            if (e.cancelable) e.preventDefault();
+            backdrop.classList.add("is-dragging");
+            const now = performance.now();
+            const dt = Math.max(1, now - lastTime);
+            velocity = (y - lastMoveY) / dt;
+            lastMoveY = y;
+            lastTime = now;
+            lastDy = dy;
+            surface.style.transform = `translate3d(0, ${dy}px, 0)`;
+          },
+          { passive: false }
+        );
+
+        const finish = () => {
+          if (!tracking) return;
+          tracking = false;
+          if (!dragging) {
+            reset();
+            return;
+          }
+          dragging = false;
+          backdrop.classList.remove("is-dragging");
+          const reduced = prefersReducedMotion();
+          if (lastDy >= 90 || (velocity > 0.65 && lastDy > 36)) {
+            surface.style.transition = reduced
+              ? "none"
+              : "transform 0.32s var(--ease-exit)";
+            surface.style.transform = "translate3d(0, 105%, 0)";
+            closeModal(backdrop.id);
+          } else {
+            surface.style.transition = reduced
+              ? "none"
+              : "transform 0.46s var(--ease-spring)";
+            surface.style.transform = "translate3d(0, 0, 0)";
+            setTimeout(clearSurface, reduced ? 0 : 480);
+          }
+          lastDy = 0;
+        };
+        zone.addEventListener("touchend", finish, { passive: true });
+        zone.addEventListener("touchcancel", finish, { passive: true });
+      });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Event wiring
 // ---------------------------------------------------------------------------
@@ -2695,6 +3279,20 @@ function setupEvents() {
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
+  document.querySelectorAll("[data-open-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => openModal("themeModal"));
+  });
+  document.querySelectorAll("[data-close-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal("themeModal"));
+  });
+  const themeModal = document.getElementById("themeModal");
+  if (themeModal) {
+    themeModal.addEventListener("click", (e) => {
+      if (e.target.id === "themeModal") closeModal("themeModal");
+    });
+  }
+  const profileHandoffBtn = document.getElementById("btnProfileHandoff");
+  if (profileHandoffBtn) profileHandoffBtn.addEventListener("click", openHandoffModal);
 
   document.getElementById("btnDismissTip").addEventListener("click", () => {
     document.getElementById("iosInstallTip").hidden = true;
@@ -2716,6 +3314,7 @@ function setupEvents() {
         const data = await res.json().catch(() => ({}));
         errEl.textContent = data.error || "解锁失败";
         errEl.hidden = false;
+        shakeLoginCard();
         return;
       }
       document.getElementById("loginPassword").value = "";
@@ -2723,6 +3322,7 @@ function setupEvents() {
     } catch (err) {
       errEl.textContent = `网络错误：${err.message}`;
       errEl.hidden = false;
+      shakeLoginCard();
     }
   });
 
@@ -2771,6 +3371,7 @@ function setupEvents() {
   });
 
   // --- Chat: sessions -------------------------------------------------------
+  document.getElementById("btnNewChatTop").addEventListener("click", newChatSession);
   document.getElementById("btnNewSession").addEventListener("click", newChatSession);
   document.getElementById("chatSessionList").addEventListener("click", (e) => {
     const pick = e.target.closest("[data-session-id]");
@@ -2792,6 +3393,10 @@ function setupEvents() {
 
   document.getElementById("chatEndpointSelect").addEventListener("change", (e) => {
     state.endpointChoice = e.target.value || "";
+    const chosen = e.target.options[e.target.selectedIndex];
+    e.target.title = e.target.value
+      ? chosen?.textContent || ""
+      : "自动容错（主→备）· 主端点失败时自动切换备用端点";
   });
 
   // --- Chat: feed actions ---------------------------------------------------
@@ -2837,7 +3442,15 @@ function setupEvents() {
     if (!code) return;
     try {
       await navigator.clipboard.writeText(code.textContent || "");
+      btn.classList.add("copied");
+      btn.innerHTML = `${svgIcon("check")}<span>已复制</span>`;
       showToast("代码已复制");
+      setTimeout(() => {
+        if (btn.isConnected) {
+          btn.classList.remove("copied");
+          btn.innerHTML = `${svgIcon("copy")}<span>复制</span>`;
+        }
+      }, 1600);
     } catch {
       showToast("复制失败");
     }
@@ -2845,6 +3458,17 @@ function setupEvents() {
 
   // --- Chat: composer -------------------------------------------------------
   const input = document.getElementById("chatInput");
+  const btnComposerAdd = document.getElementById("btnComposerAdd");
+  const composerTools = document.getElementById("composerTools");
+  if (btnComposerAdd && composerTools) {
+    btnComposerAdd.addEventListener("click", () => {
+      const willOpen = composerTools.hidden;
+      composerTools.hidden = !willOpen;
+      btnComposerAdd.classList.toggle("is-open", willOpen);
+      btnComposerAdd.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) requestAnimationFrame(() => scrollFeedToBottom());
+    });
+  }
   input.addEventListener("input", autoResizeChatInput);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -2940,21 +3564,13 @@ function setupEvents() {
   // --- Journal --------------------------------------------------------------
   document.getElementById("memoryLayerFilters").addEventListener("click", (e) => {
     const chip = e.target.closest("[data-layer]");
-    if (chip) {
-      state.memoryLayer = chip.dataset.layer;
-      document.querySelectorAll("#memoryLayerFilters [data-layer]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.layer === state.memoryLayer);
-      });
-      renderMemories();
-      return;
-    }
-    if (e.target.closest("#chipAutoMemory")) {
-      state.memoryAutoOnly = !state.memoryAutoOnly;
-      const chipEl = document.getElementById("chipAutoMemory");
-      chipEl.classList.toggle("active", state.memoryAutoOnly);
-      chipEl.setAttribute("aria-pressed", String(state.memoryAutoOnly));
-      renderMemories();
-    }
+    if (!chip) return;
+    state.memoryLayer = chip.dataset.layer;
+    renderMemories();
+  });
+  document.getElementById("chipAutoMemory").addEventListener("click", () => {
+    state.memoryAutoOnly = !state.memoryAutoOnly;
+    renderMemories();
   });
 
   document.getElementById("btnMemoryViewCards").addEventListener("click", () => {
@@ -2982,7 +3598,8 @@ function setupEvents() {
 
   document.getElementById("btnToggleSort").addEventListener("click", () => {
     state.memoryNewestFirst = !state.memoryNewestFirst;
-    document.getElementById("btnToggleSort").textContent = state.memoryNewestFirst ? "最新优先" : "最早优先";
+    const sortLabel = document.getElementById("btnSortLabel");
+    if (sortLabel) sortLabel.textContent = state.memoryNewestFirst ? "最新优先" : "最早优先";
     renderMemories();
   });
 
@@ -3176,9 +3793,45 @@ function setupEvents() {
 
   // --- Lightbox -------------------------------------------------------------
   document.getElementById("btnCloseLightbox").addEventListener("click", closeLightbox);
+  document.getElementById("btnLightboxPrev").addEventListener("click", () => navigateLightbox(-1));
+  document.getElementById("btnLightboxNext").addEventListener("click", () => navigateLightbox(1));
   document.getElementById("lightboxModal").addEventListener("click", (e) => {
     if (e.target.id === "lightboxModal") closeLightbox();
   });
+  const lightboxMedia = document.getElementById("lightboxMedia");
+  if (lightboxMedia) {
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeTracking = false;
+    lightboxMedia.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length !== 1 || e.target.closest("button")) return;
+        swipeTracking = true;
+        swipeStartX = e.touches[0].clientX;
+        swipeStartY = e.touches[0].clientY;
+      },
+      { passive: true }
+    );
+    lightboxMedia.addEventListener(
+      "touchend",
+      (e) => {
+        if (!swipeTracking) return;
+        swipeTracking = false;
+        const touch = e.changedTouches && e.changedTouches[0];
+        if (!touch) return;
+        const dx = touch.clientX - swipeStartX;
+        const dy = touch.clientY - swipeStartY;
+        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          navigateLightbox(dx < 0 ? 1 : -1);
+        }
+      },
+      { passive: true }
+    );
+    lightboxMedia.addEventListener("touchcancel", () => {
+      swipeTracking = false;
+    });
+  }
   document.getElementById("lightboxActions").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-lb-action]");
     if (!btn) return;
@@ -3187,6 +3840,9 @@ function setupEvents() {
     const action = btn.dataset.lbAction;
     if (action === "download") {
       await downloadLightboxAsset();
+    } else if (action === "set-wallpaper") {
+      updateThemeSettings({ wallpaperAssetId: asset.id });
+      showToast("已设为星云氛围壁纸");
     } else if (action === "edit") {
       document.getElementById("assetEditSummary").value = asset.summary || "";
       document.getElementById("assetEditTags").value = (asset.tags || []).join(", ");
@@ -3403,9 +4059,21 @@ function setupEvents() {
 
   // --- Escape closes the topmost open modal ---------------------------------
   document.addEventListener("keydown", (e) => {
+    const loginOpen = !document.getElementById("loginModal").hidden;
+    const lightboxOpen = !document.getElementById("lightboxModal").hidden;
+    if (
+      !loginOpen &&
+      lightboxOpen &&
+      (e.key === "ArrowLeft" || e.key === "ArrowRight")
+    ) {
+      e.preventDefault();
+      navigateLightbox(e.key === "ArrowLeft" ? -1 : 1);
+      return;
+    }
     if (e.key !== "Escape") return;
-    if (!document.getElementById("loginModal").hidden) return; // login must stay
+    if (loginOpen) return; // login must stay
     const closers = [
+      ["themeModal", () => closeModal("themeModal")],
       ["lightboxModal", closeLightbox],
       ["approvalModal", closeApprovalModal],
       ["memoryModal", closeMemoryModal],
@@ -3421,12 +4089,22 @@ function setupEvents() {
       }
     }
   });
+
+  setupSheetGestures();
+  setupViewportTracking();
 }
 
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
+initThemeStudio({
+  resolveWallpaperUrl: (assetId) => {
+    const asset = (state.vault?.assets || []).find((a) => a.id === assetId);
+    return asset ? thumbUrl(asset) : "";
+  },
+  getWallpaperAssets: () => state.vault?.assets || []
+});
 setupEvents();
 updateEnvironmentInfo();
 registerServiceWorker();
