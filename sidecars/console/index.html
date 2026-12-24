@@ -316,6 +316,8 @@
 
     <!-- 5. Mobile PWA Runtime Config & Secondary Approvals Tab -->
     <section id="tab-pwa" class="section">
+      <div id="pwaOnboardingCard" class="card pwa-onboarding-card" aria-label="PWA 四步上手引导"></div>
+
       <div class="card pwa-overview-card">
         <div class="row between">
           <div>
@@ -327,15 +329,21 @@
           </div>
           <div class="row">
             <span id="pwaStatusBadge" class="badge">检测中</span>
+            <a class="btn-secondary btn-sm pwa-deploy-link" href="https://deploy.workers.cloudflare.com/?url=https://github.com/LvAzusa/cloud-soul/tree/main/pwa" target="_blank" rel="noopener noreferrer">一键部署到 Cloudflare Workers</a>
             <button id="btnRefreshPwa" type="button" class="btn-secondary btn-sm">刷新</button>
           </div>
         </div>
         <div id="pwaLoadError" class="info-bar pwa-warn-bar" style="display:none"></div>
         <div class="pwa-access-grid">
           <div class="pwa-access-fields">
-            <label class="field">PWA 访问地址
-              <input id="pwaUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://cloud-soul-pwa.&lt;subdomain&gt;.workers.dev" />
-            </label>
+            <div class="pwa-url-field">
+              <label for="pwaUrl">PWA 访问地址</label>
+              <div class="pwa-url-input-row">
+                <input id="pwaUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://cloud-soul-pwa.&lt;subdomain&gt;.workers.dev" />
+                <button id="btnCheckPwaHealth" type="button" class="btn-secondary btn-sm">线上体检</button>
+              </div>
+            </div>
+            <div id="pwaHealthResult" class="pwa-health-card" hidden aria-live="polite"></div>
             <div class="muted">二维码由浏览器在本机离线生成，不会向外部 CDN 或二维码服务发送访问地址。</div>
             <div class="pwa-url-preview"><span class="badge topic">访问入口</span><span id="pwaUrlPreview" class="mono"></span></div>
             <div class="pwa-config-location">
@@ -344,7 +352,7 @@
             </div>
           </div>
           <div class="pwa-qr-card">
-            <div id="pwaQrBox" class="pwa-qr-box" role="img" aria-label="PWA 访问地址二维码"></div>
+            <div id="pwaQrBox" class="pwa-qr-box" tabindex="-1" role="img" aria-label="PWA 访问地址二维码"></div>
             <div id="pwaQrCaption" class="muted">输入有效的 http(s) 地址后生成离线二维码</div>
           </div>
         </div>
@@ -366,7 +374,7 @@
           <div class="pwa-command-box">
             <div class="pwa-command-label">在 PWA 工程目录部署同名 Worker Secret</div>
             <div class="row between">
-              <code class="mono">npx wrangler secret put PWA_CONFIG_KEY</code>
+              <code id="pwaWranglerCommand" class="mono">Set-Location "&lt;你的 pwa 目录&gt;"; npx wrangler secret put PWA_CONFIG_KEY</code>
               <button id="btnCopyPwaWrangler" type="button" class="btn-secondary btn-sm">一键复制命令</button>
             </div>
             <div class="muted">Wrangler 会交互式提示输入密钥；请粘贴与本地 pwaConfigKey 完全相同的值。</div>
@@ -377,6 +385,18 @@
           <button id="btnSavePwaKey" type="button" class="btn-primary">保存输入的本地密钥</button>
           <button id="btnCopyPwaKey" type="button" class="btn-secondary">复制本地密钥</button>
           <button id="btnTogglePwaKeyVisibility" type="button" class="btn-ghost btn-sm">显示/隐藏密钥</button>
+        </div>
+        <div id="pwaLocalDevSync" class="pwa-local-sync" hidden>
+          <div class="row between">
+            <strong>本机开发快捷同步</strong>
+            <span id="pwaLocalSyncStatus" class="badge ok pwa-local-sync-status" hidden>已与 S3 一致</span>
+          </div>
+          <div class="row">
+            <button id="btnSyncPwaDevVars" type="button" class="btn-secondary btn-sm">一键写入 .dev.vars</button>
+            <button id="btnSyncPwaWrangler" type="button" class="btn-secondary btn-sm">同步 R2 桶名到 wrangler.jsonc</button>
+            <span id="pwaWranglerMismatch" class="badge danger pwa-mismatch-pill" hidden>wrangler 与 S3 不一致</span>
+          </div>
+          <div class="muted">仅在本机源码仓库显示；只同步 PWA_CONFIG_KEY 与 R2 绑定，不会展示或记录密钥内容。</div>
         </div>
         <div class="muted">状态接口只返回密钥掩码与是否已配置；不会回传 pwaConfigKey、API Key 或密码哈希。</div>
 

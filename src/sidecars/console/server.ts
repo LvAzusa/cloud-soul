@@ -10,15 +10,19 @@ import {
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
   buildUpdatedPwaRuntimeConfig,
+  checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
   generatePwaConfigKey,
   getPwaConfigKeyHint,
   listPwaApprovals,
   loadPwaRuntimeConfig,
+  readWranglerR2Summary,
   redactPwaRuntimeConfig,
   resolvePwaApprovalRequest,
   savePwaRuntimeConfig,
+  syncWranglerR2Config,
   testPwaLlmEndpoint,
+  upsertDevVarsKey,
   type PwaLlmEndpoint,
   type PwaRuntimeConfig,
   type PwaRuntimeConfigUpdate
@@ -207,6 +211,80 @@ function requirePwaConfigKey(cfg: ReturnType<typeof store.getConfig>): string {
   return key;
 }
 
+interface LocalPwaProjectInfo {
+  detected: boolean;
+  dir?: string;
+  devVarsExists?: boolean;
+  wranglerBucket?: string;
+  wranglerPrefix?: string;
+  matchesS3?: boolean;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function detectLocalPwaProject(s3: S3Config | null | undefined): LocalPwaProjectInfo {
+  const candidates: string[] = [];
+  const envRepoDir = (process.env.CLOUD_SOUL_REPO_DIR || "").trim();
+  if (envRepoDir) {
+    const resolvedEnv = path.resolve(envRepoDir);
+    candidates.push(path.resolve(resolvedEnv, "pwa"), resolvedEnv);
+  }
+  candidates.push(path.resolve(__dirname, "../../../pwa"));
+
+  let dir: string | undefined;
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (isRegularFile(path.join(candidate, "wrangler.jsonc"))) {
+      dir = candidate;
+      break;
+    }
+  }
+  if (!dir) return { detected: false };
+
+  let summary: ReturnType<typeof readWranglerR2Summary> = null;
+  try {
+    summary = readWranglerR2Summary(path.join(dir, "wrangler.jsonc"));
+  } catch {
+    summary = null;
+  }
+  const matchesS3 = Boolean(
+    s3 &&
+      summary?.bucketName !== undefined &&
+      summary?.vaultPrefix !== undefined &&
+      s3.bucket.trim() === summary.bucketName.trim() &&
+      (s3.prefix || "").trim() === summary.vaultPrefix.trim()
+  );
+  return {
+    detected: true,
+    dir,
+    devVarsExists: isRegularFile(path.join(dir, ".dev.vars")),
+    ...(summary?.bucketName !== undefined ? { wranglerBucket: summary.bucketName } : {}),
+    ...(summary?.vaultPrefix !== undefined ? { wranglerPrefix: summary.vaultPrefix } : {}),
+    matchesS3
+  };
+}
+
+function requireLocalPwaProject(
+  cfg: ReturnType<typeof store.getConfig>
+): LocalPwaProjectInfo & { dir: string } {
+  const project = detectLocalPwaProject(cfg.s3);
+  if (!project.detected || !project.dir) {
+    throw new PwaConfigError(
+      "Local pwa/ development project was not detected (wrangler.jsonc is missing).",
+      400
+    );
+  }
+  return project as LocalPwaProjectInfo & { dir: string };
+}
+
 async function getPwaConfigView(): Promise<Record<string, unknown>> {
   const cfg = store.getConfig();
   let runtime = createDefaultPwaRuntimeConfig({
@@ -241,6 +319,7 @@ async function getPwaConfigView(): Promise<Record<string, unknown>> {
     configKeyHint: getPwaConfigKeyHint(cfg.pwaConfigKey),
     remoteExists,
     loadError,
+    localPwaProject: detectLocalPwaProject(cfg.s3),
     config: redactPwaRuntimeConfig(runtime)
   };
 }
@@ -737,6 +816,18 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, ...(await getPwaConfigView()) });
   }
 
+  if (method === "POST" && pathname === "/api/pwa/health-check") {
+    const body = await readJsonBody<{ pwaUrl?: string }>(req);
+    const cfg = store.getConfig();
+    const suppliedUrl = typeof body.pwaUrl === "string" ? body.pwaUrl.trim() : "";
+    const targetUrl = suppliedUrl || cfg.pwaUrl?.trim() || "";
+    if (!targetUrl) {
+      throw new PwaConfigError("PWA access URL is required for the health check.", 400);
+    }
+    const result = await checkPwaDeploymentHealth(targetUrl);
+    return sendJson(res, 200, { ok: true, result });
+  }
+
   // Explicit reveal only: the Console UI calls this when the user clicks
   // "复制本地密钥", and only the same-sidecar UI token that authorizes every
   // other /api call may read it. It is never included in /api/status or /api/pwa/config.
@@ -761,6 +852,51 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       configKeyHint: getPwaConfigKeyHint(configKey),
       generated,
       ...(generated ? { configKey } : {})
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/dev-vars/sync-key") {
+    const cfg = store.getConfig();
+    const project = requireLocalPwaProject(cfg);
+    const configKey = requirePwaConfigKey(cfg);
+    const result = upsertDevVarsKey(
+      path.join(project.dir, ".dev.vars"),
+      "PWA_CONFIG_KEY",
+      configKey,
+      path.join(project.dir, ".dev.vars.example")
+    );
+    return sendJson(res, 200, { ok: true, created: result.created, updated: result.updated });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/wrangler/sync") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      throw new PwaConfigError("Configure S3/R2 storage before syncing wrangler.jsonc.", 400);
+    }
+    const project = requireLocalPwaProject(cfg);
+    const bucketName = cfg.s3.bucket;
+    const vaultPrefix = cfg.s3.prefix;
+    if (!bucketName?.trim() || !vaultPrefix?.trim()) {
+      throw new PwaConfigError("S3 bucket and prefix are required before syncing wrangler.jsonc.", 400);
+    }
+    let result: { changed: boolean };
+    try {
+      result = syncWranglerR2Config(
+        path.join(project.dir, "wrangler.jsonc"),
+        bucketName,
+        vaultPrefix
+      );
+    } catch (err) {
+      throw new PwaConfigError(
+        err instanceof Error ? err.message : "Could not sync wrangler.jsonc.",
+        400
+      );
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      changed: result.changed,
+      bucketName,
+      vaultPrefix
     });
   }
 

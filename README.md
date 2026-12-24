@@ -75,6 +75,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-plugin.ps1
 2. 点击 **「生成配对码」** 并复制。
 3. 在第二台电脑按上方方式安装本插件后，打开控制台 **「云端」** 粘贴配对码并点击 **「导入配对码并同步」**，即可拉取同一套人设、全部回忆与资源清单。
 
+## 移动端 PWA（Cloudflare Workers 一键部署）
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LvAzusa/cloud-soul/tree/main/pwa)
+
+无需本地安装 Wrangler：点击上方 **Deploy to Cloudflare** 按钮并按引导授权 GitHub / Cloudflare，创建或绑定 R2 桶并保持绑定名为 `VAULT_BUCKET` 即可完成首次部署。部署后在 Cloudflare 控制台的 Worker **Settings → Variables and Secrets** 中添加 `PWA_CONFIG_KEY`（与控制台 PWA 标签生成的本地密钥一致），然后在桌面控制台 **PWA** 标签填写 Worker 访问地址 → **「线上体检」** → 保存并加密推送 → 手机扫码安装到主屏幕。完整指引见 [PWA 部署说明](./pwa/README.md)。
+
 ## 本地开发与离线打包
 
 ```powershell

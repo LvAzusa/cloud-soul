@@ -12,6 +12,7 @@ import {
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
   buildUpdatedPwaRuntimeConfig,
+  checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
   createPwaApprovalId,
   decryptPwaRuntimeConfig,
@@ -20,9 +21,12 @@ import {
   hashPwaPassword,
   listPwaApprovals,
   pwaApprovalObjectKey,
+  readWranglerR2Summary,
   redactPwaRuntimeConfig,
   resolvePwaApprovalRequest,
+  syncWranglerR2Config,
   testPwaLlmEndpoint,
+  upsertDevVarsKey,
   verifyPwaPassword,
   writePwaApproval,
   type PwaApprovalAction,
@@ -661,4 +665,345 @@ test("approval storage always uses the req-<ulid>.json filename while accepting 
   assert.equal(listed[0].id, approval.id);
   assert.equal(pwaApprovalObjectKey(`req-${approval.id}`), `${PWA_APPROVALS_PREFIX}req-${approval.id}.json`);
   assert.throws(() => pwaApprovalObjectKey("../escape"), PwaConfigError);
+});
+
+test("PWA deployment health checks validate URLs, enforce timeouts, and expose only whitelisted fields", async () => {
+  const invalidScheme = await checkPwaDeploymentHealth("file:///tmp/pwa-secret-path");
+  assert.equal(invalidScheme.ok, false);
+  assert.equal(invalidScheme.httpStatus, null);
+  assert.match(invalidScheme.error || "", /valid http\(s\) URL/i);
+
+  const invalidUrl = await checkPwaDeploymentHealth("not a url");
+  assert.equal(invalidUrl.ok, false);
+  assert.match(invalidUrl.error || "", /valid http\(s\) URL/i);
+
+  let observedUrl = "";
+  let observedMethod = "";
+  let observedAccept = "";
+  const healthyFetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    observedUrl = String(input);
+    observedMethod = String(init?.method || "");
+    observedAccept = new Headers(init?.headers).get("accept") || "";
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        service: "cloud-soul-pwa",
+        version: "9.8.7",
+        r2Bound: true,
+        configSource: "r2",
+        configError: null,
+        authEnabled: true,
+        llmConfigured: true,
+        endpoints: [
+          { id: "primary", apiKey: "test-only-health-secret" },
+          { id: "fallback", apiKey: "test-only-fallback-secret" }
+        ],
+        configKey: "test-only-response-secret",
+        rawBody: "must-not-leak"
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  const healthy = await checkPwaDeploymentHealth(
+    "https://pwa.example.test/ignored/path?token=ignored",
+    { fetchImpl: healthyFetch, timeoutMs: 1000 }
+  );
+  assert.equal(observedUrl, "https://pwa.example.test/api/health");
+  assert.equal(observedMethod, "GET");
+  assert.equal(observedAccept, "application/json");
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.httpStatus, 200);
+  assert.equal(healthy.checkedUrl, "https://pwa.example.test/api/health");
+  assert.equal(healthy.service, "cloud-soul-pwa");
+  assert.equal(healthy.version, "9.8.7");
+  assert.equal(healthy.r2Bound, true);
+  assert.equal(healthy.configSource, "r2");
+  assert.equal(healthy.configError, null);
+  assert.equal(healthy.authEnabled, true);
+  assert.equal(healthy.llmConfigured, true);
+  assert.equal(healthy.endpointCount, 2);
+  assert.equal(healthy.error, undefined);
+  assert.equal(Number.isInteger(healthy.latencyMs), true);
+  assert.equal(healthy.latencyMs >= 0, true);
+  const healthJson = JSON.stringify(healthy);
+  assert.equal(healthJson.includes("test-only-health-secret"), false);
+  assert.equal(healthJson.includes("test-only-fallback-secret"), false);
+  assert.equal(healthJson.includes("test-only-response-secret"), false);
+  assert.equal(healthJson.includes("must-not-leak"), false);
+  assert.equal("endpoints" in healthy, false);
+  assert.equal("configKey" in healthy, false);
+
+  const configErrorFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        service: "cloud-soul-pwa",
+        version: "1.0.0",
+        r2Bound: false,
+        configSource: "env",
+        configError: "Decrypt failed using Bearer test-token-12345678 and sk-testsecret12345",
+        authEnabled: false,
+        llmConfigured: false,
+        endpoints: []
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+  const envFallback = await checkPwaDeploymentHealth("https://pwa.example.test", {
+    fetchImpl: configErrorFetch
+  });
+  assert.equal(envFallback.ok, true);
+  assert.equal(envFallback.r2Bound, false);
+  assert.equal(envFallback.configSource, "env");
+  assert.equal(envFallback.authEnabled, false);
+  assert.equal(envFallback.llmConfigured, false);
+  assert.equal(envFallback.endpointCount, 0);
+  assert.equal(envFallback.configError?.includes("test-token-12345678"), false);
+  assert.equal(envFallback.configError?.includes("sk-testsecret12345"), false);
+  assert.match(envFallback.configError || "", /\[redacted\]/);
+
+  const httpFailureFetch = (async () =>
+    new Response(
+      JSON.stringify({ error: "test-only-upstream-secret", configError: "must-not-leak" }),
+      { status: 503, statusText: "Service Unavailable" }
+    )) as typeof fetch;
+  const httpFailure = await checkPwaDeploymentHealth("https://pwa.example.test", {
+    fetchImpl: httpFailureFetch
+  });
+  assert.equal(httpFailure.ok, false);
+  assert.equal(httpFailure.httpStatus, 503);
+  assert.match(httpFailure.error || "", /HTTP 503/);
+  assert.equal(JSON.stringify(httpFailure).includes("test-only-upstream-secret"), false);
+  assert.equal(JSON.stringify(httpFailure).includes("must-not-leak"), false);
+
+  const invalidJson = await checkPwaDeploymentHealth("https://pwa.example.test", {
+    fetchImpl: (async () => new Response("not-json", { status: 200 })) as typeof fetch
+  });
+  assert.equal(invalidJson.ok, false);
+  assert.equal(invalidJson.httpStatus, 200);
+  assert.match(invalidJson.error || "", /invalid JSON/i);
+
+  const unhealthyFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        ok: false,
+        service: "cloud-soul-pwa",
+        version: "2.0.0",
+        r2Bound: false,
+        configSource: "unexpected-source",
+        configError: null,
+        authEnabled: false,
+        llmConfigured: false,
+        endpoints: []
+      }),
+      { status: 200 }
+    )) as typeof fetch;
+  const unhealthy = await checkPwaDeploymentHealth("https://pwa.example.test", {
+    fetchImpl: unhealthyFetch
+  });
+  assert.equal(unhealthy.ok, false);
+  assert.equal(unhealthy.httpStatus, 200);
+  assert.equal(unhealthy.configSource, "unknown");
+  assert.match(unhealthy.error || "", /unhealthy/i);
+
+  let observedSignal: AbortSignal | null | undefined;
+  const hangingFetch = (async (
+    _input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1]
+  ) => {
+    observedSignal = init?.signal;
+    return await new Promise<Response>(() => undefined);
+  }) as typeof fetch;
+  const timedOut = await checkPwaDeploymentHealth("https://pwa.example.test", {
+    fetchImpl: hangingFetch,
+    timeoutMs: 20
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.httpStatus, null);
+  assert.equal(timedOut.checkedUrl, "https://pwa.example.test/api/health");
+  assert.match(timedOut.error || "", /timed out after 20 ms/i);
+  assert.equal(observedSignal?.aborted, true);
+});
+
+test("upsertDevVarsKey seeds from the example and changes only the requested assignment", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-dev-vars-"));
+  try {
+    const target = path.join(dir, ".dev.vars");
+    const example = path.join(dir, ".dev.vars.example");
+    const generatedKey = "test-only-generated-key-without-real-secrets";
+    fs.writeFileSync(
+      example,
+      [
+        "# Example credentials for isolated tests",
+        "APP_PASSWORD=\"keep-this-password\"",
+        "PWA_CONFIG_KEY=old-example-key",
+        "LLM_API_KEY=unrelated#value",
+        "# PWA_CONFIG_KEY=commented-out-value",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const seeded = upsertDevVarsKey(target, "PWA_CONFIG_KEY", generatedKey, example);
+    assert.deepEqual(seeded, { created: true, updated: true });
+    const seededText = fs.readFileSync(target, "utf8");
+    assert.equal(seededText.includes("PWA_CONFIG_KEY=old-example-key"), false);
+    assert.equal(seededText.includes("# PWA_CONFIG_KEY=commented-out-value"), true);
+    assert.equal(seededText.includes("APP_PASSWORD=\"keep-this-password\""), true);
+    assert.equal(seededText.includes("LLM_API_KEY=unrelated#value"), true);
+    assert.equal(seededText.includes("# Example credentials for isolated tests"), true);
+    assert.equal(seededText.includes(`PWA_CONFIG_KEY=${generatedKey}`), true);
+    assert.equal(Object.keys(seeded).sort().join(","), "created,updated");
+
+    const unchanged = upsertDevVarsKey(target, "PWA_CONFIG_KEY", generatedKey, example);
+    assert.deepEqual(unchanged, { created: false, updated: false });
+    assert.equal(fs.readFileSync(target, "utf8"), seededText);
+
+    fs.writeFileSync(
+      target,
+      [
+        "# keep top comment",
+        "OTHER=one",
+        'export PWA_CONFIG_KEY = "old-value" # keep inline comment',
+        'UNRELATED = "# not a comment"',
+        ""
+      ].join("\r\n"),
+      "utf8"
+    );
+    const replaced = upsertDevVarsKey(
+      target,
+      "PWA_CONFIG_KEY",
+      "new-test-only-value",
+      example
+    );
+    assert.deepEqual(replaced, { created: false, updated: true });
+    const replacedText = fs.readFileSync(target, "utf8");
+    assert.equal(
+      replacedText,
+      [
+        "# keep top comment",
+        "OTHER=one",
+        "export PWA_CONFIG_KEY = new-test-only-value # keep inline comment",
+        'UNRELATED = "# not a comment"',
+        ""
+      ].join("\r\n")
+    );
+
+    fs.writeFileSync(target, "# keep comment\r\nFOO=bar", "utf8");
+    const appended = upsertDevVarsKey(target, "PWA_CONFIG_KEY", "key#with space");
+    assert.deepEqual(appended, { created: false, updated: true });
+    assert.equal(
+      fs.readFileSync(target, "utf8"),
+      '# keep comment\r\nFOO=bar\r\nPWA_CONFIG_KEY="key#with space"\r\n'
+    );
+
+    const newFile = path.join(dir, "new", ".dev.vars");
+    const created = upsertDevVarsKey(newFile, "PWA_CONFIG_KEY", "fresh-test-key");
+    assert.deepEqual(created, { created: true, updated: true });
+    assert.equal(fs.readFileSync(newFile, "utf8"), "PWA_CONFIG_KEY=fresh-test-key\n");
+    assert.deepEqual(upsertDevVarsKey(newFile, "PWA_CONFIG_KEY", "fresh-test-key"), {
+      created: false,
+      updated: false
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upsertDevVarsKey rejects unsafe key names and multiline values", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-dev-vars-invalid-"));
+  try {
+    const target = path.join(dir, ".dev.vars");
+    assert.throws(() => upsertDevVarsKey(target, "BAD KEY", "value"), /Invalid \.dev\.vars key name/);
+    assert.throws(() => upsertDevVarsKey(target, "PWA_CONFIG_KEY", "line1\nline2"), /Invalid \.dev\.vars key value/);
+    assert.throws(() => upsertDevVarsKey(target, "PWA_CONFIG_KEY", "line1\rline2"), /Invalid \.dev\.vars key value/);
+    assert.equal(fs.existsSync(target), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wrangler helpers read and synchronize R2 literals while preserving JSONC comments and formatting", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-wrangler-"));
+  try {
+    const wranglerPath = path.join(dir, "wrangler.jsonc");
+    const original = [
+      "{",
+      "  // Keep this deployment comment exactly as written.",
+      '  "name": "cloud-soul-pwa-test",',
+      '  "vars": {',
+      '    "VAULT_PREFIX": "old-prefix", // inline prefix note',
+      '    "OTHER": "keep # and // inside strings",',
+      "  },",
+      '  "r2_buckets": [',
+      "    {",
+      '      "binding": "OTHER_BUCKET",',
+      '      "bucket_name": "other-bucket" // must stay untouched',
+      "    },",
+      "    {",
+      '      "binding": "VAULT_BUCKET",',
+      '      "bucket_name": "old-bucket", // inline bucket note',
+      "    },",
+      "  ],",
+      '  /* Comment with fake values: "bucket_name": "fake-bucket", "VAULT_PREFIX": "fake-prefix" */',
+      '  "compatibility_date": "2026-01-01",',
+      "}",
+      ""
+    ].join("\n");
+    fs.writeFileSync(wranglerPath, original, "utf8");
+
+    assert.deepEqual(readWranglerR2Summary(wranglerPath), {
+      bucketName: "old-bucket",
+      vaultPrefix: "old-prefix"
+    });
+
+    assert.deepEqual(syncWranglerR2Config(wranglerPath, "new-bucket", "new-prefix"), {
+      changed: true
+    });
+    const expected = original
+      .replace('"VAULT_PREFIX": "old-prefix"', '"VAULT_PREFIX": "new-prefix"')
+      .replace('"bucket_name": "old-bucket"', '"bucket_name": "new-bucket"');
+    assert.equal(fs.readFileSync(wranglerPath, "utf8"), expected);
+    assert.equal(expected.includes('"bucket_name": "other-bucket"'), true);
+    assert.equal(expected.includes('"bucket_name": "fake-bucket"'), true);
+    assert.equal(expected.includes('"VAULT_PREFIX": "fake-prefix"'), true);
+    assert.equal(expected.includes("// Keep this deployment comment exactly as written."), true);
+    assert.equal(expected.includes("// inline prefix note"), true);
+    assert.equal(expected.includes("// inline bucket note"), true);
+    assert.deepEqual(readWranglerR2Summary(wranglerPath), {
+      bucketName: "new-bucket",
+      vaultPrefix: "new-prefix"
+    });
+
+    const afterFirstSync = fs.readFileSync(wranglerPath, "utf8");
+    assert.deepEqual(syncWranglerR2Config(wranglerPath, "new-bucket", "new-prefix"), {
+      changed: false
+    });
+    assert.equal(fs.readFileSync(wranglerPath, "utf8"), afterFirstSync);
+
+    const escapedPrefix = 'prefix-with-"quote"-and-\\slash';
+    assert.deepEqual(syncWranglerR2Config(wranglerPath, "new-bucket-2", escapedPrefix), {
+      changed: true
+    });
+    assert.deepEqual(readWranglerR2Summary(wranglerPath), {
+      bucketName: "new-bucket-2",
+      vaultPrefix: escapedPrefix
+    });
+
+    const missing = path.join(dir, "missing.jsonc");
+    assert.equal(readWranglerR2Summary(missing), null);
+    assert.throws(
+      () => syncWranglerR2Config(missing, "bucket", "prefix"),
+      /Could not read wrangler\.jsonc/
+    );
+    const invalid = path.join(dir, "invalid.jsonc");
+    fs.writeFileSync(invalid, '{ "vars": { "VAULT_PREFIX": "prefix" ', "utf8");
+    assert.equal(readWranglerR2Summary(invalid), null);
+    assert.throws(
+      () => syncWranglerR2Config(invalid, "bucket", "prefix"),
+      /not valid JSONC/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

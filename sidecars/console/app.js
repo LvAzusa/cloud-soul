@@ -47,7 +47,10 @@ const state = {
   pwaApprovalsJson: "",
   pwaPendingCount: 0,
   pwaApprovalsLoading: false,
-  pwaTestResults: {}
+  pwaTestResults: {},
+  pwaHealth: null,
+  pwaHealthLoading: false,
+  pwaOnboardingExpanded: null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -999,6 +1002,7 @@ function switchTab(tabName) {
     } else {
       loadPwaApprovals({ silent: true }).catch(() => {});
     }
+    renderPwaOnboarding();
   }
 }
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -1448,6 +1452,7 @@ async function loadStatus() {
   if (status.syncState.lastError) {
     $("syncFeedback").textContent = "上次同步异常：" + status.syncState.lastError;
   }
+  renderPwaOnboarding();
 }
 
 async function openContextPreviewModal(modeOverride) {
@@ -1542,6 +1547,7 @@ async function loadPersonas() {
   renderHeroPersona();
   renderPersonaList();
   renderWorkspaceBindings();
+  renderPwaOnboarding();
 }
 
 async function loadHeroHighlights() {
@@ -3382,7 +3388,45 @@ function openPasteConfirmModal(files) {
 
 // ---- Mobile PWA Runtime Config & Secondary Approvals ----
 
-const PWA_WRANGLER_COMMAND = "npx wrangler secret put PWA_CONFIG_KEY";
+const PWA_DEPLOY_URL =
+  "https://deploy.workers.cloudflare.com/?url=https://github.com/LvAzusa/cloud-soul/tree/main/pwa";
+const PWA_PROVIDER_PRESETS = [
+  {
+    id: "gemini",
+    label: "Gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    model: "gemini-3.5-flash",
+    defaultName: "Gemini Flash"
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+    defaultName: "DeepSeek"
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "google/gemini-2.5-flash",
+    defaultName: "OpenRouter"
+  },
+  {
+    id: "siliconflow",
+    label: "硅基流动",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "Qwen/Qwen2.5-72B-Instruct",
+    defaultName: "硅基流动"
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4o-mini",
+    defaultName: "OpenAI"
+  }
+];
 const PWA_ACTION_META = {
   "memory.archive": { label: "归档记忆", cls: "topic" },
   "asset.archive": { label: "归档资源", cls: "journal" },
@@ -3413,17 +3457,37 @@ function pwaDraftEndpoint(endpoint, fallbackId) {
 }
 
 function applyPwaConfigResponse(data) {
+  const localProject = data.localPwaProject && typeof data.localPwaProject === "object"
+    ? data.localPwaProject
+    : { detected: false };
   state.pwaInfo = {
     storageReady: Boolean(data.storageReady),
     hasConfigKey: Boolean(data.hasConfigKey),
     configKeyHint: String(data.configKeyHint || ""),
     remoteExists: Boolean(data.remoteExists),
-    loadError: data.loadError || null
+    loadError: data.loadError || null,
+    localPwaProject: {
+      detected: Boolean(localProject.detected),
+      ...(localProject.dir ? { dir: String(localProject.dir) } : {}),
+      devVarsExists: Boolean(localProject.devVarsExists),
+      ...(localProject.wranglerBucket !== undefined
+        ? { wranglerBucket: String(localProject.wranglerBucket) }
+        : {}),
+      ...(localProject.wranglerPrefix !== undefined
+        ? { wranglerPrefix: String(localProject.wranglerPrefix) }
+        : {}),
+      matchesS3: localProject.matchesS3 === true
+    }
   };
   state.pwaPublic = data.config;
 }
 
 function setPwaDraftFromPublic(config) {
+  const previousUrl = String(state.pwaDraft?.pwaUrl || "");
+  const nextUrl = String(config?.pwaUrl || "");
+  if (previousUrl !== nextUrl) {
+    state.pwaHealth = null;
+  }
   const retry = { ...PWA_DEFAULT_RETRY, ...(config?.llm?.retryPolicy || {}) };
   retry.retryStatusCodes = Array.isArray(retry.retryStatusCodes)
     ? [...retry.retryStatusCodes]
@@ -3458,6 +3522,24 @@ function setPwaDraftFromPublic(config) {
   if ($("pwaConfirmPassword")) $("pwaConfirmPassword").value = "";
 }
 
+function pwaNormalizeBaseUrl(value) {
+  return String(value || "").trim().replace(/\/+$/, "");
+}
+
+function pwaProviderPresetBarHtml(endpoint) {
+  const currentBaseUrl = pwaNormalizeBaseUrl(endpoint.baseUrl);
+  return `
+    <div class="pwa-preset-bar" role="group" aria-label="LLM 服务商快捷预设">
+      <span class="pwa-preset-label">快捷预设</span>
+      <div class="pwa-preset-chips">
+        ${PWA_PROVIDER_PRESETS.map((preset) => {
+          const active = currentBaseUrl === pwaNormalizeBaseUrl(preset.baseUrl);
+          return `<button type="button" class="chip pwa-preset-chip${active ? " active" : ""}" data-provider-preset="${preset.id}" title="填入 ${esc(preset.label)} 的 Base URL 与模型">${esc(preset.label)}</button>`;
+        }).join("")}
+      </div>
+    </div>`;
+}
+
 function pwaEndpointPlaceholder(endpoint) {
   if (endpoint.apiKey) return "本次保存将替换为这个 API Key";
   if (endpoint.hasStoredKey) return `留空保留 ${endpoint.apiKeyHint || "已保存的 API Key"}`;
@@ -3475,6 +3557,7 @@ function pwaEndpointHtml(endpoint, role, index) {
   const disabled = endpoint.enabled ? "" : " is-disabled";
   return `
     <div class="pwa-endpoint${disabled}" data-role="${role}" data-endpoint-id="${esc(endpoint.id)}"${isPrimary ? "" : ` data-fallback-index="${index}"`}>
+      ${pwaProviderPresetBarHtml(endpoint)}
       <div class="pwa-endpoint-head">
         <div class="row">
           <span class="pwa-endpoint-index">${isPrimary ? "主" : String(index + 1).padStart(2, "0")}</span>
@@ -3541,6 +3624,38 @@ function setPwaEndpointTestResult(endpointId, result) {
   });
 }
 
+function applyPwaProviderPreset(card, presetId) {
+  if (!state.pwaDraft || !card) return;
+  const preset = PWA_PROVIDER_PRESETS.find((item) => item.id === presetId);
+  if (!preset) return;
+  capturePwaForm();
+  const endpoint = pwaDraftEndpointByRole(card);
+  if (!endpoint) return;
+  const nameInput = card.querySelector('[data-field="name"]');
+  const currentName = String(nameInput?.value ?? endpoint.name ?? "").trim();
+  const presetDefaultNames = new Set(PWA_PROVIDER_PRESETS.map((item) => item.defaultName));
+  if (!currentName || presetDefaultNames.has(currentName)) {
+    endpoint.name = preset.defaultName;
+    if (nameInput) nameInput.value = preset.defaultName;
+  }
+  endpoint.baseUrl = preset.baseUrl;
+  endpoint.model = preset.model;
+  const baseUrlInput = card.querySelector('[data-field="baseUrl"]');
+  const modelInput = card.querySelector('[data-field="model"]');
+  if (baseUrlInput) baseUrlInput.value = preset.baseUrl;
+  if (modelInput) modelInput.value = preset.model;
+  card.querySelectorAll("[data-provider-preset]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.providerPreset === preset.id);
+  });
+  setPwaEndpointTestResult(endpoint.id, null);
+  markPwaDirty();
+  const apiKeyInput = card.querySelector('[data-field="apiKey"]');
+  if (apiKeyInput instanceof HTMLInputElement) {
+    apiKeyInput.focus();
+    apiKeyInput.select();
+  }
+}
+
 function updatePwaQrPreview() {
   const value = ($("pwaUrl")?.value || "").trim();
   const box = $("pwaQrBox");
@@ -3583,9 +3698,13 @@ function updatePwaDirtyIndicator() {
 }
 
 function markPwaDirty() {
-  if (!state.pwaDraft || state.pwaDirty) return;
-  state.pwaDirty = true;
-  updatePwaDirtyIndicator();
+  if (!state.pwaDraft) return;
+  if ($("pwaUrl")) capturePwaForm();
+  if (!state.pwaDirty) {
+    state.pwaDirty = true;
+    updatePwaDirtyIndicator();
+  }
+  renderPwaOnboarding();
 }
 
 function updatePwaPasswordUi() {
@@ -3743,6 +3862,411 @@ function renderPwaConfig() {
   } else {
     meta.textContent = "尚未写入 R2 加密运行时配置";
   }
+  renderPwaLocalDevSync();
+  renderPwaHealth();
+  renderPwaOnboarding();
+}
+
+function getPwaWranglerCommand() {
+  const project = state.pwaInfo?.localPwaProject;
+  if (project?.detected && project.dir) {
+    const escapedDir = String(project.dir).replace(/"/g, '`"');
+    return `Set-Location "${escapedDir}"; npx wrangler secret put PWA_CONFIG_KEY`;
+  }
+  return 'Set-Location "<你的 pwa 目录>"; npx wrangler secret put PWA_CONFIG_KEY';
+}
+
+function renderPwaLocalDevSync() {
+  const project = state.pwaInfo?.localPwaProject;
+  const detected = Boolean(project?.detected);
+  const command = $("pwaWranglerCommand");
+  if (command) command.textContent = getPwaWranglerCommand();
+  const row = $("pwaLocalDevSync");
+  if (row) row.hidden = !detected;
+  const status = $("pwaLocalSyncStatus");
+  if (status) status.hidden = !detected || project?.matchesS3 !== true;
+  const mismatch = $("pwaWranglerMismatch");
+  if (mismatch) {
+    mismatch.hidden = !detected || project?.matchesS3 !== false;
+    if (detected && project?.matchesS3 === false) {
+      const details = [];
+      if (project.wranglerBucket !== undefined) details.push(`wrangler 桶：${project.wranglerBucket}`);
+      if (project.wranglerPrefix !== undefined) details.push(`wrangler 前缀：${project.wranglerPrefix}`);
+      mismatch.title = details.join(" · ") || "wrangler.jsonc 与当前 S3 配置不一致";
+    } else {
+      mismatch.title = "";
+    }
+  }
+  const devVarsButton = $("btnSyncPwaDevVars");
+  if (devVarsButton && detected) {
+    devVarsButton.title = project?.devVarsExists
+      ? "更新 .dev.vars 中的 PWA_CONFIG_KEY，保留其他行与注释"
+      : "创建 .dev.vars（如存在 .dev.vars.example 会先以其为模板）";
+  }
+}
+
+function renderPwaHealth() {
+  const holder = $("pwaHealthResult");
+  if (!holder) return;
+  const result = state.pwaHealth;
+  if (!result) {
+    holder.hidden = true;
+    holder.innerHTML = "";
+    return;
+  }
+  holder.hidden = false;
+  const reachable = typeof result.httpStatus === "number";
+  const fieldsAvailable = reachable && (result.httpStatus === 200 || result.ok === true);
+  const pills = [];
+  if (result.ok) {
+    pills.push({ cls: "is-ok", text: `Worker 连通 · ${Number(result.latencyMs) || 0} ms` });
+  } else if (reachable) {
+    pills.push({
+      cls: "is-error",
+      text: `Worker 响应异常 · HTTP ${result.httpStatus} · ${Number(result.latencyMs) || 0} ms`
+    });
+  } else {
+    pills.push({ cls: "is-error", text: "Worker 未连通" });
+  }
+
+  if (!fieldsAvailable) {
+    pills.push({ cls: "is-neutral", text: "R2 绑定状态：未知" });
+    pills.push({ cls: "is-neutral", text: "配置来源：未知" });
+    pills.push({ cls: "is-neutral", text: "密码门锁：未知" });
+    pills.push({ cls: "is-neutral", text: "LLM 线路：未知" });
+  } else {
+    pills.push(
+      result.r2Bound
+        ? { cls: "is-ok", text: "R2 已绑定" }
+        : { cls: "is-warn", text: "R2 未绑定" }
+    );
+    if (result.configSource === "r2") {
+      pills.push({ cls: "is-ok", text: "配置来源：R2 加密热更新" });
+    } else if (result.configSource === "env") {
+      pills.push({ cls: "is-warn", text: "配置来源：环境变量兜底" });
+    } else {
+      pills.push({ cls: "is-warn", text: "配置来源：未知" });
+    }
+    pills.push(
+      result.authEnabled
+        ? { cls: "is-ok", text: "密码门锁：已启用" }
+        : { cls: "is-warn", text: "密码门锁：未启用" }
+    );
+    pills.push(
+      result.llmConfigured
+        ? { cls: "is-ok", text: `LLM 线路就绪 · ${Number(result.endpointCount) || 0} 条` }
+        : { cls: "is-warn", text: "LLM 线路未就绪" }
+    );
+  }
+
+  const serviceMeta = result.service
+    ? `${esc(result.service)}${result.version ? ` · v${esc(result.version)}` : ""}`
+    : "";
+  const hints = [];
+  if (result.error) {
+    hints.push(`<div class="pwa-health-hint is-error">${esc(result.error)}</div>`);
+  }
+  if (result.configError) {
+    hints.push(
+      `<div class="pwa-health-hint is-warn">配置热更新异常：${esc(result.configError)}<br>` +
+      `排查：检查 Worker Secret <code>PWA_CONFIG_KEY</code> 是否与本机一致，并确认 R2 中已保存加密配置。</div>`
+    );
+  } else if (fieldsAvailable && result.configSource === "env") {
+    hints.push(
+      `<div class="pwa-health-hint is-warn">当前由环境变量兜底；保存并加密推送运行时配置后，会切换到 R2 加密热更新。</div>`
+    );
+  }
+  holder.innerHTML = `
+    <div class="pwa-health-head">
+      <div class="row">
+        <span class="badge ${result.ok ? "ok" : "danger"}">${result.ok ? "Worker 健康" : "体检未通过"}</span>
+        ${serviceMeta ? `<span class="mono">${serviceMeta}</span>` : ""}
+      </div>
+      <span class="mono pwa-health-url" title="${esc(result.checkedUrl || "")}">${esc(result.checkedUrl || "未发出请求")}</span>
+    </div>
+    <div class="pwa-health-pills">
+      ${pills.map((pill) => `<span class="pwa-health-pill ${pill.cls}">${esc(pill.text)}</span>`).join("")}
+    </div>
+    ${hints.join("")}`;
+}
+
+function pwaCurrentUrl() {
+  return String(state.pwaDraft?.pwaUrl ?? state.pwaPublic?.pwaUrl ?? "").trim();
+}
+
+function pwaHasConfiguredLlm() {
+  if (!state.pwaDraft) return false;
+  return [state.pwaDraft.llm.primary, ...state.pwaDraft.llm.fallbacks].some((endpoint) =>
+    Boolean(
+      endpoint &&
+      endpoint.enabled !== false &&
+      String(endpoint.baseUrl || "").trim() &&
+      String(endpoint.model || "").trim()
+    )
+  );
+}
+
+function pwaOnboardingActionHtml(action, stepId) {
+  const className = "btn-secondary btn-sm pwa-onboarding-action" + (action.href ? " pwa-deploy-link" : "");
+  if (action.href) {
+    return `<a class="${className}" href="${esc(action.href)}" target="_blank" rel="noopener noreferrer">${esc(action.label)}</a>`;
+  }
+  return `<button type="button" class="${className}" data-onboarding-action="${esc(action.action)}" data-onboarding-step="${stepId}">${esc(action.label)}</button>`;
+}
+
+function getPwaOnboardingSteps() {
+  const info = state.pwaInfo;
+  const health = state.pwaHealth;
+  const pwaUrl = pwaCurrentUrl();
+  const validUrl = isPwaHttpUrl(pwaUrl);
+  const hasLocalKey = Boolean(info?.hasConfigKey);
+  const remoteExists = Boolean(info?.remoteExists);
+  const healthReady = Boolean(
+    health?.ok && health?.r2Bound && health?.configSource === "r2"
+  );
+  const hasConfiguredLlm = pwaHasConfiguredLlm();
+  const storageReady = Boolean(info?.storageReady);
+  const personaReady = state.personas.length > 0;
+  const deployReady = hasLocalKey && validUrl && (healthReady || remoteExists);
+  const savedReady = remoteExists && hasConfiguredLlm && validUrl;
+
+  let deployDescription = "先生成本地配置密钥，再把同名 PWA_CONFIG_KEY 写入 Cloudflare Worker Secret。";
+  if (hasLocalKey && !validUrl) {
+    deployDescription = "填写已部署的 Worker 访问地址（https://…），并运行线上体检确认 R2 绑定与热配置来源。";
+  } else if (hasLocalKey && validUrl && !(healthReady || remoteExists)) {
+    deployDescription = "点击一键部署，把本地密钥写入 Worker Secret，再运行线上体检确认 R2 已绑定。";
+  } else if (deployReady) {
+    deployDescription = healthReady
+      ? "线上体检确认 Worker 已连通、R2 已绑定，且正在读取 R2 加密热配置。"
+      : "本地已保存密钥并检测到云端加密配置，可随时运行线上体检复核。";
+  }
+
+  let savedDescription = "配置至少一条 LLM 线路，保存并加密推送后，用手机扫描二维码即可安装。";
+  if (!hasConfiguredLlm) {
+    savedDescription = "接入至少一条 LLM 线路（可直接点击主模型卡片顶部的服务商预设）。";
+  } else if (!remoteExists) {
+    savedDescription = "LLM 线路已填好；点击「保存并加密推送」把热配置上传到 R2。";
+  } else if (!validUrl) {
+    savedDescription = "填写有效的 PWA 访问地址后，用手机扫描二维码。";
+  } else if (savedReady) {
+    savedDescription = "加密配置已推送，手机扫描二维码即可添加到主屏幕。";
+  }
+
+  const step4Actions = [];
+  if (!validUrl) step4Actions.push({ label: "填写访问地址", action: "focus-url" });
+  if (!hasConfiguredLlm) step4Actions.push({ label: "配置 LLM", action: "focus-llm" });
+  step4Actions.push({ label: "查看二维码", action: "focus-qr" });
+  if (hasConfiguredLlm && validUrl && !remoteExists) {
+    step4Actions.push({ label: "去保存并推送", action: "focus-save" });
+  }
+
+  return [
+    {
+      id: 1,
+      title: "绑定 R2 云端存储",
+      description: storageReady
+        ? "云端存储已配置，可测试连通性并同步现有本地资料。"
+        : "在「云端」填入 S3/R2 端点、Bucket 与访问密钥，保存并测试连通性。",
+      done: storageReady,
+      actions: [{ label: storageReady ? "查看云端设置" : "前往云端设置", action: "go-cloud" }]
+    },
+    {
+      id: 2,
+      title: "准备人设与素材",
+      description: personaReady
+        ? `已有人设 ${state.personas.length} 个，可继续整理记忆与素材。`
+        : "先创建至少一个人设，再添加记忆与素材。",
+      done: personaReady,
+      actions: [{ label: personaReady ? "管理人设" : "前往人设", action: "go-personas" }]
+    },
+    {
+      id: 3,
+      title: "部署 PWA 并绑定密钥",
+      description: deployDescription,
+      done: deployReady,
+      actions: [
+        { label: "一键部署到 Cloudflare", href: PWA_DEPLOY_URL },
+        { label: hasLocalKey ? "复制密钥" : "生成密钥", action: "key-copy-generate" },
+        { label: "线上体检", action: "health-check" }
+      ]
+    },
+    {
+      id: 4,
+      title: "保存热配置并扫码装手机",
+      description: savedDescription,
+      done: savedReady,
+      actions: step4Actions
+    }
+  ];
+}
+
+function renderPwaOnboarding() {
+  const card = $("pwaOnboardingCard");
+  if (!card) return;
+  const steps = getPwaOnboardingSteps();
+  const doneCount = steps.filter((step) => step.done).length;
+  const allReady = doneCount === steps.length;
+  const expanded = !allReady || state.pwaOnboardingExpanded === true;
+
+  if (allReady && !expanded) {
+    card.classList.add("is-ready-collapsed");
+    card.innerHTML = `
+      <button type="button" id="btnTogglePwaOnboarding" class="pwa-onboarding-ready" aria-expanded="false">
+        <span class="pwa-onboarding-ready-check" aria-hidden="true">✓</span>
+        <span>4/4 步骤已就绪 · 展开查看指引</span>
+        <span class="pwa-onboarding-chevron" aria-hidden="true">▾</span>
+      </button>`;
+    return;
+  }
+
+  card.classList.remove("is-ready-collapsed");
+  const nextStep = steps.find((step) => !step.done)?.id ?? null;
+  card.innerHTML = `
+    <div class="pwa-onboarding-head">
+      <div>
+        <strong>上手引导</strong>
+        <div class="muted">${allReady ? "全部步骤已完成，可收起指引专注当前工作。" : "按顺序完成以下步骤，当前下一步已高亮。"}</div>
+      </div>
+      <div class="row">
+        <span class="badge ${allReady ? "ok" : "topic"}">${doneCount}/4 已完成</span>
+        ${allReady ? `<button type="button" id="btnTogglePwaOnboarding" class="btn-ghost btn-sm" aria-expanded="true">收起指引</button>` : ""}
+      </div>
+    </div>
+    <ol class="pwa-stepper">
+      ${steps.map((step) => {
+        const isCurrent = step.id === nextStep;
+        return `
+          <li class="pwa-step${step.done ? " is-done" : ""}${isCurrent ? " is-current" : ""}" data-step="${step.id}">
+            <div class="pwa-step-marker" aria-hidden="true">${step.done ? "✓" : step.id}</div>
+            <div class="pwa-step-body">
+              <div class="pwa-step-title-row">
+                <strong>${step.id}. ${esc(step.title)}</strong>
+                ${step.done
+                  ? `<span class="badge ok">已完成</span>`
+                  : isCurrent
+                    ? `<span class="badge topic">下一步</span>`
+                    : `<span class="badge">待完成</span>`}
+              </div>
+              <div class="pwa-step-desc muted">${esc(step.description)}</div>
+              <div class="pwa-step-actions">
+                ${step.actions.map((action) => pwaOnboardingActionHtml(action, step.id)).join("")}
+              </div>
+            </div>
+          </li>`;
+      }).join("")}
+    </ol>`;
+}
+
+function focusPwaElement(element, block = "center") {
+  if (!element) return;
+  try {
+    element.scrollIntoView({ behavior: "smooth", block });
+  } catch {
+    element.scrollIntoView();
+  }
+  try {
+    element.focus({ preventScroll: true });
+  } catch {
+    element.focus();
+  }
+}
+
+function handlePwaOnboardingAction(action) {
+  if (action === "go-cloud") {
+    switchTab("cloud");
+    const cloudCard = document.querySelector("#tab-cloud .card");
+    if (cloudCard) cloudCard.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  if (action === "go-personas") {
+    switchTab("personas");
+    return;
+  }
+  if (action === "key-copy-generate") {
+    if (state.pwaInfo?.hasConfigKey) {
+      $("btnCopyPwaKey").click();
+    } else {
+      savePwaLocalKey(true).catch(() => {});
+    }
+    return;
+  }
+  if (action === "health-check") {
+    checkPwaHealthFromUi();
+    return;
+  }
+  if (action === "focus-url") {
+    focusPwaElement($("pwaUrl"));
+    return;
+  }
+  if (action === "focus-llm") {
+    const card = document.querySelector("#pwaPrimaryEndpoint .pwa-endpoint");
+    if (!card) return;
+    try {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch {
+      card.scrollIntoView();
+    }
+    const input = card.querySelector('[data-field="baseUrl"]') || card.querySelector('[data-field="apiKey"]');
+    if (input instanceof HTMLElement) input.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "focus-qr") {
+    focusPwaElement($("pwaQrBox"));
+    return;
+  }
+  if (action === "focus-save") {
+    focusPwaElement($("btnSavePwaConfig"));
+  }
+}
+
+async function checkPwaHealthFromUi() {
+  if (state.pwaHealthLoading) return;
+  const typedUrl = String($("pwaUrl")?.value || "").trim();
+  if (!typedUrl && !state.pwaPublic?.pwaUrl) {
+    toast("请先填写 PWA 访问地址，再运行线上体检", "warn");
+    $("pwaUrl")?.focus();
+    return;
+  }
+  state.pwaHealthLoading = true;
+  const button = $("btnCheckPwaHealth");
+  await withPwaButtonBusy(button, "体检中…", async () => {
+    try {
+      const data = await api("/api/pwa/health-check", {
+        method: "POST",
+        body: JSON.stringify(typedUrl ? { pwaUrl: typedUrl } : {})
+      });
+      state.pwaHealth = data.result || null;
+      renderPwaHealth();
+      renderPwaOnboarding();
+      if (state.pwaHealth?.ok) {
+        toast("线上体检完成，请查看 Worker / R2 / 配置来源状态", "ok");
+      } else {
+        toast("线上体检完成：发现异常，请查看诊断结果", "warn");
+      }
+    } catch (err) {
+      const message = err?.message || String(err);
+      state.pwaHealth = {
+        ok: false,
+        httpStatus: null,
+        latencyMs: 0,
+        checkedUrl: "",
+        service: "",
+        version: "",
+        r2Bound: false,
+        configSource: "unknown",
+        configError: null,
+        authEnabled: false,
+        llmConfigured: false,
+        endpointCount: 0,
+        error: message
+      };
+      renderPwaHealth();
+      renderPwaOnboarding();
+      toast("线上体检失败：" + message, "err");
+    } finally {
+      state.pwaHealthLoading = false;
+    }
+  });
 }
 
 async function loadPwaConfig({ force = false } = {}) {
@@ -3999,6 +4523,16 @@ function addPwaFallback() {
 }
 
 function handlePwaEndpointAction(event) {
+  const presetButton = event.target instanceof Element
+    ? event.target.closest("[data-provider-preset]")
+    : null;
+  if (presetButton) {
+    const endpointCard = presetButton.closest(".pwa-endpoint");
+    if (endpointCard) {
+      applyPwaProviderPreset(endpointCard, presetButton.dataset.providerPreset);
+    }
+    return;
+  }
   const button = event.target.closest("[data-ep-action]");
   if (!button) return;
   const card = button.closest(".pwa-endpoint");
@@ -4270,7 +4804,13 @@ $("tab-pwa").addEventListener("input", (event) => {
   const target = event.target;
   if (!(target instanceof HTMLElement)) return;
   if (target.closest("#pwaApprovalList")) return;
-  if (target.id === "pwaUrl") updatePwaQrPreview();
+  if (target.id === "pwaUrl") {
+    updatePwaQrPreview();
+    if (state.pwaHealth) {
+      state.pwaHealth = null;
+      renderPwaHealth();
+    }
+  }
   if (target.id === "pwaConfigKeyInput") return;
   if (target.id === "pwaNewPassword" && target.value.trim() && state.pwaClearPassword) {
     state.pwaClearPassword = false;
@@ -4327,11 +4867,70 @@ $("btnTogglePwaKeyVisibility").addEventListener("click", () => {
   input.type = input.type === "password" ? "text" : "password";
 });
 $("btnCopyPwaWrangler").addEventListener("click", async () => {
-  const ok = await copyTextWithFallback(PWA_WRANGLER_COMMAND);
+  const command = getPwaWranglerCommand();
+  const ok = await copyTextWithFallback(command);
   toast(
-    ok ? "已复制：npx wrangler secret put PWA_CONFIG_KEY" : "复制失败，请手动选择命令文本",
+    ok ? `已复制命令：${command}` : "复制失败，请手动选择命令文本",
     ok ? "ok" : "warn"
   );
+});
+$("btnCheckPwaHealth").addEventListener("click", () => checkPwaHealthFromUi());
+$("btnSyncPwaDevVars").addEventListener("click", async () => {
+  if (!state.pwaInfo?.localPwaProject?.detected) return;
+  if (!state.pwaInfo?.hasConfigKey) {
+    toast("请先生成或保存本地 pwaConfigKey，再写入 .dev.vars", "warn");
+    return;
+  }
+  const button = $("btnSyncPwaDevVars");
+  await withPwaButtonBusy(button, "写入中…", async () => {
+    try {
+      const data = await api("/api/pwa/dev-vars/sync-key", { method: "POST", body: "{}" });
+      const message = data.created
+        ? "已创建 .dev.vars 并写入 PWA_CONFIG_KEY"
+        : data.updated
+          ? "已更新 .dev.vars 中的 PWA_CONFIG_KEY"
+          : ".dev.vars 中的 PWA_CONFIG_KEY 已是最新";
+      toast(message, "ok");
+      await loadPwaConfig().catch(() => {});
+    } catch (err) {
+      toast("写入 .dev.vars 失败：" + err.message, "err");
+    }
+  });
+});
+$("btnSyncPwaWrangler").addEventListener("click", async () => {
+  if (!state.pwaInfo?.localPwaProject?.detected) return;
+  if (!state.status?.s3?.configured) {
+    toast("请先在「云端」保存 S3/R2 配置，再同步 wrangler.jsonc", "warn");
+    return;
+  }
+  const button = $("btnSyncPwaWrangler");
+  await withPwaButtonBusy(button, "同步中…", async () => {
+    try {
+      const data = await api("/api/pwa/wrangler/sync", { method: "POST", body: "{}" });
+      toast(
+        data.changed
+          ? `已同步 wrangler.jsonc：${data.bucketName} / ${data.vaultPrefix}`
+          : "wrangler.jsonc 已与当前 S3 配置一致",
+        "ok"
+      );
+      await loadPwaConfig().catch(() => {});
+    } catch (err) {
+      toast("同步 wrangler.jsonc 失败：" + err.message, "err");
+    }
+  });
+});
+$("pwaOnboardingCard").addEventListener("click", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  if (target.closest("#btnTogglePwaOnboarding")) {
+    state.pwaOnboardingExpanded = state.pwaOnboardingExpanded !== true;
+    renderPwaOnboarding();
+    return;
+  }
+  const actionButton = target.closest("[data-onboarding-action]");
+  if (actionButton) {
+    handlePwaOnboardingAction(actionButton.dataset.onboardingAction);
+  }
 });
 $("btnClearPwaPassword").addEventListener("click", () => {
   if (!state.pwaDraft) return;
@@ -4548,6 +5147,7 @@ window.addEventListener("focus", () => {
 });
 
 enhanceAllNativeSelects(document);
+renderPwaOnboarding();
 refreshAll().catch((e) => {
   $("brandSub").textContent = "连接异常：" + (e?.message || String(e));
   toast(e?.message || String(e), "err");

@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type {
   AssetRecord,
   MemoryItem,
@@ -171,6 +173,27 @@ export interface PwaLlmTestResult {
   latencyMs: number;
   snippet: string;
   error?: string;
+}
+
+export interface PwaDeploymentHealth {
+  ok: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  checkedUrl: string;
+  service: string;
+  version: string;
+  r2Bound: boolean;
+  configSource: "r2" | "env" | "unknown";
+  configError: string | null;
+  authEnabled: boolean;
+  llmConfigured: boolean;
+  endpointCount: number;
+  error?: string;
+}
+
+export interface WranglerR2Summary {
+  bucketName?: string;
+  vaultPrefix?: string;
 }
 
 export class PwaConfigError extends Error {
@@ -1208,4 +1231,663 @@ export async function testPwaLlmEndpoint(
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function sanitizeHealthMessage(value: string, maxLength = 320): string {
+  let text = value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  text = text.replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[redacted]@");
+  text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]");
+  text = text.replace(/\b(?:sk|pk|rk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/g, "[redacted]");
+  text = text.replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted]");
+  return text.slice(0, maxLength);
+}
+
+function emptyPwaDeploymentHealth(
+  checkedUrl: string,
+  latencyMs: number,
+  error?: string
+): PwaDeploymentHealth {
+  return {
+    ok: false,
+    httpStatus: null,
+    latencyMs,
+    checkedUrl,
+    service: "",
+    version: "",
+    r2Bound: false,
+    configSource: "unknown",
+    configError: null,
+    authEnabled: false,
+    llmConfigured: false,
+    endpointCount: 0,
+    ...(error ? { error } : {})
+  };
+}
+
+/**
+ * Checks a deployed PWA Worker through its public, secret-free `/api/health` endpoint.
+ * Only whitelisted health fields are copied into the result; response bodies and headers
+ * are never exposed.
+ */
+export async function checkPwaDeploymentHealth(
+  pwaUrl: string,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}
+): Promise<PwaDeploymentHealth> {
+  const startedAt = Date.now();
+  const rawUrl = typeof pwaUrl === "string" ? pwaUrl.trim() : "";
+  if (!rawUrl) {
+    return emptyPwaDeploymentHealth("", 0, "PWA access URL is required.");
+  }
+
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return emptyPwaDeploymentHealth("", Date.now() - startedAt, "PWA URL must be a valid http(s) URL.");
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+    return emptyPwaDeploymentHealth("", Date.now() - startedAt, "PWA URL must be a valid http(s) URL.");
+  }
+
+  const checkedUrl = `${url.origin}/api/health`;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    return emptyPwaDeploymentHealth(checkedUrl, Date.now() - startedAt, "Fetch API is unavailable.");
+  }
+  const requestedTimeout = Number(options.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? Math.min(60000, Math.max(1, Math.round(requestedTimeout)))
+      : 10000;
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new Error("__PWA_HEALTH_TIMEOUT__"));
+    }, timeoutMs);
+  });
+  timeout.catch(() => undefined);
+
+  try {
+    const response = await Promise.race([
+      fetchImpl(checkedUrl, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal
+      }),
+      timeout
+    ]);
+    if (!response.ok) {
+      const error = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+      return {
+        ...emptyPwaDeploymentHealth(checkedUrl, Date.now() - startedAt, sanitizeHealthMessage(error, 280)),
+        httpStatus: response.status
+      };
+    }
+
+    const rawText = await Promise.race([response.text(), timeout]);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText) as unknown;
+    } catch {
+      return {
+        ...emptyPwaDeploymentHealth(checkedUrl, Date.now() - startedAt),
+        httpStatus: response.status,
+        error: "Health check returned invalid JSON."
+      };
+    }
+    if (!isRecord(parsed)) {
+      return {
+        ...emptyPwaDeploymentHealth(checkedUrl, Date.now() - startedAt),
+        httpStatus: response.status,
+        error: "Health check returned an unexpected response."
+      };
+    }
+
+    const configError =
+      typeof parsed.configError === "string" && parsed.configError.trim()
+        ? sanitizeHealthMessage(parsed.configError)
+        : null;
+    const configSource =
+      parsed.configSource === "r2" || parsed.configSource === "env" ? parsed.configSource : "unknown";
+    const result: PwaDeploymentHealth = {
+      ok: parsed.ok === true,
+      httpStatus: response.status,
+      latencyMs: Date.now() - startedAt,
+      checkedUrl,
+      service:
+        typeof parsed.service === "string" ? sanitizeHealthMessage(parsed.service, 120) : "",
+      version:
+        typeof parsed.version === "string" || typeof parsed.version === "number"
+          ? sanitizeHealthMessage(String(parsed.version), 80)
+          : "",
+      r2Bound: parsed.r2Bound === true,
+      configSource,
+      configError,
+      authEnabled: parsed.authEnabled === true,
+      llmConfigured: parsed.llmConfigured === true,
+      endpointCount: Array.isArray(parsed.endpoints)
+        ? Math.min(parsed.endpoints.length, 1000)
+        : 0
+    };
+    if (!result.ok) result.error = "Health endpoint reported an unhealthy status.";
+    return result;
+  } catch (err) {
+    const isTimeout =
+      timedOut || (err instanceof Error && err.message === "__PWA_HEALTH_TIMEOUT__");
+    const message = isTimeout
+      ? `Health check timed out after ${timeoutMs} ms.`
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return emptyPwaDeploymentHealth(
+      checkedUrl,
+      Date.now() - startedAt,
+      sanitizeHealthMessage(message, 280)
+    );
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+interface JsoncBaseNode {
+  start: number;
+  end: number;
+}
+
+interface JsoncStringNode extends JsoncBaseNode {
+  type: "string";
+  value: string;
+}
+
+interface JsoncNumberNode extends JsoncBaseNode {
+  type: "number";
+  value: number;
+}
+
+interface JsoncBooleanNode extends JsoncBaseNode {
+  type: "boolean";
+  value: boolean;
+}
+
+interface JsoncNullNode extends JsoncBaseNode {
+  type: "null";
+  value: null;
+}
+
+interface JsoncObjectNode extends JsoncBaseNode {
+  type: "object";
+  properties: Array<{ key: string; value: JsoncNode }>;
+}
+
+interface JsoncArrayNode extends JsoncBaseNode {
+  type: "array";
+  items: JsoncNode[];
+}
+
+type JsoncNode =
+  | JsoncStringNode
+  | JsoncNumberNode
+  | JsoncBooleanNode
+  | JsoncNullNode
+  | JsoncObjectNode
+  | JsoncArrayNode;
+
+interface JsoncParserState {
+  text: string;
+  index: number;
+}
+
+function skipJsoncTrivia(state: JsoncParserState): void {
+  const text = state.text;
+  while (state.index < text.length) {
+    const ch = text[state.index];
+    if (
+      ch === " " ||
+      ch === "\t" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      (state.index === 0 && ch === "\ufeff")
+    ) {
+      state.index += 1;
+      continue;
+    }
+    if (ch === "/" && text[state.index + 1] === "/") {
+      state.index += 2;
+      while (state.index < text.length && text[state.index] !== "\n" && text[state.index] !== "\r") {
+        state.index += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && text[state.index + 1] === "*") {
+      state.index += 2;
+      while (
+        state.index < text.length &&
+        !(text[state.index] === "*" && text[state.index + 1] === "/")
+      ) {
+        state.index += 1;
+      }
+      if (state.index >= text.length) throw new Error("Unterminated JSONC block comment.");
+      state.index += 2;
+      continue;
+    }
+    break;
+  }
+}
+
+function parseJsoncString(state: JsoncParserState): JsoncStringNode {
+  const text = state.text;
+  const start = state.index;
+  if (text[state.index] !== '"') throw new Error("Expected a JSONC string.");
+  state.index += 1;
+  let escaped = false;
+  while (state.index < text.length) {
+    const ch = text[state.index];
+    if (escaped) {
+      escaped = false;
+      state.index += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      state.index += 1;
+      continue;
+    }
+    if (ch === '"') {
+      state.index += 1;
+      let value: unknown;
+      try {
+        value = JSON.parse(text.slice(start, state.index)) as unknown;
+      } catch {
+        throw new Error("Invalid JSONC string literal.");
+      }
+      if (typeof value !== "string") throw new Error("Invalid JSONC string literal.");
+      return { type: "string", start, end: state.index, value };
+    }
+    if (ch.charCodeAt(0) < 0x20) throw new Error("Unescaped control character in JSONC string.");
+    state.index += 1;
+  }
+  throw new Error("Unterminated JSONC string.");
+}
+
+function parseJsoncValue(state: JsoncParserState): JsoncNode {
+  skipJsoncTrivia(state);
+  const text = state.text;
+  if (state.index >= text.length) throw new Error("Unexpected end of JSONC input.");
+  const ch = text[state.index];
+  if (ch === "{") return parseJsoncObject(state);
+  if (ch === "[") return parseJsoncArray(state);
+  if (ch === '"') return parseJsoncString(state);
+  for (const literal of ["true", "false", "null"] as const) {
+    if (text.startsWith(literal, state.index)) {
+      const start = state.index;
+      state.index += literal.length;
+      if (literal === "null") return { type: "null", start, end: state.index, value: null };
+      return { type: "boolean", start, end: state.index, value: literal === "true" };
+    }
+  }
+  const numberMatch =
+    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(state.index)) ?? null;
+  if (numberMatch) {
+    const value = Number(numberMatch[0]);
+    if (Number.isFinite(value)) {
+      const start = state.index;
+      state.index += numberMatch[0].length;
+      return { type: "number", start, end: state.index, value };
+    }
+  }
+  throw new Error("Unexpected token in JSONC input.");
+}
+
+function parseJsoncObject(state: JsoncParserState): JsoncObjectNode {
+  const text = state.text;
+  const start = state.index;
+  state.index += 1;
+  const properties: JsoncObjectNode["properties"] = [];
+  skipJsoncTrivia(state);
+  if (text[state.index] === "}") {
+    state.index += 1;
+    return { type: "object", start, end: state.index, properties };
+  }
+  while (state.index < text.length) {
+    skipJsoncTrivia(state);
+    const key = parseJsoncString(state).value;
+    skipJsoncTrivia(state);
+    if (text[state.index] !== ":") throw new Error("Expected ':' in JSONC object.");
+    state.index += 1;
+    const value = parseJsoncValue(state);
+    properties.push({ key, value });
+    skipJsoncTrivia(state);
+    if (text[state.index] === ",") {
+      state.index += 1;
+      skipJsoncTrivia(state);
+      if (text[state.index] === "}") {
+        state.index += 1;
+        return { type: "object", start, end: state.index, properties };
+      }
+      continue;
+    }
+    if (text[state.index] === "}") {
+      state.index += 1;
+      return { type: "object", start, end: state.index, properties };
+    }
+    throw new Error("Expected ',' or '}' in JSONC object.");
+  }
+  throw new Error("Unterminated JSONC object.");
+}
+
+function parseJsoncArray(state: JsoncParserState): JsoncArrayNode {
+  const text = state.text;
+  const start = state.index;
+  state.index += 1;
+  const items: JsoncNode[] = [];
+  skipJsoncTrivia(state);
+  if (text[state.index] === "]") {
+    state.index += 1;
+    return { type: "array", start, end: state.index, items };
+  }
+  while (state.index < text.length) {
+    items.push(parseJsoncValue(state));
+    skipJsoncTrivia(state);
+    if (text[state.index] === ",") {
+      state.index += 1;
+      skipJsoncTrivia(state);
+      if (text[state.index] === "]") {
+        state.index += 1;
+        return { type: "array", start, end: state.index, items };
+      }
+      continue;
+    }
+    if (text[state.index] === "]") {
+      state.index += 1;
+      return { type: "array", start, end: state.index, items };
+    }
+    throw new Error("Expected ',' or ']' in JSONC array.");
+  }
+  throw new Error("Unterminated JSONC array.");
+}
+
+function parseJsoncDocument(text: string): JsoncNode | null {
+  try {
+    const state: JsoncParserState = { text, index: 0 };
+    const root = parseJsoncValue(state);
+    skipJsoncTrivia(state);
+    return state.index === text.length ? root : null;
+  } catch {
+    return null;
+  }
+}
+
+function jsoncPropertyValue(node: JsoncNode | undefined, key: string): JsoncNode | undefined {
+  if (!node || node.type !== "object") return undefined;
+  for (let index = node.properties.length - 1; index >= 0; index -= 1) {
+    const property = node.properties[index];
+    if (property.key === key) return property.value;
+  }
+  return undefined;
+}
+
+function jsoncStringProperty(node: JsoncNode | undefined, key: string): string | undefined {
+  const value = jsoncPropertyValue(node, key);
+  return value?.type === "string" ? value.value : undefined;
+}
+
+/** Reads the managed R2 bucket and VAULT_PREFIX from wrangler.jsonc without modifying it. */
+export function readWranglerR2Summary(wranglerPath: string): WranglerR2Summary | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(wranglerPath, "utf8");
+  } catch {
+    return null;
+  }
+  const root = parseJsoncDocument(text);
+  if (!root || root.type !== "object") return null;
+
+  const summary: WranglerR2Summary = {};
+  const vaultPrefix =
+    jsoncStringProperty(jsoncPropertyValue(root, "vars"), "VAULT_PREFIX") ??
+    jsoncStringProperty(root, "VAULT_PREFIX");
+  if (vaultPrefix !== undefined) summary.vaultPrefix = vaultPrefix;
+
+  const buckets = jsoncPropertyValue(root, "r2_buckets");
+  if (buckets?.type === "array") {
+    const objects = buckets.items.filter(
+      (item): item is JsoncObjectNode => item.type === "object"
+    );
+    const boundBucket = objects.find(
+      (item) => jsoncStringProperty(item, "binding") === "VAULT_BUCKET"
+    );
+    const target =
+      boundBucket ??
+      objects.find((item) => jsoncStringProperty(item, "bucket_name") !== undefined);
+    const bucketName = target ? jsoncStringProperty(target, "bucket_name") : undefined;
+    if (bucketName !== undefined) summary.bucketName = bucketName;
+  }
+  return summary;
+}
+
+function writeTextFileAtomically(
+  filePath: string,
+  content: string,
+  newFileMode?: number
+): void {
+  const directory = path.dirname(filePath);
+  fs.mkdirSync(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
+  );
+  try {
+    let existingMode: number | undefined;
+    try {
+      existingMode = fs.statSync(filePath).mode & 0o777;
+    } catch {
+      existingMode = undefined;
+    }
+    fs.writeFileSync(tempPath, content, {
+      encoding: "utf8",
+      mode: existingMode ?? newFileMode ?? 0o666
+    });
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup only; never include file contents in error paths.
+    }
+    throw err;
+  }
+}
+
+const DEV_VARS_KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function encodeDevVarsValue(value: string): string {
+  return /^[A-Za-z0-9._~+/:@%=-]*$/.test(value) ? value : JSON.stringify(value);
+}
+
+function replaceDevVarsAssignment(
+  line: string,
+  keyName: string,
+  encodedValue: string
+): string | null {
+  const match = new RegExp(`^(\\s*(?:export\\s+)?${keyName}(?:\\s*=\\s*))(.*)$`).exec(line);
+  if (!match) return null;
+  const prefix = match[1];
+  const rest = match[2];
+
+  let quote = "";
+  let escaped = false;
+  let commentIndex = -1;
+  for (let index = 0; index < rest.length; index += 1) {
+    const ch = rest[index];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (index === 0 || /\s/.test(rest[index - 1]))) {
+      commentIndex = index;
+      break;
+    }
+  }
+
+  const beforeComment = commentIndex === -1 ? rest : rest.slice(0, commentIndex);
+  const comment = commentIndex === -1 ? "" : rest.slice(commentIndex);
+  const trailingWhitespace = /[ \t]*$/.exec(beforeComment)?.[0] ?? "";
+  const gap = trailingWhitespace || (comment ? " " : "");
+  return `${prefix}${encodedValue}${gap}${comment}`;
+}
+
+/**
+ * Updates only one assignment in `.dev.vars`, preserving comments, unrelated lines and
+ * line-ending style. When the target is absent, an optional example file is used as the
+ * initial template. The file's contents are never returned or logged.
+ */
+export function upsertDevVarsKey(
+  filePath: string,
+  keyName: string,
+  keyValue: string,
+  examplePath?: string
+): { created: boolean; updated: boolean } {
+  if (!DEV_VARS_KEY_NAME.test(keyName)) {
+    throw new Error("Invalid .dev.vars key name.");
+  }
+  if (typeof keyValue !== "string" || /[\r\n\0]/.test(keyValue)) {
+    throw new Error("Invalid .dev.vars key value.");
+  }
+
+  let existed = true;
+  let original = "";
+  try {
+    original = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      existed = false;
+    } else {
+      throw err;
+    }
+  }
+  if (!existed && examplePath) {
+    try {
+      original = fs.readFileSync(examplePath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+
+  const encodedValue = encodeDevVarsValue(keyValue);
+  const parts = original.split(/(\r\n|\n|\r)/);
+  let replaced = false;
+  for (let index = 0; index < parts.length; index += 2) {
+    const replacedLine = replaceDevVarsAssignment(parts[index], keyName, encodedValue);
+    if (replacedLine === null) continue;
+    replaced = true;
+    parts[index] = replacedLine;
+  }
+  let next = parts.join("");
+  if (!replaced) {
+    const eol = original.includes("\r\n")
+      ? "\r\n"
+      : original.includes("\n")
+        ? "\n"
+        : original.includes("\r")
+          ? "\r"
+          : "\n";
+    const line = `${keyName}=${encodedValue}`;
+    if (next.length === 0) {
+      next = `${line}${eol}`;
+    } else {
+      const hasTrailingEol = /(?:\r\n|\n|\r)$/.test(next);
+      next = `${next}${hasTrailingEol ? "" : eol}${line}${eol}`;
+    }
+  }
+
+  const updated = next !== original;
+  if (!existed || updated) writeTextFileAtomically(filePath, next, existed ? undefined : 0o600);
+  return { created: !existed, updated };
+}
+
+/**
+ * Synchronizes the VAULT_PREFIX and managed R2 bucket_name string literals while leaving
+ * all comments, whitespace and unrelated JSONC text untouched.
+ */
+export function syncWranglerR2Config(
+  wranglerPath: string,
+  bucketName: string,
+  vaultPrefix: string
+): { changed: boolean } {
+  if (typeof bucketName !== "string" || !bucketName.trim()) {
+    throw new Error("R2 bucket name is required.");
+  }
+  if (typeof vaultPrefix !== "string" || !vaultPrefix.trim()) {
+    throw new Error("VAULT_PREFIX is required.");
+  }
+  let text: string;
+  try {
+    text = fs.readFileSync(wranglerPath, "utf8");
+  } catch {
+    throw new Error("Could not read wrangler.jsonc.");
+  }
+  const root = parseJsoncDocument(text);
+  if (!root || root.type !== "object") {
+    throw new Error("wrangler.jsonc is not valid JSONC.");
+  }
+
+  const prefixNode =
+    jsoncPropertyValue(jsoncPropertyValue(root, "vars"), "VAULT_PREFIX") ??
+    jsoncPropertyValue(root, "VAULT_PREFIX");
+  if (!prefixNode || prefixNode.type !== "string") {
+    throw new Error("VAULT_PREFIX was not found in wrangler.jsonc.");
+  }
+
+  const buckets = jsoncPropertyValue(root, "r2_buckets");
+  if (!buckets || buckets.type !== "array") {
+    throw new Error("r2_buckets was not found in wrangler.jsonc.");
+  }
+  const bucketObjects = buckets.items.filter(
+    (item): item is JsoncObjectNode => item.type === "object"
+  );
+  const boundBucket = bucketObjects.find(
+    (item) => jsoncStringProperty(item, "binding") === "VAULT_BUCKET"
+  );
+  const targetBucket =
+    boundBucket ??
+    bucketObjects.find((item) => jsoncPropertyValue(item, "bucket_name")?.type === "string");
+  const bucketNode = targetBucket ? jsoncPropertyValue(targetBucket, "bucket_name") : undefined;
+  if (!bucketNode || bucketNode.type !== "string") {
+    throw new Error("bucket_name was not found in wrangler.jsonc.");
+  }
+
+  const replacements = [
+    { node: prefixNode, value: vaultPrefix },
+    { node: bucketNode, value: bucketName }
+  ].sort((a, b) => b.node.start - a.node.start);
+  let next = text;
+  for (const replacement of replacements) {
+    next =
+      next.slice(0, replacement.node.start) +
+      JSON.stringify(replacement.value) +
+      next.slice(replacement.node.end);
+  }
+  if (next === text) return { changed: false };
+  writeTextFileAtomically(wranglerPath, next);
+  return { changed: true };
 }
