@@ -5180,27 +5180,12 @@ button.lb-tool:hover {
 }
 
 @media (max-width: 839px) and (display-mode: standalone) {
-  html,
-  body {
-    height: 100vh;
-    min-height: 100vh;
-  }
-
-  .app-shell {
-    bottom: auto;
-    height: 100vh;
-  }
-
-  body.keyboard-open .app-shell {
-    height: var(--app-height, 100dvh);
-  }
-
   .top-bar {
-    padding-top: calc(max(env(safe-area-inset-top, 44px), 44px) + 16px);
+    padding-top: calc(env(safe-area-inset-top, 0px) + 10px);
   }
 
   .toast {
-    top: calc(max(env(safe-area-inset-top, 44px), 44px) + 16px);
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
   }
 }
 
