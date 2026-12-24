@@ -1,7 +1,7 @@
 {
   "name": "cloud-soul",
   "displayName": "CloudSoul · 云端人设与记忆资源库",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "logo": "assets/logo.svg",
   "description": "Bring your AI persona, memories, and assets across every device via S3.",
   "author": {
