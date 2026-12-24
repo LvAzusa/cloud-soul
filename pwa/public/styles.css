@@ -193,6 +193,20 @@ img {
    Layered atmosphere: dual nebula glows + Option C starlight tint + wallpaper
    -------------------------------------------------------------------------- */
 
+/* Suppress iOS 26 standalone WebKit progressive top-edge blur overlay */
+.ios-top-blur-guard {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  background-color: var(--bg);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
 #ambientLayer {
   position: fixed;
   inset: 0;
@@ -5182,11 +5196,11 @@ button.lb-tool:hover {
   }
 
   .top-bar {
-    padding-top: calc(max(env(safe-area-inset-top, 44px), 44px) + 24px);
+    padding-top: calc(max(env(safe-area-inset-top, 44px), 44px) + 16px);
   }
 
   .toast {
-    top: calc(max(env(safe-area-inset-top, 44px), 44px) + 22px);
+    top: calc(max(env(safe-area-inset-top, 44px), 44px) + 16px);
   }
 }
 
