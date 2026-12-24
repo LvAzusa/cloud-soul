@@ -42,6 +42,7 @@
       <button class="tab" data-tab="memories">记忆 <span id="cntMemories" class="tab-count">0</span></button>
       <button class="tab" data-tab="assets">资源 <span id="cntAssets" class="tab-count">0</span></button>
       <button class="tab" data-tab="cloud">云端</button>
+      <button class="tab" data-tab="pwa">PWA <span id="cntPwaPending" class="tab-count tab-count-alert" hidden>0</span></button>
     </nav>
   </div>
 
@@ -246,6 +247,14 @@
             <span>保存变更后自动推送</span>
           </label>
         </div>
+        <div class="row between">
+          <label class="switch">
+            <input id="chkAutoInjectHandoffStart" type="checkbox" checked />
+            <span class="switch-track"></span>
+            <span>新对话自动续上待接力快照</span>
+          </label>
+          <span class="muted" style="font-size:11px">关闭后新对话不再自动带入「待接力」快照，已有对话仍会提示是否接入</span>
+        </div>
         <div id="syncFeedback" class="muted"></div>
       </div>
 
@@ -302,6 +311,210 @@
           <button id="btnCopyPair" class="btn-secondary">复制</button>
           <button id="btnImportPair" class="btn-primary">导入配对码并同步</button>
         </div>
+      </div>
+    </section>
+
+    <!-- 5. Mobile PWA Runtime Config & Secondary Approvals Tab -->
+    <section id="tab-pwa" class="section">
+      <div class="card pwa-overview-card">
+        <div class="row between">
+          <div>
+            <strong class="title-with-ico">
+              <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/></svg></span>
+              <span>移动端 PWA</span>
+            </strong>
+            <div class="muted">加密运行时配置、模型接入与手机端二次审批统一在桌面端管理</div>
+          </div>
+          <div class="row">
+            <span id="pwaStatusBadge" class="badge">检测中</span>
+            <button id="btnRefreshPwa" type="button" class="btn-secondary btn-sm">刷新</button>
+          </div>
+        </div>
+        <div id="pwaLoadError" class="info-bar pwa-warn-bar" style="display:none"></div>
+        <div class="pwa-access-grid">
+          <div class="pwa-access-fields">
+            <label class="field">PWA 访问地址
+              <input id="pwaUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://cloud-soul-pwa.&lt;subdomain&gt;.workers.dev" />
+            </label>
+            <div class="muted">二维码由浏览器在本机离线生成，不会向外部 CDN 或二维码服务发送访问地址。</div>
+            <div class="pwa-url-preview"><span class="badge topic">访问入口</span><span id="pwaUrlPreview" class="mono"></span></div>
+            <div class="pwa-config-location">
+              <span class="badge">加密对象</span>
+              <code id="pwaConfigLocation" class="mono">pwa/runtime-config.enc.json</code>
+            </div>
+          </div>
+          <div class="pwa-qr-card">
+            <div id="pwaQrBox" class="pwa-qr-box" role="img" aria-label="PWA 访问地址二维码"></div>
+            <div id="pwaQrCaption" class="muted">输入有效的 http(s) 地址后生成离线二维码</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8"/><path d="m16 7 3 3"/></svg></span>
+            <span>加密密钥与访问锁</span>
+          </strong>
+          <span class="badge topic">AES-256-GCM</span>
+        </div>
+        <div id="pwaConfigKeyState" class="info-bar">正在读取本地 PWA 密钥状态…</div>
+        <div class="grid2">
+          <label class="field">本地 pwaConfigKey（仅保存在本机配置）
+            <input id="pwaConfigKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 Worker 的 PWA_CONFIG_KEY，或生成新的随机密钥" />
+          </label>
+          <div class="pwa-command-box">
+            <div class="pwa-command-label">在 PWA 工程目录部署同名 Worker Secret</div>
+            <div class="row between">
+              <code class="mono">npx wrangler secret put PWA_CONFIG_KEY</code>
+              <button id="btnCopyPwaWrangler" type="button" class="btn-secondary btn-sm">一键复制命令</button>
+            </div>
+            <div class="muted">Wrangler 会交互式提示输入密钥；请粘贴与本地 pwaConfigKey 完全相同的值。</div>
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnGeneratePwaKey" type="button" class="btn-secondary">生成随机密钥并保存</button>
+          <button id="btnSavePwaKey" type="button" class="btn-primary">保存输入的本地密钥</button>
+          <button id="btnCopyPwaKey" type="button" class="btn-secondary">复制本地密钥</button>
+          <button id="btnTogglePwaKeyVisibility" type="button" class="btn-ghost btn-sm">显示/隐藏密钥</button>
+        </div>
+        <div class="muted">状态接口只返回密钥掩码与是否已配置；不会回传 pwaConfigKey、API Key 或密码哈希。</div>
+
+        <div class="pwa-divider"></div>
+        <div class="row between">
+          <div>
+            <strong>手机端登录密码锁</strong>
+            <div id="pwaPasswordStatus" class="muted">尚未设置登录密码</div>
+          </div>
+          <label class="switch">
+            <input id="pwaAuthEnabled" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>启用密码登录</span>
+          </label>
+        </div>
+        <div class="grid2">
+          <label class="field">设置新密码（留空则保持原密码）
+            <input id="pwaNewPassword" type="password" autocomplete="new-password" placeholder="仅保存 salted SHA-256 哈希与盐" />
+          </label>
+          <label class="field">确认新密码
+            <input id="pwaConfirmPassword" type="password" autocomplete="new-password" placeholder="再次输入新密码" />
+          </label>
+        </div>
+        <div class="row between">
+          <div class="row">
+            <button id="btnClearPwaPassword" type="button" class="btn-danger btn-sm">清除登录密码</button>
+            <span class="muted">保存配置时生效</span>
+          </div>
+          <button id="btnPwaForceLogout" type="button" class="btn-secondary">一键强制所有手机端下线</button>
+        </div>
+        <div class="muted">修改密码、清除密码或强制下线都会递增 authVersion；手机端旧会话随即失效。</div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <strong class="title-with-ico">
+            <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7v5c0 4.5 3.1 7.4 8 9 4.9-1.6 8-4.5 8-9V7l-8-4Z"/><path d="M9 12h6"/><path d="M12 9v6"/></svg></span>
+            <span>LLM 接入与故障回退</span>
+          </strong>
+          <span class="badge">OpenAI 兼容接口</span>
+        </div>
+        <div class="row between">
+          <strong>主模型</strong>
+          <span class="badge topic">Primary</span>
+        </div>
+        <div id="pwaPrimaryEndpoint" class="pwa-endpoint"></div>
+
+        <div class="pwa-divider"></div>
+        <div class="row between">
+          <div>
+            <strong>Fallback 模型</strong>
+            <div class="muted">主模型失败后按列表顺序尝试；支持新增、移除、上移、下移与启用开关</div>
+          </div>
+          <button id="btnAddPwaFallback" type="button" class="btn-secondary btn-sm">+ 添加备用模型</button>
+        </div>
+        <div id="pwaFallbackList" class="stack"></div>
+
+        <div class="pwa-divider"></div>
+        <div class="row between">
+          <strong>503 / 429 / 超时弹性策略</strong>
+          <span class="muted">写入加密配置，由 PWA Worker 执行</span>
+        </div>
+        <div class="pwa-policy-grid">
+          <label class="field">请求超时 requestTimeoutMs
+            <input id="pwaRequestTimeoutMs" type="number" min="1" max="600000" step="500" inputmode="numeric" />
+          </label>
+          <label class="field">重试次数 retryCount
+            <input id="pwaRetryCount" type="number" min="0" max="20" step="1" inputmode="numeric" />
+          </label>
+          <label class="field">初始延迟 retryDelayMs
+            <input id="pwaRetryDelayMs" type="number" min="0" max="300000" step="100" inputmode="numeric" />
+          </label>
+          <label class="field">退避倍率 backoffMultiplier
+            <input id="pwaRetryBackoff" type="number" min="1" max="10" step="0.1" inputmode="decimal" />
+          </label>
+          <label class="field">失败冷却 cooldownMs
+            <input id="pwaCooldownMs" type="number" min="0" max="3600000" step="1000" inputmode="numeric" />
+          </label>
+          <label class="field">重试状态码 retryStatusCodes（逗号分隔）
+            <input id="pwaRetryStatuses" type="text" inputmode="numeric" autocomplete="off" placeholder="429, 502, 503, 504" />
+          </label>
+        </div>
+        <label class="switch">
+          <input id="pwaAllowModelSwitch" type="checkbox" />
+          <span class="switch-track"></span>
+          <span>允许手机端在已配置的模型间手动切换</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <strong class="title-with-ico">
+          <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M2 14h4"/><path d="M10 8h4"/><path d="M18 16h4"/></svg></span>
+          <span>移动端能力开关与保存</span>
+        </strong>
+        <div class="pwa-feature-grid">
+          <label class="switch pwa-feature-switch">
+            <input id="pwaAllowAutoMemory" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>允许手机端自主写入记忆卡</span>
+          </label>
+          <label class="switch pwa-feature-switch">
+            <input id="pwaAllowImageUpload" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>允许手机端上传图片</span>
+          </label>
+          <label class="switch pwa-feature-switch">
+            <input id="pwaAllowHandoffWrite" type="checkbox" />
+            <span class="switch-track"></span>
+            <span>允许手机端写入跨端接力</span>
+          </label>
+        </div>
+        <div class="pwa-divider"></div>
+        <div class="row between">
+          <div class="row">
+            <button id="btnSavePwaConfig" type="button" class="btn-primary">保存并加密推送</button>
+            <button id="btnResetPwaDraft" type="button" class="btn-secondary">重新载入</button>
+          </div>
+          <span id="pwaSaveHint" class="muted"></span>
+        </div>
+        <div id="pwaUpdatedMeta" class="muted mono"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <div>
+            <strong class="title-with-ico">
+              <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span>
+              <span>手机端二次审批队列</span>
+            </strong>
+            <div class="muted">批准后先在本机 Vault 执行变更并完成串行云同步，再把审批结果写回 R2</div>
+          </div>
+          <div class="row">
+            <span id="pwaPendingSummary" class="badge">0 待审批</span>
+            <button id="btnRefreshPwaApprovals" type="button" class="btn-secondary btn-sm">刷新队列</button>
+          </div>
+        </div>
+        <div id="pwaApprovalFeedback" class="muted"></div>
+        <div id="pwaApprovalList" class="stack"></div>
       </div>
     </section>
   </main>

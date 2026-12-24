@@ -8,7 +8,8 @@
     "dev": "wrangler dev --ip 0.0.0.0 --port 8787",
     "dev:remote": "wrangler dev --remote --ip 0.0.0.0 --port 8787",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/phase1b.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250410.0",

@@ -3,8 +3,26 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, PersonaAutoMemoryConfig, S3Config, SyncReport, ThemeSettings } from "../../types.js";
+import { decodePairingCode } from "../../storage/config.js";
 import { VaultStore } from "../../storage/vault-store.js";
 import { S3ObjectStorage } from "../../sync/object-storage.js";
+import {
+  PWA_CONFIG_REL_KEY,
+  PwaConfigError,
+  buildUpdatedPwaRuntimeConfig,
+  createDefaultPwaRuntimeConfig,
+  generatePwaConfigKey,
+  getPwaConfigKeyHint,
+  listPwaApprovals,
+  loadPwaRuntimeConfig,
+  redactPwaRuntimeConfig,
+  resolvePwaApprovalRequest,
+  savePwaRuntimeConfig,
+  testPwaLlmEndpoint,
+  type PwaLlmEndpoint,
+  type PwaRuntimeConfig,
+  type PwaRuntimeConfigUpdate
+} from "../../sync/pwa-config.js";
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -40,6 +58,21 @@ function runSerializedSync(): Promise<SyncReport> {
     syncInFlight = null;
   });
   return syncInFlight;
+}
+
+/**
+ * Approval mutations must be followed by a sync that starts after the mutation. If an older
+ * sync is still running, wait for it first instead of incorrectly reusing its promise.
+ */
+async function runSyncAfterMutation(): Promise<SyncReport> {
+  if (syncInFlight) {
+    try {
+      await syncInFlight;
+    } catch {
+      // The new sync below will record and surface its own result.
+    }
+  }
+  return runSerializedSync();
 }
 
 function scheduleBackgroundAutoSync(): void {
@@ -126,6 +159,7 @@ function getRedactedStatus() {
     autoSyncOnStart: cfg.autoSyncOnStart,
     autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes ?? 5,
     contextMode: cfg.contextMode ?? "compact",
+    autoInjectHandoffOnStart: cfg.autoInjectHandoffOnStart !== false,
     devicePersonaSettings: cfg.devicePersonaSettings ?? {},
     theme: cfg.theme ?? null,
     isSyncing: Boolean(syncInFlight),
@@ -154,6 +188,60 @@ function getRedactedStatus() {
     },
     perPersonaCounts: store.getPerPersonaCounts(),
     cacheStats
+  };
+}
+
+function requirePwaStorage(): { cfg: ReturnType<typeof store.getConfig>; storage: S3ObjectStorage } {
+  const cfg = store.getConfig();
+  if (!cfg.s3) {
+    throw new PwaConfigError("Configure S3/R2 storage before using PWA cloud settings.", 400);
+  }
+  return { cfg, storage: new S3ObjectStorage(cfg.s3) };
+}
+
+function requirePwaConfigKey(cfg: ReturnType<typeof store.getConfig>): string {
+  const key = cfg.pwaConfigKey?.trim();
+  if (!key) {
+    throw new PwaConfigError("Generate or save the local PWA config key first.", 400);
+  }
+  return key;
+}
+
+async function getPwaConfigView(): Promise<Record<string, unknown>> {
+  const cfg = store.getConfig();
+  let runtime = createDefaultPwaRuntimeConfig({
+    deviceId: cfg.deviceId,
+    pwaUrl: cfg.pwaUrl
+  });
+  let remoteExists = false;
+  let loadError: string | null = null;
+
+  if (cfg.s3) {
+    const storage = new S3ObjectStorage(cfg.s3);
+    try {
+      remoteExists = (await storage.headObject(PWA_CONFIG_REL_KEY)).exists;
+      if (remoteExists && cfg.pwaConfigKey?.trim()) {
+        const loaded = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
+        if (loaded) {
+          runtime = loaded.config;
+          const remoteUrl = loaded.config.pwaUrl?.trim();
+          if (remoteUrl && remoteUrl !== cfg.pwaUrl) {
+            store.updateConfig({ pwaUrl: remoteUrl });
+          }
+        }
+      }
+    } catch (err) {
+      loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    storageReady: Boolean(cfg.s3),
+    hasConfigKey: Boolean(cfg.pwaConfigKey?.trim()),
+    configKeyHint: getPwaConfigKeyHint(cfg.pwaConfigKey),
+    remoteExists,
+    loadError,
+    config: redactPwaRuntimeConfig(runtime)
   };
 }
 
@@ -197,6 +285,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       autoSyncOnStart?: boolean;
       autoSyncIntervalMinutes?: number;
       contextMode?: ContextInjectMode;
+      autoInjectHandoffOnStart?: boolean;
     }>(req);
     const prev = store.getConfig();
     const interval =
@@ -211,7 +300,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       deviceName: body.deviceName?.trim() || prev.deviceName,
       autoSyncOnStart: body.autoSyncOnStart ?? prev.autoSyncOnStart,
       autoSyncIntervalMinutes: interval,
-      contextMode: nextContextMode
+      contextMode: nextContextMode,
+      autoInjectHandoffOnStart:
+        typeof body.autoInjectHandoffOnStart === "boolean"
+          ? body.autoInjectHandoffOnStart
+          : (prev.autoInjectHandoffOnStart !== false)
     });
     scheduleBackgroundAutoSync();
     return sendJson(res, 200, { ok: true, status: getRedactedStatus() });
@@ -446,6 +539,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       summary: string;
       nextSteps?: string[];
       linkedAssetIds?: string[];
+      sourceSessionId?: string;
+      sourceSessionTitle?: string;
+      status?: "active" | "completed";
     }>(req);
     const personaId = body.personaId || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
@@ -454,7 +550,27 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       personaId,
       summary: body.summary,
       nextSteps: body.nextSteps,
-      linkedAssetIds: body.linkedAssetIds
+      linkedAssetIds: body.linkedAssetIds,
+      sourceSessionId: body.sourceSessionId?.trim() || undefined,
+      sourceSessionTitle: body.sourceSessionTitle?.trim() || undefined,
+      status: body.status === "completed" ? "completed" : "active"
+    });
+    return sendJson(res, 200, { ok: true, handoff });
+  }
+
+  if (method === "POST" && pathname === "/api/handoff/status") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      status?: string;
+      sessionId?: string;
+    }>(req);
+    if (body.status !== "completed" && body.status !== "active") {
+      return sendError(res, 400, "status must be \"completed\" or \"active\".");
+    }
+    const personaId = body.personaId || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    const handoff = store.updateHandoffStatus(personaId, body.status, {
+      sessionId: body.sessionId
     });
     return sendJson(res, 200, { ok: true, handoff });
   }
@@ -616,6 +732,192 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, asset });
   }
 
+  // ---- PWA Runtime Config & Mobile Approval Queue ----
+  if (method === "GET" && pathname === "/api/pwa/config") {
+    return sendJson(res, 200, { ok: true, ...(await getPwaConfigView()) });
+  }
+
+  // Explicit reveal only: the Console UI calls this when the user clicks
+  // "复制本地密钥", and only the same-sidecar UI token that authorizes every
+  // other /api call may read it. It is never included in /api/status or /api/pwa/config.
+  if (method === "GET" && pathname === "/api/pwa/config-key/reveal") {
+    const cfg = store.getConfig();
+    const configKey = requirePwaConfigKey(cfg);
+    return sendJson(res, 200, { ok: true, configKey });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/config-key") {
+    const body = await readJsonBody<{ configKey?: string }>(req);
+    const supplied = typeof body.configKey === "string" ? body.configKey.trim() : "";
+    const generated = !supplied;
+    const configKey = supplied || generatePwaConfigKey();
+    if (configKey.length > 4096) {
+      return sendError(res, 400, "The PWA config key is too long.");
+    }
+    store.updateConfig({ pwaConfigKey: configKey });
+    return sendJson(res, 200, {
+      ok: true,
+      hasConfigKey: true,
+      configKeyHint: getPwaConfigKeyHint(configKey),
+      generated,
+      ...(generated ? { configKey } : {})
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/config") {
+    const body = await readJsonBody<
+      PwaRuntimeConfigUpdate & {
+        config?: PwaRuntimeConfigUpdate;
+        runtimeConfig?: PwaRuntimeConfigUpdate;
+      }
+    >(req);
+    const update = body.config ?? body.runtimeConfig ?? body;
+    if (!update || typeof update !== "object" || Array.isArray(update)) {
+      return sendError(res, 400, "PWA configuration payload must be an object.");
+    }
+    const { cfg, storage } = requirePwaStorage();
+    const masterKey = requirePwaConfigKey(cfg);
+    let existing = createDefaultPwaRuntimeConfig({
+      deviceId: cfg.deviceId,
+      pwaUrl: cfg.pwaUrl
+    });
+    try {
+      const loaded = await loadPwaRuntimeConfig(storage, masterKey);
+      if (loaded) existing = loaded.config;
+    } catch (err) {
+      throw new PwaConfigError(
+        `Cannot update PWA config: ${err instanceof Error ? err.message : String(err)}`,
+        400
+      );
+    }
+    const updated = buildUpdatedPwaRuntimeConfig(update, existing, {
+      deviceId: cfg.deviceId,
+      newPassword: typeof body.newPassword === "string" ? body.newPassword : update.newPassword,
+      clearPassword: body.clearPassword === true || update.clearPassword === true
+    });
+    await savePwaRuntimeConfig(storage, masterKey, updated);
+    store.updateConfig({ pwaUrl: updated.pwaUrl || undefined });
+    return sendJson(res, 200, { ok: true, ...(await getPwaConfigView()) });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/auth/revoke") {
+    const { cfg, storage } = requirePwaStorage();
+    const masterKey = requirePwaConfigKey(cfg);
+    const loaded = await loadPwaRuntimeConfig(storage, masterKey);
+    if (!loaded) {
+      throw new PwaConfigError("Save the PWA runtime config before forcing mobile sessions offline.", 404);
+    }
+    const currentAuthVersion =
+      Number.isInteger(loaded.config.auth?.authVersion) && loaded.config.auth.authVersion >= 1
+        ? loaded.config.auth.authVersion
+        : 1;
+    const updated: PwaRuntimeConfig = {
+      ...loaded.config,
+      auth: {
+        ...loaded.config.auth,
+        authVersion: currentAuthVersion + 1
+      },
+      updatedAt: new Date().toISOString(),
+      updatedByDevice: cfg.deviceId
+    };
+    await savePwaRuntimeConfig(storage, masterKey, updated);
+    return sendJson(res, 200, { ok: true, config: redactPwaRuntimeConfig(updated) });
+  }
+
+  if (method === "GET" && pathname === "/api/pwa/approvals") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      return sendJson(res, 200, {
+        ok: true,
+        storageReady: false,
+        approvals: [],
+        pendingCount: 0
+      });
+    }
+    const approvals = await listPwaApprovals(new S3ObjectStorage(cfg.s3));
+    return sendJson(res, 200, {
+      ok: true,
+      storageReady: true,
+      approvals,
+      pendingCount: approvals.filter((item) => item.status === "pending").length
+    });
+  }
+
+  const pwaApprovalResolveMatch = pathname.match(/^\/api\/pwa\/approvals\/([^/]+)\/resolve$/);
+  if (method === "POST" && pwaApprovalResolveMatch) {
+    const requestId = decodeURIComponent(pwaApprovalResolveMatch[1]);
+    const body = await readJsonBody<{ decision?: string; note?: string }>(req);
+    if (body.decision !== "approved" && body.decision !== "rejected") {
+      return sendError(res, 400, "decision must be approved or rejected.");
+    }
+    const { cfg, storage } = requirePwaStorage();
+    const approval = await resolvePwaApprovalRequest({
+      storage,
+      requestId,
+      decision: body.decision,
+      note: typeof body.note === "string" ? body.note : undefined,
+      deviceId: cfg.deviceId,
+      store,
+      sync: () => runSyncAfterMutation()
+    });
+    return sendJson(res, 200, { ok: true, approval });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/llm/test") {
+    const body = await readJsonBody<{
+      endpointId?: string;
+      endpoint?: Partial<PwaLlmEndpoint>;
+    }>(req);
+    const cfg = store.getConfig();
+    let savedConfig: PwaRuntimeConfig | null = null;
+    let loadError: string | null = null;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedConfig = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
+      } catch (err) {
+        loadError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const savedEndpoints = savedConfig
+      ? [savedConfig.llm.primary, ...(savedConfig.llm.fallbacks ?? [])]
+      : [];
+    const endpointId = (body.endpointId || body.endpoint?.id || "").trim();
+    const savedEndpoint = endpointId
+      ? savedEndpoints.find((endpoint) => endpoint.id === endpointId)
+      : savedEndpoints[0];
+
+    let target: Pick<PwaLlmEndpoint, "baseUrl" | "apiKey" | "model"> | null = null;
+    if (body.endpoint && typeof body.endpoint === "object") {
+      const supplied = body.endpoint;
+      const baseUrl =
+        typeof supplied.baseUrl === "string" ? supplied.baseUrl.trim() : savedEndpoint?.baseUrl || "";
+      if (!baseUrl) {
+        return sendError(res, 400, "Endpoint baseUrl is required for the connection test.");
+      }
+      target = {
+        baseUrl,
+        apiKey:
+          (typeof supplied.apiKey === "string" ? supplied.apiKey.trim() : "") ||
+          savedEndpoint?.apiKey ||
+          "",
+        model:
+          typeof supplied.model === "string" ? supplied.model.trim() : savedEndpoint?.model || ""
+      };
+    } else if (savedEndpoint) {
+      target = savedEndpoint;
+    }
+    if (!target) {
+      if (loadError) throw new PwaConfigError(loadError, 400);
+      return sendError(res, 400, "Choose a saved endpoint or provide endpoint details to test.");
+    }
+
+    const result = await testPwaLlmEndpoint(
+      target,
+      savedConfig?.llm.retryPolicy
+    );
+    return sendJson(res, 200, { ok: true, result });
+  }
+
   // ---- S3 Config, Sync & Pairing ----
   if (method === "POST" && pathname === "/api/s3/config") {
     const body = await readJsonBody<{
@@ -672,7 +974,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   if (method === "POST" && pathname === "/api/pairing/import") {
     const body = await readJsonBody<{ pairingCode: string; syncNow?: boolean }>(req);
     if (!body.pairingCode) return sendError(res, 400, "pairingCode is required.");
+    const bundle = decodePairingCode(body.pairingCode);
     store.importPairingCode(body.pairingCode);
+    if (bundle.pwaConfigKey !== undefined || bundle.pwaUrl !== undefined) {
+      store.updateConfig({
+        ...(bundle.pwaConfigKey !== undefined ? { pwaConfigKey: bundle.pwaConfigKey } : {}),
+        ...(bundle.pwaUrl !== undefined ? { pwaUrl: bundle.pwaUrl } : {})
+      });
+    }
     scheduleBackgroundAutoSync();
     const report = body.syncNow !== false ? await runSerializedSync() : null;
     return sendJson(res, 200, { ok: true, report, status: getRedactedStatus() });
@@ -685,7 +994,9 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
 
   if (url.pathname.startsWith("/api/")) {
-    handleApi(req, res, url).catch((err) => sendError(res, 500, err));
+    handleApi(req, res, url).catch((err) =>
+      sendError(res, err instanceof PwaConfigError ? err.statusCode : 500, err)
+    );
     return;
   }
 

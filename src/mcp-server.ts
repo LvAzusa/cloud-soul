@@ -465,6 +465,8 @@ server.tool(
     summary: z.string().min(1),
     nextSteps: z.array(z.string()).optional(),
     linkedAssetIds: z.array(z.string()).optional(),
+    sourceSessionId: z.string().optional().describe("Optional id of the conversation that produced this snapshot"),
+    sourceSessionTitle: z.string().optional().describe("Optional human-readable title of the source conversation"),
     personaId: z.string().optional(),
     workspacePath: z.string().optional(),
     sync: z.boolean().optional().default(true)
@@ -473,6 +475,30 @@ server.tool(
     try {
       const targetPersonaId = requirePersonaId(personaId, workspacePath);
       const handoff = store.saveHandoff({ ...rest, personaId: targetPersonaId, workspacePath });
+      const syncResult = sync ? await tryBackgroundSync() : { synced: false };
+      return okJson({ handoff, sync: syncResult });
+    } catch (err) {
+      return errText(err);
+    }
+  }
+);
+
+server.tool(
+  "handoff_complete",
+  "Mark the latest cloud-soul handoff snapshot as completed (default) or reactivate it as active so new conversations pick it up again.",
+  {
+    personaId: z.string().optional(),
+    status: z.enum(["completed", "active"]).optional().default("completed"),
+    sessionId: z.string().optional().describe("Optional conversation id that accepted/completed the handoff"),
+    workspacePath: z.string().optional(),
+    sync: z.boolean().optional().default(true)
+  },
+  async ({ personaId, status, sessionId, workspacePath, sync }) => {
+    try {
+      const targetPersonaId = requirePersonaId(personaId, workspacePath);
+      const handoff = store.updateHandoffStatus(targetPersonaId, status, {
+        sessionId: sessionId?.trim() || undefined
+      });
       const syncResult = sync ? await tryBackgroundSync() : { synced: false };
       return okJson({ handoff, sync: syncResult });
     } catch (err) {

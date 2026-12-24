@@ -68,8 +68,11 @@ export interface LocalConfig {
   autoSyncOnStart: boolean;
   autoSyncIntervalMinutes: number;
   contextMode?: ContextInjectMode;
+  autoInjectHandoffOnStart?: boolean;
   devicePersonaSettings?: Record<string, DevicePersonaSetting>;
   theme?: ThemeSettings;
+  pwaConfigKey?: string;
+  pwaUrl?: string;
 }
 
 export interface PersonaCard {
@@ -139,15 +142,23 @@ export interface VaultEvent<TPayload = unknown> {
   payload: TPayload;
 }
 
+export type HandoffStatus = "active" | "completed";
+
 export interface SessionHandoff {
   id: string;
   personaId: string;
   deviceId: string;
   deviceName: string;
+  sourceSessionId?: string;
+  sourceSessionTitle?: string;
   workspacePath?: string;
   summary: string;
   nextSteps: string[];
   linkedAssetIds: string[];
+  status?: HandoffStatus; // missing status treated as "active" for legacy files
+  completedAt?: string;
+  completedByDevice?: string;
+  completedBySessionId?: string;
   updatedAt: string;
 }
 
@@ -179,4 +190,6 @@ export interface PairingBundle {
   vaultId: string;
   activePersonaId: string | null;
   s3: S3Config;
+  pwaConfigKey?: string;
+  pwaUrl?: string;
 }

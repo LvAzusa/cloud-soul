@@ -26,6 +26,7 @@ const state = {
   assets: [],
   filteredAssets: [],
   handoff: null,
+  handoffDismissedIds: [],
   memLayer: "",
   memOnlyAuto: false,
   memArchived: false,
@@ -36,7 +37,17 @@ const state = {
   autoSyncWrite: localStorage.getItem("cs_auto_sync_write") !== "false",
   pendingFiles: [],
   lightboxIndex: -1,
-  syncing: false
+  syncing: false,
+  pwaInfo: null,
+  pwaPublic: null,
+  pwaDraft: null,
+  pwaDirty: false,
+  pwaClearPassword: false,
+  pwaApprovals: [],
+  pwaApprovalsJson: "",
+  pwaPendingCount: 0,
+  pwaApprovalsLoading: false,
+  pwaTestResults: {}
 };
 
 const $ = (id) => document.getElementById(id);
@@ -251,6 +262,41 @@ function toast(msg, type = "info") {
   }, 3200);
 }
 
+/**
+ * Copy text with a hidden-textarea `document.execCommand("copy")` fallback, so it keeps
+ * working inside the Antigravity Sidecar WebView where `navigator.clipboard` can be blocked.
+ */
+async function copyTextWithFallback(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy textarea copy path.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, value.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
@@ -268,6 +314,355 @@ function debounce(fn, ms = 260) {
     clearTimeout(t);
     t = setTimeout(() => fn(...args), ms);
   };
+}
+
+// ---- Offline QR Encoder (QR Model 2, byte mode, ECC Medium, versions 1-40) ----
+// This small encoder renders the PWA access URL locally as SVG. It never calls a network API.
+
+const PWA_QR_ECC_MEDIUM = 1;
+const PWA_QR_ECC_CODEWORDS_PER_BLOCK = [
+  [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+  [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+  [-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+  [-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30]
+];
+const PWA_QR_NUM_BLOCKS = [
+  [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+  [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+  [-1, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+  [-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81]
+];
+
+function pwaQrRawDataModules(version) {
+  let result = (16 * version + 128) * version + 64;
+  if (version >= 2) {
+    const numAlign = Math.floor(version / 7) + 2;
+    result -= (25 * numAlign - 10) * numAlign - 55;
+    if (version >= 7) result -= 36;
+  }
+  return result;
+}
+
+function pwaQrDataCodewords(version) {
+  return Math.floor(pwaQrRawDataModules(version) / 8) -
+    PWA_QR_ECC_CODEWORDS_PER_BLOCK[PWA_QR_ECC_MEDIUM][version] *
+      PWA_QR_NUM_BLOCKS[PWA_QR_ECC_MEDIUM][version];
+}
+
+function pwaQrAppendBits(bits, value, length) {
+  for (let i = length - 1; i >= 0; i--) bits.push((value >>> i) & 1);
+}
+
+function pwaQrGetBit(value, index) {
+  return ((value >>> index) & 1) !== 0;
+}
+
+function pwaQrGfMultiply(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = (z << 1) ^ ((z >>> 7) * 0x11d);
+    z ^= ((y >>> i) & 1) * x;
+  }
+  return z;
+}
+
+function pwaQrRsDivisor(degree) {
+  const result = new Array(degree).fill(0);
+  result[degree - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < degree; i++) {
+    for (let j = 0; j < result.length; j++) {
+      result[j] = pwaQrGfMultiply(result[j], root);
+      if (j + 1 < result.length) result[j] ^= result[j + 1];
+    }
+    root = pwaQrGfMultiply(root, 0x02);
+  }
+  return result;
+}
+
+function pwaQrRsRemainder(data, divisor) {
+  const result = new Array(divisor.length).fill(0);
+  for (const byte of data) {
+    const factor = byte ^ result[0];
+    result.copyWithin(0, 1);
+    result[result.length - 1] = 0;
+    for (let i = 0; i < divisor.length; i++) {
+      result[i] ^= pwaQrGfMultiply(divisor[i], factor);
+    }
+  }
+  return result;
+}
+
+function pwaQrAddEccAndInterleave(data, version) {
+  const numBlocks = PWA_QR_NUM_BLOCKS[PWA_QR_ECC_MEDIUM][version];
+  const blockEccLen = PWA_QR_ECC_CODEWORDS_PER_BLOCK[PWA_QR_ECC_MEDIUM][version];
+  const rawCodewords = Math.floor(pwaQrRawDataModules(version) / 8);
+  const numShortBlocks = numBlocks - (rawCodewords % numBlocks);
+  const shortBlockLen = Math.floor(rawCodewords / numBlocks);
+  const shortBlockDataLen = shortBlockLen - blockEccLen;
+  const divisor = pwaQrRsDivisor(blockEccLen);
+  const blocks = [];
+  let offset = 0;
+  for (let i = 0; i < numBlocks; i++) {
+    const dataLen = shortBlockDataLen + (i < numShortBlocks ? 0 : 1);
+    const blockData = Array.from(data.slice(offset, offset + dataLen));
+    offset += dataLen;
+    const ecc = pwaQrRsRemainder(blockData, divisor);
+    if (i < numShortBlocks) blockData.push(0);
+    blocks.push(blockData.concat(ecc));
+  }
+  const result = [];
+  for (let i = 0; i < blocks[0].length; i++) {
+    for (let j = 0; j < blocks.length; j++) {
+      if (i !== shortBlockDataLen || j >= numShortBlocks) result.push(blocks[j][i]);
+    }
+  }
+  return result;
+}
+
+function pwaQrAlignmentPositions(version) {
+  if (version === 1) return [];
+  const numAlign = Math.floor(version / 7) + 2;
+  const size = version * 4 + 17;
+  const step = version === 32 ? 26 : Math.ceil((version * 4 + 4) / (numAlign * 2 - 2)) * 2;
+  const result = [6];
+  for (let pos = size - 7; result.length < numAlign; pos -= step) result.splice(1, 0, pos);
+  return result;
+}
+
+function pwaQrMaskBit(mask, x, y) {
+  switch (mask) {
+    case 0: return (x + y) % 2 === 0;
+    case 1: return y % 2 === 0;
+    case 2: return x % 3 === 0;
+    case 3: return (x + y) % 3 === 0;
+    case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+    case 5: return ((x * y) % 2) + ((x * y) % 3) === 0;
+    case 6: return (((x * y) % 2) + ((x * y) % 3)) % 2 === 0;
+    case 7: return (((x + y) % 2) + ((x * y) % 3)) % 2 === 0;
+    default: return false;
+  }
+}
+
+function pwaQrBuildMatrix(version, codewords, mask) {
+  const size = version * 4 + 17;
+  const modules = Array.from({ length: size }, () => new Array(size).fill(false));
+  const isFunction = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFunction = (x, y, dark) => {
+    if (x < 0 || x >= size || y < 0 || y >= size) return;
+    modules[y][x] = Boolean(dark);
+    isFunction[y][x] = true;
+  };
+  const drawFinder = (centerX, centerY) => {
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const distance = Math.max(Math.abs(dx), Math.abs(dy));
+        setFunction(centerX + dx, centerY + dy, distance !== 2 && distance !== 4);
+      }
+    }
+  };
+
+  for (let i = 0; i < size; i++) {
+    setFunction(6, i, i % 2 === 0);
+    setFunction(i, 6, i % 2 === 0);
+  }
+  drawFinder(3, 3);
+  drawFinder(size - 4, 3);
+  drawFinder(3, size - 4);
+
+  const alignPositions = pwaQrAlignmentPositions(version);
+  const lastAlign = alignPositions.length - 1;
+  for (let i = 0; i < alignPositions.length; i++) {
+    for (let j = 0; j < alignPositions.length; j++) {
+      if (
+        (i === 0 && j === 0) ||
+        (i === 0 && j === lastAlign) ||
+        (i === lastAlign && j === 0)
+      ) continue;
+      const centerX = alignPositions[i];
+      const centerY = alignPositions[j];
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          setFunction(centerX + dx, centerY + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }
+      }
+    }
+  }
+
+  // ECC Medium format bits are 00. Draw both redundant 15-bit copies.
+  const formatData = mask;
+  let remainder = formatData;
+  for (let i = 0; i < 10; i++) remainder = (remainder << 1) ^ ((remainder >>> 9) * 0x537);
+  const formatBits = ((formatData << 10) | remainder) ^ 0x5412;
+  for (let i = 0; i <= 5; i++) setFunction(8, i, pwaQrGetBit(formatBits, i));
+  setFunction(8, 7, pwaQrGetBit(formatBits, 6));
+  setFunction(8, 8, pwaQrGetBit(formatBits, 7));
+  setFunction(7, 8, pwaQrGetBit(formatBits, 8));
+  for (let i = 9; i < 15; i++) setFunction(14 - i, 8, pwaQrGetBit(formatBits, i));
+  for (let i = 0; i < 8; i++) setFunction(size - 1 - i, 8, pwaQrGetBit(formatBits, i));
+  for (let i = 8; i < 15; i++) setFunction(8, size - 15 + i, pwaQrGetBit(formatBits, i));
+  setFunction(8, size - 8, true);
+
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const versionBits = (version << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = pwaQrGetBit(versionBits, i);
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunction(a, b, bit);
+      setFunction(b, a, bit);
+    }
+  }
+
+  const rawModules = Math.floor(pwaQrRawDataModules(version) / 8) * 8;
+  let bitIndex = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vertical = 0; vertical < size; vertical++) {
+      for (let horizontal = 0; horizontal < 2; horizontal++) {
+        const x = right - horizontal;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vertical : vertical;
+        if (!isFunction[y][x]) {
+          let dark = false;
+          if (bitIndex < codewords.length * 8) {
+            dark = pwaQrGetBit(codewords[bitIndex >>> 3], 7 - (bitIndex & 7));
+          }
+          if (pwaQrMaskBit(mask, x, y)) dark = !dark;
+          modules[y][x] = dark;
+          bitIndex += 1;
+        }
+      }
+    }
+  }
+  // All remaining raw modules are remainder bits; the loop above has visited and masked them.
+  void rawModules;
+  return modules;
+}
+
+function pwaQrPenalty(modules) {
+  const size = modules.length;
+  const lines = [];
+  let darkCount = 0;
+  for (let y = 0; y < size; y++) {
+    let line = "";
+    for (let x = 0; x < size; x++) {
+      const dark = modules[y][x];
+      if (dark) darkCount += 1;
+      line += dark ? "1" : "0";
+    }
+    lines.push(line);
+  }
+  for (let x = 0; x < size; x++) {
+    let line = "";
+    for (let y = 0; y < size; y++) line += modules[y][x] ? "1" : "0";
+    lines.push(line);
+  }
+  let penalty = 0;
+  for (const line of lines) {
+    let run = 1;
+    for (let i = 1; i <= line.length; i++) {
+      if (i < line.length && line[i] === line[i - 1]) {
+        run += 1;
+      } else {
+        if (run >= 5) penalty += run - 2;
+        run = 1;
+      }
+    }
+    for (const pattern of ["00001011101", "10111010000"]) {
+      let at = line.indexOf(pattern);
+      while (at !== -1) {
+        penalty += 40;
+        at = line.indexOf(pattern, at + 1);
+      }
+    }
+  }
+  for (let y = 0; y < size - 1; y++) {
+    for (let x = 0; x < size - 1; x++) {
+      const color = modules[y][x];
+      if (color === modules[y][x + 1] && color === modules[y + 1][x] && color === modules[y + 1][x + 1]) {
+        penalty += 3;
+      }
+    }
+  }
+  const total = size * size;
+  penalty += Math.floor(Math.abs(darkCount * 20 - total * 10) / total) * 10;
+  return penalty;
+}
+
+function pwaQrEncodeText(text) {
+  const bytes = Array.from(new TextEncoder().encode(text));
+  let version = 0;
+  for (let candidate = 1; candidate <= 40; candidate++) {
+    const countBits = candidate <= 9 ? 8 : 16;
+    if (bytes.length >= (1 << countBits)) continue;
+    const capacityBits = pwaQrDataCodewords(candidate) * 8;
+    if (4 + countBits + bytes.length * 8 <= capacityBits) {
+      version = candidate;
+      break;
+    }
+  }
+  if (!version) return null;
+
+  const countBits = version <= 9 ? 8 : 16;
+  const capacityBits = pwaQrDataCodewords(version) * 8;
+  const bits = [];
+  pwaQrAppendBits(bits, 4, 4); // Byte mode indicator.
+  pwaQrAppendBits(bits, bytes.length, countBits);
+  for (const byte of bytes) pwaQrAppendBits(bits, byte, 8);
+  for (let i = 0; i < 4 && bits.length < capacityBits; i++) bits.push(0);
+  while (bits.length % 8 !== 0) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let value = 0;
+    for (let j = 0; j < 8; j++) value = (value << 1) | bits[i + j];
+    data.push(value);
+  }
+  const padBytes = [0xec, 0x11];
+  for (let i = 0; data.length < capacityBits / 8; i++) data.push(padBytes[i % 2]);
+
+  const codewords = pwaQrAddEccAndInterleave(data, version);
+  let best = null;
+  let bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    const modules = pwaQrBuildMatrix(version, codewords, mask);
+    const penalty = pwaQrPenalty(modules);
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      best = modules;
+    }
+  }
+  return best ? { size: best.length, modules: best } : null;
+}
+
+function isPwaHttpUrl(value) {
+  try {
+    const url = new URL(String(value || "").trim());
+    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function renderOfflineQrSvg(text) {
+  let qr = null;
+  try {
+    qr = pwaQrEncodeText(text);
+  } catch {
+    return "";
+  }
+  if (!qr) return "";
+  const border = 4;
+  const dimension = qr.size + border * 2;
+  const pathParts = [];
+  for (let y = 0; y < qr.size; y++) {
+    for (let x = 0; x < qr.size; x++) {
+      if (qr.modules[y][x]) pathParts.push(`M${x + border} ${y + border}h1v1h-1z`);
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dimension} ${dimension}" width="100%" height="100%" shape-rendering="crispEdges" role="img" aria-label="PWA 访问地址二维码"><rect width="${dimension}" height="${dimension}" fill="#ffffff"/><path d="${pathParts.join("")}" fill="#111827"/></svg>`;
 }
 
 // ---- Theme Studio & Tabs ----
@@ -598,6 +993,13 @@ function switchTab(tabName) {
   closeActiveCustomDropdown();
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "tab-" + tabName));
+  if (tabName === "pwa") {
+    if (!state.pwaPublic) {
+      initializePwa().catch(() => {});
+    } else {
+      loadPwaApprovals({ silent: true }).catch(() => {});
+    }
+  }
 }
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -1026,6 +1428,9 @@ async function loadStatus() {
   $("sDeviceName").value = status.deviceName || "";
   $("chkAutoSyncStart").checked = Boolean(status.autoSyncOnStart);
   $("chkAutoSyncWrite").checked = state.autoSyncWrite;
+  if ($("chkAutoInjectHandoffStart")) {
+    $("chkAutoInjectHandoffStart").checked = status.autoInjectHandoffOnStart !== false;
+  }
   $("selAutoSyncInterval").value = String(status.autoSyncIntervalMinutes ?? 5);
   syncNativeSelect($("selAutoSyncInterval"));
   if ($("selContextMode")) {
@@ -1978,67 +2383,230 @@ async function openSnapshotsModal(personaId, displayName) {
   }
 }
 
-// ---- Handoff ----
+// ---- Handoff ("跨端 / 跨对话接力") ----
+
+function isHandoffActive(handoff) {
+  return Boolean(handoff) && (handoff.status ?? "active") === "active";
+}
+
+function buildHandoffPrompt(handoff) {
+  if (!handoff) return "";
+  const lines = [];
+  lines.push(`【CloudSoul 接力快照 · ${handoff.id || "handoff"}】`);
+  lines.push(
+    `来源：${handoff.deviceName || "未知设备"}${handoff.sourceSessionTitle ? ` · ${handoff.sourceSessionTitle}` : ""}`
+  );
+  lines.push("");
+  lines.push("进度摘要：");
+  lines.push(handoff.summary || "");
+  const steps = handoff.nextSteps || [];
+  if (steps.length > 0) {
+    lines.push("");
+    lines.push("下一步：");
+    steps.forEach((step, idx) => lines.push(`${idx + 1}. ${step}`));
+  }
+  lines.push("");
+  lines.push("请基于以上进度接着继续，不要重复已经完成的部分。");
+  return lines.join("\n");
+}
+
+function renderHandoffBanner() {
+  const banner = $("handoffBanner");
+  if (!banner) return;
+  const h = state.handoff;
+  if (!h || !isHandoffActive(h) || state.handoffDismissedIds.includes(h.id)) {
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
+  banner.style.display = "flex";
+  const steps = h.nextSteps || [];
+  banner.innerHTML = `
+    <div class="row between handoff-banner-head">
+      <div class="handoff-banner-title">
+        <span class="handoff-banner-dot"></span>
+        <strong>跨端 / 跨对话接力 · 来自 ${esc(h.deviceName || "未知设备")}${h.sourceSessionTitle ? ` · ${esc(h.sourceSessionTitle)}` : ""}</strong>
+      </div>
+      <span class="muted">${formatRelTime(h.updatedAt)}</span>
+    </div>
+    <div class="handoff-banner-summary">${esc(h.summary || "")}</div>
+    ${steps.length ? `<div class="muted handoff-banner-steps">下一步：${esc(steps.slice(0, 3).join(" · "))}${steps.length > 3 ? " …" : ""}</div>` : ""}
+    <div class="row handoff-banner-actions">
+      <button id="btnHandoffCopyPrompt" class="btn-secondary btn-sm" type="button">复制续聊提示</button>
+      <button id="btnHandoffMarkComplete" class="btn-secondary btn-sm" type="button">标记完成接力</button>
+      <button id="btnHandoffDismiss" class="btn-ghost btn-sm" type="button">暂不接力</button>
+      <button id="btnHandoffView" class="btn-ghost btn-sm" type="button">查看 / 编辑</button>
+    </div>
+  `;
+  $("btnHandoffCopyPrompt").onclick = async () => {
+    const ok = await copyTextWithFallback(buildHandoffPrompt(h));
+    toast(ok ? "已复制续聊提示" : "复制失败，请打开接力面板手动复制", ok ? "ok" : "warn");
+  };
+  $("btnHandoffMarkComplete").onclick = () => setHandoffStatusFromUi("completed");
+  $("btnHandoffDismiss").onclick = () => {
+    if (!state.handoffDismissedIds.includes(h.id)) state.handoffDismissedIds.push(h.id);
+    renderHandoffBanner();
+    toast("已暂不接力，可随时在「跨端接力」面板中查看或标记完成", "info");
+  };
+  $("btnHandoffView").onclick = openHandoffModal;
+}
 
 async function loadHandoff() {
   const pid = getCurrentVaultPersonaId();
   const qs = pid ? `?personaId=${encodeURIComponent(pid)}` : "";
   const { handoff } = await api("/api/handoff" + qs);
   state.handoff = handoff;
-  const banner = $("handoffBanner");
-  if (!handoff) {
-    banner.style.display = "none";
+  renderHandoffBanner();
+}
+
+async function setHandoffStatusFromUi(status, opts = {}) {
+  const pid = getCurrentVaultPersonaId();
+  if (!pid) {
+    toast("请先选择一个人设卡", "warn");
     return;
   }
-  banner.style.display = "flex";
-  const stepsHtml = (handoff.nextSteps || []).map((s) => `<li>${esc(s)}</li>`).join("");
-  banner.innerHTML = `
-    <div class="row between">
-      <strong>跨端接力快照 · 来自 ${esc(handoff.deviceName)}</strong>
-      <div class="row" style="gap:6px">
-        <span class="muted">${formatRelTime(handoff.updatedAt)}</span>
-        <button id="btnUpdateHandoff" class="btn-secondary btn-sm">更新</button>
-      </div>
-    </div>
-    <div>${esc(handoff.summary)}</div>
-    ${stepsHtml ? `<ul style="margin:0;padding-left:18px;color:var(--text-2);font-size:12px">${stepsHtml}</ul>` : ""}
-  `;
-  $("btnUpdateHandoff").onclick = openHandoffModal;
+  try {
+    const data = await api("/api/handoff/status", {
+      method: "POST",
+      body: JSON.stringify({ personaId: pid, status })
+    });
+    if (data.handoff) state.handoff = data.handoff;
+    if (status === "active" && data.handoff) {
+      state.handoffDismissedIds = state.handoffDismissedIds.filter((id) => id !== data.handoff.id);
+    }
+    toast(status === "completed" ? "已标记为完成接力" : "已重新激活为待接力", "ok");
+    await maybeAutoSync();
+    await loadHandoff();
+    if (opts.reopenModal) openHandoffModal();
+  } catch (e) {
+    toast(e.message, "err");
+  }
 }
 
 function openHandoffModal() {
   const h = state.handoff;
+  const active = isHandoffActive(h);
+  const statusBadge = h
+    ? `<span class="badge ${active ? "handoff-status-active" : "handoff-status-completed"}">${active ? "待接力" : "已完成"}</span>`
+    : `<span class="badge">暂无快照</span>`;
+  const stepsHtml = (h?.nextSteps || []).map((s) => `<li>${esc(s)}</li>`).join("");
+  const completedMeta = h?.completedAt
+    ? ` · 完成于 ${esc(formatLocalDateTime(h.completedAt) || h.completedAt)}${h.completedByDevice ? `（${esc(h.completedByDevice)}）` : ""}`
+    : "";
+  const currentHtml = h
+    ? `<div class="handoff-current-meta muted">
+         来自 ${esc(h.deviceName || "未知设备")}${h.sourceSessionTitle ? ` · ${esc(h.sourceSessionTitle)}` : ""} · ${formatRelTime(h.updatedAt)}${completedMeta}
+       </div>
+       <div class="handoff-current-summary">${esc(h.summary || "")}</div>
+       ${stepsHtml ? `<div class="handoff-current-steps"><div class="muted">下一步</div><ul>${stepsHtml}</ul></div>` : ""}
+       <div class="row handoff-current-actions">
+         ${active ? `<button id="hoMarkComplete" class="btn-primary btn-sm" type="button">标记完成接力</button>` : `<button id="hoReactivate" class="btn-primary btn-sm" type="button">重新激活为待接力</button>`}
+         <button id="hoCopyPrompt" class="btn-secondary btn-sm" type="button">复制续聊提示</button>
+       </div>`
+    : `<div class="muted">还没有接力快照。离开前或换一个新对话前，写一句当前进度，另一台设备 / 另一个对话就能续上。</div>`;
+  const autoOn = state.status?.autoInjectHandoffOnStart !== false;
   openModal({
-    title: "保存跨端续聊接力快照",
+    title: "跨端 / 跨对话接力",
+    wide: true,
     bodyHtml: `
-      <div class="muted">离开这台电脑前写一句当前进度，另一台电脑新开对话时会自动带入。</div>
-      <label class="field">当前进度总结 *
-        <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库...">${esc(h?.summary || "")}</textarea>
-      </label>
-      <label class="field">下一步计划（每行一条）
-        <textarea id="hoSteps" style="min-height:72px" placeholder="回家在第二台电脑测试配对&#10;体验缩略图懒加载">${esc((h?.nextSteps || []).join("\n"))}</textarea>
-      </label>
+      <div class="handoff-modal">
+        <section class="handoff-current-card">
+          <div class="row between">
+            <strong>当前接力快照</strong>
+            ${statusBadge}
+          </div>
+          ${currentHtml}
+        </section>
+        <label class="switch handoff-auto-switch">
+          <input id="hoAutoInject" type="checkbox" ${autoOn ? "checked" : ""} />
+          <span class="switch-track"></span>
+          <span>新对话自动续上待接力快照</span>
+        </label>
+        <div class="muted handoff-auto-hint">开启后，新对话会自动带入上方「待接力」快照；已有对话收到新快照时仍会提示是否接入。关闭只影响新对话的自动注入。</div>
+        <div class="pwa-divider"></div>
+        <section class="handoff-compose-card">
+          <strong>发起新接力（跨端 / 跨对话）</strong>
+          <div class="muted handoff-auto-hint">保存后会生成一条新的「待接力」快照并同步给其他设备；旧的已完成记录会被替换。</div>
+          <label class="field">来源会话标题（可选）
+            <input id="hoSourceTitle" placeholder="例如：周三晚上 · 海边的约定" value="${esc(h?.sourceSessionTitle || "")}" />
+          </label>
+          <label class="field">当前进度总结 *
+            <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库...">${esc(h?.summary || "")}</textarea>
+          </label>
+          <label class="field">下一步计划（每行一条）
+            <textarea id="hoSteps" style="min-height:72px" placeholder="回家在第二台电脑测试配对&#10;体验缩略图懒加载">${esc((h?.nextSteps || []).join("\n"))}</textarea>
+          </label>
+        </section>
+      </div>
     `,
-    footerHtml: `<button id="hoCancel" class="btn-secondary">取消</button><button id="hoSave" class="btn-primary">保存并同步</button>`,
+    footerHtml: `<button id="hoCancel" class="btn-secondary" type="button">取消</button><button id="hoSave" class="btn-primary" type="button">保存待接力快照</button>`,
     onMount: (body, footer) => {
+      const autoToggle = body.querySelector("#hoAutoInject");
+      autoToggle.onchange = async () => {
+        const checked = autoToggle.checked;
+        try {
+          const data = await api("/api/settings", {
+            method: "POST",
+            body: JSON.stringify({ autoInjectHandoffOnStart: checked })
+          });
+          if (data.status) state.status = data.status;
+          if ($("chkAutoInjectHandoffStart")) $("chkAutoInjectHandoffStart").checked = checked;
+          toast(
+            checked ? "已开启新对话自动续上待接力快照" : "已关闭新对话自动续上待接力快照",
+            "ok"
+          );
+        } catch (e) {
+          autoToggle.checked = !checked;
+          toast(e.message, "err");
+        }
+      };
+      const markBtn = body.querySelector("#hoMarkComplete");
+      if (markBtn) markBtn.onclick = () => setHandoffStatusFromUi("completed", { reopenModal: true });
+      const reactivateBtn = body.querySelector("#hoReactivate");
+      if (reactivateBtn) {
+        reactivateBtn.onclick = () => setHandoffStatusFromUi("active", { reopenModal: true });
+      }
+      const copyBtn = body.querySelector("#hoCopyPrompt");
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          const ok = await copyTextWithFallback(buildHandoffPrompt(state.handoff));
+          toast(ok ? "已复制续聊提示" : "复制失败，请手动选择文本", ok ? "ok" : "warn");
+        };
+      }
       footer.querySelector("#hoCancel").onclick = closeModal;
       footer.querySelector("#hoSave").onclick = async () => {
+        const summary = body.querySelector("#hoSummary").value.trim();
+        if (!summary) {
+          toast("请先填写当前进度总结", "warn");
+          return;
+        }
+        const nextSteps = body
+          .querySelector("#hoSteps")
+          .value.split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const sourceSessionTitle = body.querySelector("#hoSourceTitle").value.trim();
+        const saveBtn = footer.querySelector("#hoSave");
+        saveBtn.disabled = true;
+        saveBtn.textContent = "保存中...";
         try {
-          const nextSteps = body.querySelector("#hoSteps").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
           await api("/api/handoff", {
             method: "POST",
             body: JSON.stringify({
               personaId: getCurrentVaultPersonaId() || undefined,
-              summary: body.querySelector("#hoSummary").value,
-              nextSteps
+              summary,
+              nextSteps,
+              sourceSessionTitle: sourceSessionTitle || undefined
             })
           });
           closeModal();
-          toast("接力快照已保存", "ok");
+          toast("接力快照已保存为待接力", "ok");
           await maybeAutoSync();
           await loadHandoff();
         } catch (e) {
           toast(e.message, "err");
+          saveBtn.disabled = false;
+          saveBtn.textContent = "保存待接力快照";
         }
       };
     }
@@ -2812,6 +3380,975 @@ function openPasteConfirmModal(files) {
   });
 }
 
+// ---- Mobile PWA Runtime Config & Secondary Approvals ----
+
+const PWA_WRANGLER_COMMAND = "npx wrangler secret put PWA_CONFIG_KEY";
+const PWA_ACTION_META = {
+  "memory.archive": { label: "归档记忆", cls: "topic" },
+  "asset.archive": { label: "归档资源", cls: "journal" },
+  "asset.set_avatar": { label: "设为头像", cls: "ok" },
+  "persona.update": { label: "更新人设", cls: "core" },
+  "persona.delete": { label: "删除人设", cls: "danger" }
+};
+const PWA_DEFAULT_RETRY = {
+  requestTimeoutMs: 25000,
+  retryCount: 2,
+  retryDelayMs: 2500,
+  backoffMultiplier: 1.5,
+  retryStatusCodes: [429, 502, 503, 504],
+  cooldownMs: 45000
+};
+
+function pwaDraftEndpoint(endpoint, fallbackId) {
+  return {
+    id: String(endpoint?.id || fallbackId),
+    name: String(endpoint?.name || ""),
+    baseUrl: String(endpoint?.baseUrl || ""),
+    apiKey: "",
+    model: String(endpoint?.model || ""),
+    enabled: endpoint?.enabled !== false,
+    hasStoredKey: Boolean(endpoint?.hasApiKey),
+    apiKeyHint: String(endpoint?.apiKeyHint || "")
+  };
+}
+
+function applyPwaConfigResponse(data) {
+  state.pwaInfo = {
+    storageReady: Boolean(data.storageReady),
+    hasConfigKey: Boolean(data.hasConfigKey),
+    configKeyHint: String(data.configKeyHint || ""),
+    remoteExists: Boolean(data.remoteExists),
+    loadError: data.loadError || null
+  };
+  state.pwaPublic = data.config;
+}
+
+function setPwaDraftFromPublic(config) {
+  const retry = { ...PWA_DEFAULT_RETRY, ...(config?.llm?.retryPolicy || {}) };
+  retry.retryStatusCodes = Array.isArray(retry.retryStatusCodes)
+    ? [...retry.retryStatusCodes]
+    : [...PWA_DEFAULT_RETRY.retryStatusCodes];
+  state.pwaDraft = {
+    pwaUrl: String(config?.pwaUrl || ""),
+    auth: {
+      enabled: Boolean(config?.auth?.enabled),
+      hasPassword: Boolean(config?.auth?.hasPassword),
+      authVersion: Number(config?.auth?.authVersion) || 1
+    },
+    llm: {
+      primary: pwaDraftEndpoint(config?.llm?.primary, "primary"),
+      fallbacks: Array.isArray(config?.llm?.fallbacks)
+        ? config.llm.fallbacks.map((endpoint, index) => pwaDraftEndpoint(endpoint, `fallback-${index + 1}`))
+        : [],
+      retryPolicy: retry,
+      allowClientModelSwitch: config?.llm?.allowClientModelSwitch !== false
+    },
+    features: {
+      allowAutoMemoryCard: config?.features?.allowAutoMemoryCard !== false,
+      allowImageUpload: config?.features?.allowImageUpload !== false,
+      allowHandoffWrite: config?.features?.allowHandoffWrite !== false
+    },
+    updatedAt: String(config?.updatedAt || ""),
+    updatedByDevice: String(config?.updatedByDevice || "")
+  };
+  state.pwaClearPassword = false;
+  state.pwaDirty = false;
+  state.pwaTestResults = {};
+  if ($("pwaNewPassword")) $("pwaNewPassword").value = "";
+  if ($("pwaConfirmPassword")) $("pwaConfirmPassword").value = "";
+}
+
+function pwaEndpointPlaceholder(endpoint) {
+  if (endpoint.apiKey) return "本次保存将替换为这个 API Key";
+  if (endpoint.hasStoredKey) return `留空保留 ${endpoint.apiKeyHint || "已保存的 API Key"}`;
+  return "输入 API Key（本地免鉴权服务可留空）";
+}
+
+function pwaEndpointHtml(endpoint, role, index) {
+  const isPrimary = role === "primary";
+  const label = isPrimary ? "主模型" : `备用 ${String(index + 1).padStart(2, "0")}`;
+  const keyHint = endpoint.hasStoredKey
+    ? `已保存 API Key ${endpoint.apiKeyHint || "••••"}；留空会保留`
+    : "尚未保存 API Key";
+  const placeholder = esc(pwaEndpointPlaceholder(endpoint));
+  const result = state.pwaTestResults[endpoint.id];
+  const disabled = endpoint.enabled ? "" : " is-disabled";
+  return `
+    <div class="pwa-endpoint${disabled}" data-role="${role}" data-endpoint-id="${esc(endpoint.id)}"${isPrimary ? "" : ` data-fallback-index="${index}"`}>
+      <div class="pwa-endpoint-head">
+        <div class="row">
+          <span class="pwa-endpoint-index">${isPrimary ? "主" : String(index + 1).padStart(2, "0")}</span>
+          <span class="pwa-endpoint-title">${label}</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" data-field="enabled" ${endpoint.enabled ? "checked" : ""} />
+          <span class="switch-track"></span>
+          <span>启用</span>
+        </label>
+      </div>
+      <div class="grid2">
+        <label class="field">Endpoint ID
+          <input data-field="id" value="${esc(endpoint.id)}" readonly title="Endpoint ID 用于在更新时保留已保存的 API Key" />
+        </label>
+        <label class="field">显示名称
+          <input data-field="name" value="${esc(endpoint.name)}" placeholder="例如：主力网关" autocomplete="off" />
+        </label>
+      </div>
+      <label class="field">Base URL
+        <input data-field="baseUrl" value="${esc(endpoint.baseUrl)}" placeholder="https://api.example.com/v1" spellcheck="false" autocomplete="off" />
+      </label>
+      <div class="grid2">
+        <label class="field">API Key
+          <input data-field="apiKey" type="password" value="${esc(endpoint.apiKey)}" placeholder="${placeholder}" autocomplete="off" spellcheck="false" />
+          <span class="pwa-key-hint ${endpoint.hasStoredKey ? "has-key" : ""}">${esc(keyHint)}</span>
+        </label>
+        <label class="field">模型 ID
+          <input data-field="model" value="${esc(endpoint.model)}" placeholder="例如：deepseek-chat" spellcheck="false" autocomplete="off" />
+        </label>
+      </div>
+      <div class="pwa-test-row">
+        <div class="pwa-test-result ${result ? (result.ok ? "is-ok" : "is-error") : ""}" data-test-result>${pwaEndpointResultHtml(result)}</div>
+        <div class="row">
+          ${isPrimary ? "" : `
+            <button type="button" class="btn-ghost btn-sm" data-ep-action="up" ${index === 0 ? "disabled" : ""} title="上移">上移</button>
+            <button type="button" class="btn-ghost btn-sm" data-ep-action="down" ${index === state.pwaDraft.llm.fallbacks.length - 1 ? "disabled" : ""} title="下移">下移</button>
+            <button type="button" class="btn-ghost btn-sm" data-ep-action="remove" title="移除备用模型">移除</button>
+          `}
+          <button type="button" class="btn-secondary btn-sm" data-ep-action="test">测试连接</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function pwaEndpointResultHtml(result) {
+  if (!result) return "";
+  const headline = result.ok
+    ? `连接成功 · HTTP ${result.httpStatus ?? "-"} · ${result.latencyMs ?? 0} ms`
+    : `${result.error || "连接失败"}${result.httpStatus ? ` · HTTP ${result.httpStatus}` : ""} · ${result.latencyMs ?? 0} ms`;
+  return `<span>${esc(headline)}</span>${result.snippet ? `<span class="pwa-result-snippet">${esc(result.snippet)}</span>` : ""}`;
+}
+
+function setPwaEndpointTestResult(endpointId, result) {
+  if (!endpointId) return;
+  if (result) state.pwaTestResults[endpointId] = result;
+  else delete state.pwaTestResults[endpointId];
+  document.querySelectorAll("#tab-pwa .pwa-endpoint").forEach((card) => {
+    if (card.dataset.endpointId !== endpointId) return;
+    const holder = card.querySelector("[data-test-result]");
+    if (!holder) return;
+    holder.className = `pwa-test-result ${result ? (result.ok ? "is-ok" : "is-error") : ""}`;
+    holder.innerHTML = pwaEndpointResultHtml(result);
+  });
+}
+
+function updatePwaQrPreview() {
+  const value = ($("pwaUrl")?.value || "").trim();
+  const box = $("pwaQrBox");
+  const caption = $("pwaQrCaption");
+  const preview = $("pwaUrlPreview");
+  if (preview) preview.textContent = value || "尚未填写访问地址";
+  if (!box || !caption) return;
+  if (!value) {
+    box.innerHTML = `<div class="pwa-qr-empty">填写有效的 http(s) 地址后<br>在此生成离线二维码</div>`;
+    caption.textContent = "二维码完全在本机生成，不请求外部网络";
+    return;
+  }
+  if (!isPwaHttpUrl(value)) {
+    box.innerHTML = `<div class="pwa-qr-empty">请输入以 http:// 或 https:// 开头的有效访问地址</div>`;
+    caption.textContent = "当前地址无效，尚未生成二维码";
+    return;
+  }
+  const svg = renderOfflineQrSvg(value);
+  if (!svg) {
+    box.innerHTML = `<div class="pwa-qr-empty">访问地址过长，无法离线生成二维码</div>`;
+    caption.textContent = "请缩短访问地址后重试";
+    return;
+  }
+  box.innerHTML = svg;
+  caption.textContent = "离线 SVG 二维码 · 可直接用手机相机扫描";
+}
+
+function updatePwaDirtyIndicator() {
+  const hint = $("pwaSaveHint");
+  if (!hint) return;
+  const info = state.pwaInfo;
+  const canSave = Boolean(info?.storageReady && info?.hasConfigKey && !info?.loadError);
+  if (state.pwaDirty) {
+    hint.textContent = "有未保存更改，点击“保存并加密推送”后生效";
+  } else if (canSave) {
+    hint.textContent = "所有更改已保存到加密配置";
+  } else {
+    hint.textContent = "先配置 S3/R2 并保存本地 pwaConfigKey，再保存运行时配置";
+  }
+}
+
+function markPwaDirty() {
+  if (!state.pwaDraft || state.pwaDirty) return;
+  state.pwaDirty = true;
+  updatePwaDirtyIndicator();
+}
+
+function updatePwaPasswordUi() {
+  const status = $("pwaPasswordStatus");
+  const clearBtn = $("btnClearPwaPassword");
+  if (!status || !state.pwaDraft) return;
+  const auth = state.pwaDraft.auth;
+  if (state.pwaClearPassword) {
+    status.textContent = `将在保存配置后清除登录密码 · 当前 authVersion ${auth.authVersion}（保存后 +1）`;
+  } else if (auth.hasPassword) {
+    status.textContent = `已设置密码（仅保存加盐哈希）· 当前 authVersion ${auth.authVersion}`;
+  } else {
+    status.textContent = `尚未设置登录密码 · 当前 authVersion ${auth.authVersion}`;
+  }
+  if (clearBtn) clearBtn.disabled = !auth.hasPassword && !state.pwaClearPassword;
+}
+
+function capturePwaEndpoint(card, previous) {
+  if (!card) return previous;
+  const value = (field) => card.querySelector(`[data-field="${field}"]`)?.value ?? "";
+  return {
+    ...previous,
+    id: previous.id || card.dataset.endpointId || "",
+    name: value("name").trim(),
+    baseUrl: value("baseUrl").trim(),
+    apiKey: value("apiKey").trim(),
+    model: value("model").trim(),
+    enabled: Boolean(card.querySelector('[data-field="enabled"]')?.checked)
+  };
+}
+
+function capturePwaForm() {
+  if (!state.pwaDraft) return;
+  const draft = state.pwaDraft;
+  draft.pwaUrl = ($("pwaUrl")?.value || "").trim();
+  draft.auth.enabled = Boolean($("pwaAuthEnabled")?.checked);
+  const primaryCard = document.querySelector("#pwaPrimaryEndpoint .pwa-endpoint");
+  if (primaryCard) draft.llm.primary = capturePwaEndpoint(primaryCard, draft.llm.primary);
+  const fallbackCards = Array.from(document.querySelectorAll("#pwaFallbackList .pwa-endpoint"));
+  if (fallbackCards.length > 0 || draft.llm.fallbacks.length > 0) {
+    draft.llm.fallbacks = fallbackCards.map((card, index) =>
+      capturePwaEndpoint(card, draft.llm.fallbacks[index] || {
+        id: card.dataset.endpointId || `fallback-${index + 1}`,
+        name: "",
+        baseUrl: "",
+        apiKey: "",
+        model: "",
+        enabled: true,
+        hasStoredKey: false,
+        apiKeyHint: ""
+      })
+    );
+  }
+  const numberValue = (id, fallback) => {
+    const raw = $(id)?.value ?? "";
+    if (raw.trim() === "") return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const retry = draft.llm.retryPolicy;
+  retry.requestTimeoutMs = numberValue("pwaRequestTimeoutMs", retry.requestTimeoutMs);
+  retry.retryCount = numberValue("pwaRetryCount", retry.retryCount);
+  retry.retryDelayMs = numberValue("pwaRetryDelayMs", retry.retryDelayMs);
+  retry.backoffMultiplier = numberValue("pwaRetryBackoff", retry.backoffMultiplier);
+  retry.cooldownMs = numberValue("pwaCooldownMs", retry.cooldownMs);
+  retry.retryStatusCodes = String($("pwaRetryStatuses")?.value || "")
+    .split(/[,\s，]+/)
+    .map((part) => Number(part))
+    .filter((code) => Number.isInteger(code) && code >= 100 && code <= 599);
+  draft.llm.allowClientModelSwitch = Boolean($("pwaAllowModelSwitch")?.checked);
+  draft.features.allowAutoMemoryCard = Boolean($("pwaAllowAutoMemory")?.checked);
+  draft.features.allowImageUpload = Boolean($("pwaAllowImageUpload")?.checked);
+  draft.features.allowHandoffWrite = Boolean($("pwaAllowHandoffWrite")?.checked);
+}
+
+function renderPwaConfig() {
+  const draft = state.pwaDraft;
+  const info = state.pwaInfo;
+  if (!draft || !info) return;
+  const retry = draft.llm.retryPolicy;
+
+  $("pwaUrl").value = draft.pwaUrl;
+  updatePwaQrPreview();
+  const prefix = state.status?.s3?.prefix || "cloud-soul";
+  $("pwaConfigLocation").textContent = `${prefix}/pwa/runtime-config.enc.json`;
+
+  const badge = $("pwaStatusBadge");
+  if (!info.storageReady) {
+    badge.textContent = "未配置 S3/R2";
+    badge.className = "badge";
+  } else if (info.loadError) {
+    badge.textContent = "配置读取失败";
+    badge.className = "badge danger";
+  } else if (!info.hasConfigKey) {
+    badge.textContent = info.remoteExists ? "等待本地密钥" : "等待本地密钥";
+    badge.className = "badge core";
+  } else if (info.remoteExists) {
+    badge.textContent = "已加密同步";
+    badge.className = "badge ok";
+  } else {
+    badge.textContent = "尚未保存配置";
+    badge.className = "badge core";
+  }
+  let warning = info.loadError || "";
+  if (!warning && info.storageReady && info.remoteExists && !info.hasConfigKey) {
+    warning = "检测到云端已保存的加密配置。请粘贴原来的 Worker pwaConfigKey 并保存到本机，再刷新读取；否则无法解密已有配置。";
+  }
+  const warnBox = $("pwaLoadError");
+  warnBox.style.display = warning ? "" : "none";
+  warnBox.textContent = warning;
+
+  const keyState = $("pwaConfigKeyState");
+  keyState.textContent = info.hasConfigKey
+    ? `本地 pwaConfigKey 已保存：${info.configKeyHint || "••••"}。状态接口只返回掩码，不会回传原始密钥。`
+    : "尚未保存本地 pwaConfigKey。首次使用可点击“生成随机密钥并保存”，或粘贴已有 Worker Secret。";
+  const keyInput = $("pwaConfigKeyInput");
+  keyInput.placeholder = info.hasConfigKey
+    ? "留空不会覆盖当前密钥；输入新值则会替换本地 pwaConfigKey"
+    : "粘贴 Worker 的 PWA_CONFIG_KEY，或生成新的随机密钥";
+
+  $("pwaAuthEnabled").checked = draft.auth.enabled;
+  updatePwaPasswordUi();
+  $("pwaPrimaryEndpoint").innerHTML = pwaEndpointHtml(draft.llm.primary, "primary", 0);
+  const fallbackList = $("pwaFallbackList");
+  fallbackList.innerHTML = draft.llm.fallbacks.length > 0
+    ? draft.llm.fallbacks.map((endpoint, index) => pwaEndpointHtml(endpoint, "fallback", index)).join("")
+    : `<div class="pwa-approval-empty">尚未添加备用模型。主模型不可用或返回可重试错误时，将没有 Fallback 可切换。</div>`;
+
+  $("pwaRequestTimeoutMs").value = String(retry.requestTimeoutMs);
+  $("pwaRetryCount").value = String(retry.retryCount);
+  $("pwaRetryDelayMs").value = String(retry.retryDelayMs);
+  $("pwaRetryBackoff").value = String(retry.backoffMultiplier);
+  $("pwaCooldownMs").value = String(retry.cooldownMs);
+  $("pwaRetryStatuses").value = (retry.retryStatusCodes || []).join(", ");
+  $("pwaAllowModelSwitch").checked = Boolean(draft.llm.allowClientModelSwitch);
+  $("pwaAllowAutoMemory").checked = Boolean(draft.features.allowAutoMemoryCard);
+  $("pwaAllowImageUpload").checked = Boolean(draft.features.allowImageUpload);
+  $("pwaAllowHandoffWrite").checked = Boolean(draft.features.allowHandoffWrite);
+
+  const canSave = Boolean(info.storageReady && info.hasConfigKey && !info.loadError);
+  $("btnSavePwaConfig").disabled = !canSave;
+  $("btnPwaForceLogout").disabled = !canSave || !info.remoteExists;
+  $("btnSavePwaConfig").title = canSave ? "" : "需要先配置 S3/R2 与本地 pwaConfigKey，并确保现有配置可解密";
+  updatePwaDirtyIndicator();
+
+  const meta = $("pwaUpdatedMeta");
+  const published = state.pwaPublic;
+  if (info.remoteExists && published?.updatedAt && info.hasConfigKey && !info.loadError) {
+    const when = formatLocalDateTime(published.updatedAt) || published.updatedAt;
+    meta.textContent = `最近更新：${when} · 设备 ${published.updatedByDevice || "-"} · authVersion ${published.auth?.authVersion ?? draft.auth.authVersion}`;
+  } else if (info.remoteExists && info.loadError) {
+    meta.textContent = "云端已存在配置，但当前本地密钥无法解密，暂时无法显示更新时间";
+  } else if (info.remoteExists && !info.hasConfigKey) {
+    meta.textContent = "云端已存在配置，保存正确的本地 pwaConfigKey 后即可读取";
+  } else {
+    meta.textContent = "尚未写入 R2 加密运行时配置";
+  }
+}
+
+async function loadPwaConfig({ force = false } = {}) {
+  try {
+    const data = await api("/api/pwa/config");
+    applyPwaConfigResponse(data);
+    if (force || !state.pwaDirty || !state.pwaDraft) {
+      setPwaDraftFromPublic(data.config);
+    }
+    renderPwaConfig();
+  } catch (err) {
+    const badge = $("pwaStatusBadge");
+    if (badge) {
+      badge.textContent = "读取失败";
+      badge.className = "badge danger";
+    }
+    const warnBox = $("pwaLoadError");
+    if (warnBox) {
+      warnBox.style.display = "";
+      warnBox.textContent = `读取 PWA 配置失败：${err.message}`;
+    }
+    throw err;
+  }
+}
+
+function pwaRandomConfigKey() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+async function withPwaButtonBusy(button, busyText, task) {
+  if (!button) return task();
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = busyText;
+  try {
+    return await task();
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
+async function savePwaLocalKey(generate) {
+  const input = $("pwaConfigKeyInput");
+  let key = generate ? pwaRandomConfigKey() : input.value.trim();
+  if (!generate && !key) {
+    toast("请先输入 pwaConfigKey", "warn");
+    return;
+  }
+  if (generate && state.pwaInfo?.remoteExists) {
+    const replace = await confirmModal({
+      title: "生成新的本地 PWA 密钥",
+      message: "云端已存在加密运行时配置。生成并保存新的 pwaConfigKey 不会自动重新加密云端对象，旧配置将无法读取。\n\n如果只是想恢复读取，请粘贴原来的 Worker 密钥，而不是生成新密钥。仍要替换本地密钥吗？",
+      confirmLabel: "仍要替换本地密钥",
+      danger: true
+    });
+    if (!replace) return;
+  }
+  if (state.pwaDirty) {
+    const discard = await confirmModal({
+      title: "保存密钥并重新载入配置",
+      message: "保存本地 pwaConfigKey 后会重新读取云端配置，当前尚未保存的 PWA 表单更改将丢失。",
+      confirmLabel: "继续并重新载入"
+    });
+    if (!discard) return;
+  }
+  const button = generate ? $("btnGeneratePwaKey") : $("btnSavePwaKey");
+  await withPwaButtonBusy(button, generate ? "生成中…" : "保存中…", async () => {
+    try {
+      const data = await api("/api/pwa/config-key", {
+        method: "POST",
+        body: JSON.stringify({ configKey: key })
+      });
+      if (!key) key = data.configKey || "";
+      await loadPwaConfig({ force: true });
+      input.value = key;
+      input.type = "text";
+      if (state.pwaInfo?.loadError) {
+        toast("本地密钥已保存，但云端配置无法解密：" + state.pwaInfo.loadError, "err");
+      } else {
+        toast("本地 pwaConfigKey 已保存，可复制 Wrangler 命令配置同名 Worker Secret", "ok");
+      }
+    } catch (err) {
+      toast("保存本地密钥失败：" + err.message, "err");
+    }
+  });
+  renderPwaConfig();
+}
+
+async function savePwaConfigFromForm() {
+  if (!state.pwaDraft) return;
+  const draft = state.pwaDraft;
+  const newPassword = $("pwaNewPassword").value;
+  const confirmPassword = $("pwaConfirmPassword").value;
+  if (newPassword.trim() && newPassword.trim() !== confirmPassword.trim()) {
+    toast("两次输入的新密码不一致", "warn");
+    return;
+  }
+  capturePwaForm();
+  const endpointPayload = (endpoint) => ({
+    id: endpoint.id,
+    name: endpoint.name.trim(),
+    baseUrl: endpoint.baseUrl.trim(),
+    apiKey: endpoint.apiKey.trim(),
+    model: endpoint.model.trim(),
+    enabled: Boolean(endpoint.enabled),
+    keepExistingKey: Boolean(endpoint.hasStoredKey)
+  });
+  const payload = {
+    pwaUrl: draft.pwaUrl.trim(),
+    auth: { enabled: Boolean(draft.auth.enabled) },
+    llm: {
+      primary: endpointPayload(draft.llm.primary),
+      fallbacks: draft.llm.fallbacks.map(endpointPayload),
+      retryPolicy: { ...draft.llm.retryPolicy, retryStatusCodes: [...draft.llm.retryPolicy.retryStatusCodes] },
+      allowClientModelSwitch: Boolean(draft.llm.allowClientModelSwitch)
+    },
+    features: {
+      allowAutoMemoryCard: Boolean(draft.features.allowAutoMemoryCard),
+      allowImageUpload: Boolean(draft.features.allowImageUpload),
+      allowHandoffWrite: Boolean(draft.features.allowHandoffWrite)
+    }
+  };
+  if (newPassword.trim()) payload.newPassword = newPassword;
+  if (state.pwaClearPassword) payload.clearPassword = true;
+
+  const button = $("btnSavePwaConfig");
+  await withPwaButtonBusy(button, "加密保存中…", async () => {
+    try {
+      const data = await api("/api/pwa/config", { method: "POST", body: JSON.stringify(payload) });
+      applyPwaConfigResponse(data);
+      setPwaDraftFromPublic(data.config);
+      renderPwaConfig();
+      toast("PWA 运行时配置已加密保存到 R2", "ok");
+    } catch (err) {
+      toast("保存 PWA 配置失败：" + err.message, "err");
+    }
+  });
+  renderPwaConfig();
+}
+
+async function forcePwaMobileLogout() {
+  if (state.pwaDirty) capturePwaForm();
+  const ok = await confirmModal({
+    title: "强制所有手机端下线",
+    message: "将递增加密配置中的 authVersion 并立即写入 R2，所有已登录手机端的旧会话会失效，需要重新输入密码。\n\n不会更改当前密码哈希。",
+    confirmLabel: "强制全部下线",
+    danger: true
+  });
+  if (!ok) return;
+  const button = $("btnPwaForceLogout");
+  await withPwaButtonBusy(button, "正在吊销会话…", async () => {
+    try {
+      const data = await api("/api/pwa/auth/revoke", { method: "POST", body: "{}" });
+      if (state.pwaDirty && state.pwaDraft && state.pwaPublic) {
+        state.pwaPublic = {
+          ...state.pwaPublic,
+          auth: { ...state.pwaPublic.auth, authVersion: data.config.auth.authVersion },
+          updatedAt: data.config.updatedAt,
+          updatedByDevice: data.config.updatedByDevice
+        };
+        state.pwaDraft.auth.authVersion = data.config.auth.authVersion;
+        renderPwaConfig();
+      } else {
+        await loadPwaConfig({ force: true });
+      }
+      toast(`所有手机端已被强制下线（authVersion ${data.config.auth.authVersion}）`, "ok");
+    } catch (err) {
+      toast("强制下线失败：" + err.message, "err");
+    }
+  });
+  renderPwaConfig();
+}
+
+function pwaDraftEndpointByRole(card) {
+  if (!state.pwaDraft || !card) return null;
+  if (card.dataset.role === "primary") return state.pwaDraft.llm.primary;
+  const fallbackIndex = Array.from(document.querySelectorAll("#pwaFallbackList .pwa-endpoint")).indexOf(card);
+  return fallbackIndex >= 0 ? state.pwaDraft.llm.fallbacks[fallbackIndex] : null;
+}
+
+async function testPwaEndpointFromCard(card, button) {
+  capturePwaForm();
+  const endpoint = pwaDraftEndpointByRole(card);
+  if (!endpoint) return;
+  if (!isPwaHttpUrl(endpoint.baseUrl)) {
+    setPwaEndpointTestResult(endpoint.id, {
+      ok: false,
+      httpStatus: null,
+      latencyMs: 0,
+      snippet: "",
+      error: "请输入有效的 http(s) Base URL。"
+    });
+    return;
+  }
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "测试中…";
+  try {
+    const { result } = await api("/api/pwa/llm/test", {
+      method: "POST",
+      body: JSON.stringify({
+        endpointId: endpoint.id,
+        endpoint: {
+          id: endpoint.id,
+          baseUrl: endpoint.baseUrl,
+          apiKey: endpoint.apiKey || undefined,
+          model: endpoint.model
+        }
+      })
+    });
+    setPwaEndpointTestResult(endpoint.id, result);
+  } catch (err) {
+    setPwaEndpointTestResult(endpoint.id, {
+      ok: false,
+      httpStatus: null,
+      latencyMs: 0,
+      snippet: "",
+      error: err.message
+    });
+  } finally {
+    if (button.isConnected) {
+      button.disabled = false;
+      button.textContent = original;
+    }
+  }
+}
+
+function addPwaFallback() {
+  if (!state.pwaDraft) return;
+  capturePwaForm();
+  let id = "";
+  do {
+    id = `fallback-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  } while ([state.pwaDraft.llm.primary, ...state.pwaDraft.llm.fallbacks].some((item) => item.id === id));
+  state.pwaDraft.llm.fallbacks.push({
+    id,
+    name: "",
+    baseUrl: "",
+    apiKey: "",
+    model: "",
+    enabled: true,
+    hasStoredKey: false,
+    apiKeyHint: ""
+  });
+  renderPwaConfig();
+  markPwaDirty();
+  const cards = document.querySelectorAll("#pwaFallbackList .pwa-endpoint");
+  cards[cards.length - 1]?.querySelector('[data-field="name"]')?.focus();
+}
+
+function handlePwaEndpointAction(event) {
+  const button = event.target.closest("[data-ep-action]");
+  if (!button) return;
+  const card = button.closest(".pwa-endpoint");
+  if (!card) return;
+  const action = button.dataset.epAction;
+  if (action === "test") {
+    testPwaEndpointFromCard(card, button);
+    return;
+  }
+  if (!state.pwaDraft || card.dataset.role !== "fallback") return;
+  capturePwaForm();
+  const cards = Array.from(document.querySelectorAll("#pwaFallbackList .pwa-endpoint"));
+  const index = cards.indexOf(card);
+  if (index < 0) return;
+  const fallbacks = state.pwaDraft.llm.fallbacks;
+  if (action === "up" && index > 0) {
+    [fallbacks[index - 1], fallbacks[index]] = [fallbacks[index], fallbacks[index - 1]];
+  } else if (action === "down" && index < fallbacks.length - 1) {
+    [fallbacks[index + 1], fallbacks[index]] = [fallbacks[index], fallbacks[index + 1]];
+  } else if (action === "remove") {
+    fallbacks.splice(index, 1);
+  } else {
+    return;
+  }
+  renderPwaConfig();
+  markPwaDirty();
+}
+
+function updatePwaPendingBadge(count) {
+  const pending = Math.max(0, Number(count) || 0);
+  state.pwaPendingCount = pending;
+  const badge = $("cntPwaPending");
+  if (badge) {
+    badge.textContent = pending > 99 ? "99+" : String(pending);
+    badge.hidden = pending === 0;
+  }
+  const summary = $("pwaPendingSummary");
+  if (summary) {
+    summary.textContent = `${pending} 待审批`;
+    summary.className = `badge${pending > 0 ? " core" : ""}`;
+  }
+}
+
+function pwaApprovalThumbnailAssetId(request) {
+  if (!request.targetMeta?.sha256) return "";
+  if (request.action === "asset.archive" || request.action === "asset.set_avatar") {
+    return request.targetId;
+  }
+  const payloadAvatar = request.payload && typeof request.payload.avatarAssetId === "string"
+    ? request.payload.avatarAssetId
+    : "";
+  if (payloadAvatar) return payloadAvatar;
+  const localMatch = [...(state.assets || []), ...(state.heroAssets || [])]
+    .find((asset) => asset.sha256 === request.targetMeta.sha256);
+  return localMatch?.id || "";
+}
+
+function pwaApprovalCardHtml(request) {
+  const meta = PWA_ACTION_META[request.action] || { label: request.action, cls: "" };
+  const pending = request.status === "pending";
+  const persona = state.personas.find((item) => item.id === request.personaId) ||
+    state.personas.find((item) => item.id === request.targetId);
+  const personaLabel = persona ? persona.displayName || persona.name : request.personaId;
+  const statusLabel = {
+    pending: "待审批",
+    approved: "已批准",
+    rejected: "已拒绝",
+    cancelled: "已取消"
+  }[request.status] || request.status;
+  const statusClass = request.status === "pending"
+    ? "topic"
+    : request.status === "approved"
+      ? "ok"
+      : request.status === "rejected"
+        ? "danger"
+        : "";
+  const thumbAssetId = pwaApprovalThumbnailAssetId(request);
+  const thumbHtml = thumbAssetId
+    ? `<div class="pwa-approval-thumb"><img class="pwa-approval-img" src="${esc(assetThumbUrl(thumbAssetId))}" alt="目标资源缩略图" loading="lazy" /></div>`
+    : `<div class="pwa-approval-thumb">${uiIcon(request.action.startsWith("asset") ? "image" : request.action.startsWith("persona") ? "monitor" : "bookmark", 23)}</div>`;
+  const metaParts = [];
+  if (request.targetMeta?.layer) metaParts.push(`层级 ${esc(request.targetMeta.layer)}`);
+  if (request.targetMeta?.sha256) metaParts.push(`SHA-256 ${esc(request.targetMeta.sha256.slice(0, 12))}…`);
+  const summary = request.targetMeta?.summary
+    ? `<div class="muted">${esc(request.targetMeta.summary.slice(0, 220))}</div>`
+    : "";
+  const resolutionHtml = pending ? "" : `
+    <div class="pwa-approval-resolution ${request.status === "rejected" ? "is-rejected" : ""}">
+      ${request.status === "approved" ? "已批准并执行" : request.status === "rejected" ? "已拒绝" : "已取消"}
+      · ${esc(formatLocalDateTime(request.resolvedAt) || request.resolvedAt || "")}
+      · 设备 ${esc(request.resolvedByDevice || "-")}
+      ${request.resolutionNote ? `<br>备注：${esc(request.resolutionNote)}` : ""}
+    </div>`;
+  const actionsHtml = pending ? `
+    <div class="pwa-approval-actions">
+      <textarea data-approval-note maxlength="1000" placeholder="可选：填写审批备注，随结果写入 R2 JSON"></textarea>
+      <div class="pwa-approval-buttons">
+        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved">批准并执行</button>
+        <button type="button" class="btn-danger btn-sm" data-approval-decision="rejected">拒绝</button>
+      </div>
+    </div>` : "";
+  return `
+    <div class="pwa-approval-card ${pending ? "is-pending" : "is-resolved"}" data-approval-id="${esc(request.id)}">
+      ${thumbHtml}
+      <div class="pwa-approval-body">
+        <div class="pwa-approval-head">
+          <span class="badge ${meta.cls}">${esc(meta.label)}</span>
+          <span class="badge ${statusClass}">${esc(statusLabel)}</span>
+          <span class="pwa-approval-title">${esc(request.targetTitle || request.targetId)}</span>
+        </div>
+        <div class="pwa-approval-meta">
+          <span>人设：${esc(personaLabel)}</span>
+          <span>手机设备：${esc(request.requestedByDevice)}</span>
+          <span>请求时间：${esc(formatLocalDateTime(request.requestedAt) || request.requestedAt)}</span>
+          ${metaParts.map((part) => `<span>${part}</span>`).join("")}
+        </div>
+        ${summary}
+        <div class="pwa-approval-reason">${esc(request.reason || "手机端未填写操作原因。")}</div>
+        ${resolutionHtml}
+        ${actionsHtml}
+      </div>
+    </div>`;
+}
+
+function renderPwaApprovals() {
+  const list = $("pwaApprovalList");
+  if (!list) return;
+  const approvals = state.pwaApprovals || [];
+  updatePwaPendingBadge(approvals.filter((item) => item.status === "pending").length);
+  if (!state.pwaInfo?.storageReady) {
+    list.innerHTML = `<div class="pwa-approval-empty">先在“云端”标签配置 S3/R2，才能读取 <span class="mono">pwa/approvals/</span> 中的手机端审批请求。</div>`;
+    $("pwaApprovalFeedback").textContent = "";
+    return;
+  }
+  if (approvals.length === 0) {
+    list.innerHTML = `<div class="pwa-approval-empty">当前没有手机端审批记录。<br>手机端发起敏感操作后，请求会出现在这里并更新 PWA 标签上的待审批角标。</div>`;
+    $("pwaApprovalFeedback").textContent = "队列为空";
+    return;
+  }
+  const pendingCount = approvals.filter((item) => item.status === "pending").length;
+  $("pwaApprovalFeedback").textContent =
+    `共 ${approvals.length} 条记录：${pendingCount} 条待审批，${approvals.length - pendingCount} 条已处理。批准会立即写入本机并同步云端。`;
+  list.innerHTML = approvals.map(pwaApprovalCardHtml).join("");
+  list.querySelectorAll("img.pwa-approval-img").forEach((img) => {
+    img.addEventListener("error", () => {
+      const holder = img.closest(".pwa-approval-thumb");
+      if (holder) holder.innerHTML = uiIcon("image", 23);
+    }, { once: true });
+  });
+}
+
+async function loadPwaApprovals({ silent = false } = {}) {
+  if (state.pwaApprovalsLoading) return;
+  state.pwaApprovalsLoading = true;
+  try {
+    const data = await api("/api/pwa/approvals");
+    const approvals = Array.isArray(data.approvals) ? data.approvals : [];
+    const approvalsJson = JSON.stringify(approvals);
+    if (silent && approvalsJson === state.pwaApprovalsJson) {
+      updatePwaPendingBadge(approvals.filter((item) => item.status === "pending").length);
+      return;
+    }
+    state.pwaApprovalsJson = approvalsJson;
+    state.pwaApprovals = approvals;
+    renderPwaApprovals();
+  } catch (err) {
+    if (!silent) {
+      $("pwaApprovalFeedback").textContent = `读取审批队列失败：${err.message}`;
+      toast("读取审批队列失败：" + err.message, "err");
+    }
+  } finally {
+    state.pwaApprovalsLoading = false;
+  }
+}
+
+async function resolvePwaApprovalFromUi(requestId, decision) {
+  const request = state.pwaApprovals.find((item) => item.id === requestId);
+  if (!request) return;
+  const card = document.querySelector(`.pwa-approval-card[data-approval-id="${requestId}"]`);
+  if (!card) return;
+  const meta = PWA_ACTION_META[request.action] || { label: request.action };
+  const approve = decision === "approved";
+  const confirmed = await confirmModal({
+    title: approve ? "批准并执行手机端请求" : "拒绝手机端请求",
+    message: approve
+      ? `将在本机 Vault 立即执行「${meta.label}」：\n${request.targetTitle || request.targetId}\n\n执行后会触发串行云同步；同步成功后才把审批 JSON 更新为 approved。`
+      : `将拒绝「${meta.label}」：\n${request.targetTitle || request.targetId}\n\n拒绝不会修改本机 Vault，也不会触发云同步。`,
+    confirmLabel: approve ? "批准并执行" : "确认拒绝",
+    danger: !approve || request.action === "persona.delete"
+  });
+  if (!confirmed) return;
+  const note = card.querySelector("[data-approval-note]")?.value || "";
+  const controls = Array.from(card.querySelectorAll("button, textarea"));
+  controls.forEach((control) => { control.disabled = true; });
+  try {
+    await api(`/api/pwa/approvals/${encodeURIComponent(requestId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ decision, note })
+    });
+    toast(approve ? "已批准并执行：本机变更已同步，审批结果已写回 R2" : "已拒绝该手机端请求", "ok");
+    await loadPwaApprovals({ silent: true });
+    await refreshAll().catch(() => {});
+  } catch (err) {
+    toast("审批未完成：" + err.message, "err");
+    $("pwaApprovalFeedback").textContent = `审批未完成：${err.message}。请求保持待审批，可检查云端连接后重试。`;
+    await loadPwaApprovals({ silent: true }).catch(() => {});
+    await refreshAll().catch(() => {});
+    if (card.isConnected) controls.forEach((control) => { control.disabled = false; });
+  }
+}
+
+async function initializePwa() {
+  let configError = null;
+  try {
+    await loadPwaConfig();
+  } catch (err) {
+    configError = err;
+  }
+  await loadPwaApprovals({ silent: true }).catch(() => {});
+  if (configError) throw configError;
+}
+
+$("btnRefreshPwa").addEventListener("click", async () => {
+  await withPwaButtonBusy($("btnRefreshPwa"), "刷新中…", async () => {
+    try {
+      await initializePwa();
+      toast("PWA 配置与审批队列已刷新", "ok");
+    } catch (err) {
+      toast("刷新失败：" + err.message, "err");
+    }
+  });
+});
+
+$("btnRefreshPwaApprovals").addEventListener("click", async () => {
+  await withPwaButtonBusy($("btnRefreshPwaApprovals"), "刷新中…", async () => {
+    await loadPwaApprovals({ silent: false });
+  });
+});
+
+$("btnPwaForceLogout").addEventListener("click", forcePwaMobileLogout);
+$("btnAddPwaFallback").addEventListener("click", addPwaFallback);
+$("btnSavePwaConfig").addEventListener("click", savePwaConfigFromForm);
+$("btnResetPwaDraft").addEventListener("click", async () => {
+  const ok = await confirmModal({
+    title: "重新载入 PWA 运行时配置",
+    message: "未保存的端点、策略、密码与开关更改将被丢弃，并从云端加密配置重新载入。",
+    confirmLabel: "重新载入"
+  });
+  if (!ok) return;
+  try {
+    await loadPwaConfig({ force: true });
+    toast("已从加密配置重新载入", "ok");
+  } catch (err) {
+    toast("重新载入失败：" + err.message, "err");
+  }
+});
+
+$("pwaPrimaryEndpoint").addEventListener("click", handlePwaEndpointAction);
+$("pwaFallbackList").addEventListener("click", handlePwaEndpointAction);
+$("pwaApprovalList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-approval-decision]");
+  if (!button) return;
+  const card = button.closest(".pwa-approval-card");
+  if (!card) return;
+  resolvePwaApprovalFromUi(card.dataset.approvalId, button.dataset.approvalDecision);
+});
+
+$("tab-pwa").addEventListener("input", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (target.closest("#pwaApprovalList")) return;
+  if (target.id === "pwaUrl") updatePwaQrPreview();
+  if (target.id === "pwaConfigKeyInput") return;
+  if (target.id === "pwaNewPassword" && target.value.trim() && state.pwaClearPassword) {
+    state.pwaClearPassword = false;
+    updatePwaPasswordUi();
+  }
+  const endpointCard = target.closest(".pwa-endpoint");
+  if (endpointCard && target.dataset.field && target.dataset.field !== "enabled") {
+    setPwaEndpointTestResult(endpointCard.dataset.endpointId, null);
+  }
+  markPwaDirty();
+});
+
+$("tab-pwa").addEventListener("change", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (target.closest("#pwaApprovalList")) return;
+  if (target.dataset.field === "enabled") {
+    target.closest(".pwa-endpoint")?.classList.toggle("is-disabled", !target.checked);
+  }
+  if (target.id === "pwaConfigKeyInput") return;
+  markPwaDirty();
+});
+
+$("btnGeneratePwaKey").addEventListener("click", () => savePwaLocalKey(true));
+$("btnSavePwaKey").addEventListener("click", () => savePwaLocalKey(false));
+$("btnCopyPwaKey").addEventListener("click", async () => {
+  const input = $("pwaConfigKeyInput");
+  try {
+    let key = input.value.trim();
+    if (!key) {
+      // Explicit user click only: reveal the locally saved key just-in-time so it is
+      // never included in /api/status or /api/pwa/config responses.
+      const data = await api("/api/pwa/config-key/reveal");
+      key = String(data.configKey || "").trim();
+      if (key) input.value = key;
+    }
+    if (!key) {
+      toast("还没有保存本地 pwaConfigKey，请先生成或填入密钥", "warn");
+      return;
+    }
+    const ok = await copyTextWithFallback(key);
+    toast(
+      ok
+        ? "已复制本地 pwaConfigKey，可粘贴到 Worker Secret"
+        : "复制失败，请点击「显示/隐藏密钥」后手动复制",
+      ok ? "ok" : "warn"
+    );
+  } catch (err) {
+    toast("读取本地密钥失败：" + err.message, "err");
+  }
+});
+$("btnTogglePwaKeyVisibility").addEventListener("click", () => {
+  const input = $("pwaConfigKeyInput");
+  input.type = input.type === "password" ? "text" : "password";
+});
+$("btnCopyPwaWrangler").addEventListener("click", async () => {
+  const ok = await copyTextWithFallback(PWA_WRANGLER_COMMAND);
+  toast(
+    ok ? "已复制：npx wrangler secret put PWA_CONFIG_KEY" : "复制失败，请手动选择命令文本",
+    ok ? "ok" : "warn"
+  );
+});
+$("btnClearPwaPassword").addEventListener("click", () => {
+  if (!state.pwaDraft) return;
+  capturePwaForm();
+  state.pwaClearPassword = true;
+  $("pwaNewPassword").value = "";
+  $("pwaConfirmPassword").value = "";
+  markPwaDirty();
+  updatePwaPasswordUi();
+});
+
+setInterval(() => {
+  if (document.visibilityState === "visible" && state.pwaInfo?.storageReady) {
+    loadPwaApprovals({ silent: true }).catch(() => {});
+  }
+}, 30000);
+
 // ---- Cloud Settings, Cache Prune & Pairing ----
 
 $("chkAutoSyncStart").addEventListener("change", async (e) => {
@@ -2857,6 +4394,25 @@ $("chkAutoSyncWrite").addEventListener("change", (e) => {
   state.autoSyncWrite = e.target.checked;
   localStorage.setItem("cs_auto_sync_write", String(state.autoSyncWrite));
   toast(state.autoSyncWrite ? "保存变更后将自动推送上云" : "已改为手动点击同步", "ok");
+});
+
+$("chkAutoInjectHandoffStart").addEventListener("change", async (e) => {
+  try {
+    const data = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ autoInjectHandoffOnStart: e.target.checked })
+    });
+    if (data.status) state.status = data.status;
+    const modalToggle = $("hoAutoInject");
+    if (modalToggle) modalToggle.checked = e.target.checked;
+    toast(
+      e.target.checked ? "新对话将自动续上待接力快照" : "已关闭新对话自动续上待接力快照",
+      "ok"
+    );
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    toast(err.message, "err");
+  }
 });
 
 $("btnPruneCache").addEventListener("click", async () => {
@@ -2922,6 +4478,8 @@ $("btnSaveS3").addEventListener("click", async () => {
     $("sSecretKey").value = "";
     toast("S3 配置已保存", "ok");
     await loadStatus();
+    await loadPwaConfig().catch(() => {});
+    await loadPwaApprovals({ silent: true }).catch(() => {});
   } catch (e) {
     toast(e.message, "err");
   }
@@ -2970,6 +4528,8 @@ $("btnImportPair").addEventListener("click", async () => {
     $("pairCode").value = "";
     toast("配对并同步成功！", "ok");
     await refreshAll();
+    await loadPwaConfig().catch(() => {});
+    await loadPwaApprovals({ silent: true }).catch(() => {});
   } catch (e) {
     toast("导入失败：" + e.message, "err");
   }
@@ -2984,6 +4544,7 @@ async function refreshAll() {
 
 window.addEventListener("focus", () => {
   refreshAll().catch(() => {});
+  loadPwaApprovals({ silent: true }).catch(() => {});
 });
 
 enhanceAllNativeSelects(document);
@@ -2991,3 +4552,4 @@ refreshAll().catch((e) => {
   $("brandSub").textContent = "连接异常：" + (e?.message || String(e));
   toast(e?.message || String(e), "err");
 });
+initializePwa().catch(() => {});

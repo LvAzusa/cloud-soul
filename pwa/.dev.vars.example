@@ -1,13 +1,32 @@
 # Copy this file to .dev.vars for local development (never commit .dev.vars).
 # In production, set these via `npx wrangler secret put <NAME>`.
 
-# Personal login password for the PWA (Lesson 2)
-APP_PASSWORD=write-your-passworrd
+# ---------------------------------------------------------------------------
+# Preferred: desktop-managed encrypted runtime config (Phase 1B)
+# ---------------------------------------------------------------------------
+# In the desktop Sidecar Console, configure the PWA runtime config (password,
+# primary/fallback LLM endpoints, retry policy, feature flags) with a master
+# key, then set the SAME key here. The Worker decrypts
+# <VAULT_PREFIX>/pwa/runtime-config.enc.json with it (AES-256-GCM, WebCrypto).
+#
+# When PWA_CONFIG_KEY is unset OR the R2 object is missing/undecryptable,
+# the Worker falls back to the legacy variables below.
+PWA_CONFIG_KEY=
 
-# OpenAI-compatible LLM endpoint (Lesson 3)
+# ---------------------------------------------------------------------------
+# Legacy / .dev.vars fallback (still supported)
+# ---------------------------------------------------------------------------
+# Personal login password for the PWA (authVersion = 1 in fallback mode)
+APP_PASSWORD=write-your-password
+
+# OpenAI-compatible LLM endpoint
 # Works with Gemini OpenAI-compat, DeepSeek, OpenRouter, SiliconFlow, etc.
 # Example (Gemini):   https://generativelanguage.googleapis.com/v1beta/openai
 # Example (DeepSeek): https://api.deepseek.com/v1
 LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
-LLM_API_KEY=write-your-api-keys
+LLM_API_KEY=write-your-api-key
 LLM_MODEL=gemini-3.5-flash
+
+# Optional non-secret identifiers
+# PWA_DEVICE_ID=mobile-pwa
+# VAULT_PREFIX=cloud-soul

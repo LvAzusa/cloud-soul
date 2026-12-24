@@ -2,10 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>CloudSoul</title>
 
     <!-- PWA Manifest & Theme -->
@@ -14,10 +11,7 @@
 
     <!-- iPhone / iPad Standalone Web App Support -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta
-      name="apple-mobile-web-app-status-bar-style"
-      content="black-translucent"
-    />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="CloudSoul" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
@@ -41,13 +35,13 @@
             <span class="nav-icon" aria-hidden="true">💬</span>
             <span>对话</span>
           </button>
-          <button class="nav-btn" data-tab="gallery" type="button">
-            <span class="nav-icon" aria-hidden="true">🖼️</span>
-            <span>资源库</span>
-          </button>
           <button class="nav-btn" data-tab="journal" type="button">
             <span class="nav-icon" aria-hidden="true">📔</span>
             <span>手记</span>
+          </button>
+          <button class="nav-btn" data-tab="gallery" type="button">
+            <span class="nav-icon" aria-hidden="true">🖼️</span>
+            <span>资源库</span>
           </button>
           <button class="nav-btn" data-tab="status" type="button">
             <span class="nav-icon" aria-hidden="true">⚙️</span>
@@ -81,63 +75,104 @@
         </div>
 
         <div id="authWarnBanner" class="warn-tip" hidden>
-          <span>当前未设置 <code>APP_PASSWORD</code>（本地预览模式）。部署到公网前请务必用 <code>wrangler secret put APP_PASSWORD</code> 上锁。</span>
+          <span>当前未设置访问密码（本地预览模式）。部署到公网前请务必设置 APP_PASSWORD 或在桌面端启用 PWA 密码。</span>
         </div>
 
-        <!-- Tab: Chat -->
+        <!-- ============================= Tab: Chat ============================= -->
         <section class="tab-panel active" id="tab-chat">
-          <div class="chat-bar">
-            <span class="chat-model-tag" id="chatModelTag">模型未配置</span>
-            <div class="chat-bar-actions">
-              <button id="btnSaveChatMemory" class="btn-secondary btn-sm" type="button">存为手记</button>
-              <button id="btnClearChat" class="btn-secondary btn-sm" type="button">新对话</button>
+          <div class="chat-toolbar">
+            <details class="session-menu" id="chatSessionMenu">
+              <summary title="会话列表">
+                <span class="session-menu-label">会话</span>
+                <strong id="chatSessionSummary">新对话</strong>
+                <span class="caret" aria-hidden="true">▾</span>
+              </summary>
+              <div class="session-menu-body">
+                <div class="session-list" id="chatSessionList"></div>
+                <button id="btnNewSession" class="btn-secondary btn-sm btn-full" type="button">＋ 新建会话</button>
+              </div>
+            </details>
+
+            <label class="endpoint-select" id="endpointSelectWrap" hidden>
+              <span>模型</span>
+              <select id="chatEndpointSelect" aria-label="选择模型端点"></select>
+            </label>
+
+            <div class="chat-toolbar-actions">
+              <button id="btnHandoffOpen" class="btn-secondary btn-sm handoff-btn" type="button" title="跨端 / 跨对话接力">
+                <span id="handoffDot" class="handoff-dot" hidden></span>
+                <span>接力</span>
+              </button>
+              <button id="btnSummarizeMemory" class="btn-secondary btn-sm" type="button">AI 提炼手记</button>
             </div>
           </div>
-          <div class="chat-feed" id="chatFeed">
-            <div class="empty-card" id="chatWelcomeCard">
-              <div class="star-badge">✦</div>
-              <h2 id="welcomeTitle">CloudSoul 云端小屋</h2>
-              <p id="welcomeDesc">
-                正在连接云端记忆与兼容大模型接口...
-              </p>
-            </div>
+
+          <div class="handoff-auto-bar" id="handoffAutoBar" hidden></div>
+
+          <div class="chat-status-strip" id="chatStatusStrip" role="status" aria-live="polite" hidden>
+            <span class="chat-status-dot" aria-hidden="true"></span>
+            <span id="chatStatusText"></span>
           </div>
-          <form class="chat-composer" id="chatForm">
-            <textarea
-              id="chatInput"
-              rows="1"
-              placeholder="发一句话开始对话..."
-              autocomplete="off"
-            ></textarea>
-            <button type="submit" class="btn-primary" id="btnSendChat">发送</button>
+
+          <div class="handoff-notice-card" id="handoffNoticeCard" hidden></div>
+
+          <div class="chat-feed" id="chatFeed"></div>
+
+          <div class="attachment-bar" id="attachmentBar" hidden>
+            <div class="attachment-preview" id="attachmentPreview"></div>
+          </div>
+
+          <form class="chat-composer" id="chatForm" autocomplete="off">
+            <div class="composer-tools">
+              <button type="button" class="tool-btn" id="btnPickChatImage">🖼️ 选图片</button>
+              <button type="button" class="tool-btn" id="btnOpenCamera">📷 拍照</button>
+              <button type="button" class="tool-btn" id="btnPickGalleryAsset">🗂️ 资源库图片</button>
+              <label class="check-inline" id="saveAttachmentsLabel">
+                <input type="checkbox" id="chkSaveAttachments" checked />
+                <span>同时存入资源库</span>
+              </label>
+              <input id="chatImageInput" type="file" accept="image/*" hidden />
+              <input id="chatCameraInput" type="file" accept="image/*" capture="environment" hidden />
+            </div>
+            <div class="composer-row">
+              <textarea
+                id="chatInput"
+                rows="1"
+                placeholder="发一句话开始对话..."
+                autocomplete="off"
+              ></textarea>
+              <button type="submit" class="btn-primary" id="btnSendChat">发送</button>
+            </div>
           </form>
         </section>
 
-        <!-- Tab: Gallery -->
-        <section class="tab-panel" id="tab-gallery">
-          <div class="toolbar">
-            <div class="chip-row" id="galleryTagFilters"></div>
-            <span class="toolbar-meta" id="galleryCount">0 项资源</span>
-          </div>
-          <div class="gallery-grid" id="galleryGrid"></div>
-        </section>
-
-        <!-- Tab: Journal -->
+        <!-- ============================= Tab: Journal ============================= -->
         <section class="tab-panel" id="tab-journal">
           <div class="toolbar toolbar-stack">
-            <div class="chip-row" id="memoryLayerFilters">
-              <button class="chip active" data-layer="all" type="button">全部</button>
-              <button class="chip" data-layer="journal" type="button">手记</button>
-              <button class="chip" data-layer="topic" type="button">主题</button>
-              <button class="chip" data-layer="core" type="button">核心</button>
+            <div class="toolbar-row">
+              <div class="chip-row" id="memoryLayerFilters">
+                <button class="chip active" data-layer="all" type="button">全部</button>
+                <button class="chip" data-layer="core" type="button">核心</button>
+                <button class="chip" data-layer="topic" type="button">主题</button>
+                <button class="chip" data-layer="journal" type="button">手记</button>
+                <button class="chip chip-toggle" id="chipAutoMemory" type="button" aria-pressed="false">✨ 自主回忆</button>
+              </div>
+              <div class="view-toggle" role="group" aria-label="手记视图">
+                <button class="vt-btn active" id="btnMemoryViewCards" type="button">卡片</button>
+                <button class="vt-btn" id="btnMemoryViewTimeline" type="button">时间轴</button>
+              </div>
             </div>
-            <div class="search-row">
+            <div class="toolbar-row search-row">
               <input
                 id="memorySearch"
                 type="search"
                 placeholder="搜索标题、正文或标签..."
                 autocomplete="off"
               />
+              <label class="check-inline">
+                <input type="checkbox" id="chkMemoryArchived" />
+                <span>显示已归档</span>
+              </label>
               <button id="btnToggleSort" class="btn-secondary" type="button">最新优先</button>
               <button id="btnNewMemory" class="btn-primary" type="button">＋ 写手记</button>
             </div>
@@ -145,18 +180,48 @@
           <div class="memory-list" id="memoryList"></div>
         </section>
 
-        <!-- Tab: Status -->
+        <!-- ============================= Tab: Gallery ============================= -->
+        <section class="tab-panel" id="tab-gallery">
+          <div class="toolbar toolbar-stack">
+            <div class="toolbar-row">
+              <div class="view-toggle" role="group" aria-label="资源库视图">
+                <button class="vt-btn active" id="btnGalleryViewGrid" type="button">网格</button>
+                <button class="vt-btn" id="btnGalleryViewList" type="button">列表</button>
+              </div>
+              <label class="check-inline">
+                <input type="checkbox" id="chkGalleryArchived" />
+                <span>显示已归档</span>
+              </label>
+              <button id="btnUploadAsset" class="btn-primary btn-sm" type="button">＋ 上传图片</button>
+            </div>
+            <div class="toolbar-row search-row">
+              <input
+                id="gallerySearch"
+                type="search"
+                placeholder="搜索文件名、摘要或标签..."
+                autocomplete="off"
+              />
+              <span class="toolbar-meta" id="galleryCount">0 项资源</span>
+            </div>
+            <div class="chip-row" id="galleryTagFilters"></div>
+          </div>
+          <div class="gallery-grid" id="galleryGrid"></div>
+        </section>
+
+        <!-- ============================= Tab: Status ============================= -->
         <section class="tab-panel" id="tab-status">
           <div class="card-grid">
             <article class="info-card">
-              <h3>云端金库与 Worker</h3>
+              <h3>云端运行配置</h3>
               <dl class="kv-list" id="healthDetails">
                 <div><dt>服务状态</dt><dd>检测中...</dd></div>
               </dl>
               <div class="card-actions">
+                <button id="btnRefreshConfig" class="btn-secondary" type="button">刷新云端配置</button>
                 <button id="btnRefreshVault" class="btn-secondary" type="button">刷新金库</button>
                 <button id="btnLogout" class="btn-danger" type="button" hidden>锁定退出</button>
               </div>
+              <p class="error-text config-error" id="configErrorBox" hidden></p>
             </article>
 
             <article class="info-card">
@@ -168,6 +233,29 @@
               <dl class="kv-list" id="personaDetails">
                 <div><dt>状态</dt><dd>等待加载...</dd></div>
               </dl>
+              <div class="card-actions">
+                <button id="btnRequestPersonaUpdate" class="btn-secondary btn-sm" type="button">申请修改人设</button>
+                <button id="btnRequestPersonaDelete" class="btn-danger btn-sm" type="button">申请删除人设</button>
+              </div>
+            </article>
+
+            <article class="info-card">
+              <h3>已配置模型端点</h3>
+              <div class="endpoint-list" id="endpointList"></div>
+            </article>
+
+            <article class="info-card info-card-wide">
+              <h3>待桌面端确认队列</h3>
+              <div class="approval-list" id="approvalList"></div>
+            </article>
+
+            <article class="info-card">
+              <h3>接力与新对话</h3>
+              <label class="check-inline handoff-status-toggle">
+                <input type="checkbox" id="chkAutoHandoffNewChat" checked />
+                <span>新对话自动续上待接力快照</span>
+              </label>
+              <p class="form-hint">开启后，新建会话会自动带入当前「待接力」快照，并在聊天顶部显示已续上的提示。已有对话收到新的接力快照时，会先询问你是否接入。</p>
             </article>
 
             <article class="info-card">
@@ -183,12 +271,12 @@
       </main>
     </div>
 
-    <!-- Login Lock Screen Modal -->
+    <!-- ============================= Login Lock Screen ============================= -->
     <div id="loginModal" class="modal-backdrop" hidden>
       <form class="login-card" id="loginForm">
         <div class="star-badge">🔒</div>
         <h2>解锁 CloudSoul 小屋</h2>
-        <p class="subtitle">输入你设置的访问密码以读取云端人设与回忆</p>
+        <p class="subtitle">输入访问密码以读取云端人设与回忆</p>
         <input
           id="loginPassword"
           type="password"
@@ -201,7 +289,7 @@
       </form>
     </div>
 
-    <!-- Fullscreen Asset Lightbox -->
+    <!-- ============================= Asset Lightbox ============================= -->
     <div id="lightboxModal" class="modal-backdrop lightbox-backdrop" hidden>
       <div class="lightbox-card">
         <div class="lightbox-header">
@@ -215,18 +303,34 @@
           <p id="lightboxSummary"></p>
           <div class="tag-row" id="lightboxTags"></div>
           <div class="lightbox-meta" id="lightboxMeta"></div>
+          <div class="lightbox-actions" id="lightboxActions"></div>
+          <form class="lightbox-edit-form" id="lightboxEditForm" hidden>
+            <label class="form-field">
+              <span>摘要</span>
+              <textarea id="assetEditSummary" rows="2" placeholder="给这张图片写一句描述..."></textarea>
+            </label>
+            <label class="form-field">
+              <span>标签（逗号或空格分隔）</span>
+              <input id="assetEditTags" type="text" placeholder="旅行, 海边" />
+            </label>
+            <div class="composer-actions">
+              <button class="btn-secondary btn-sm" id="assetEditCancel" type="button">取消</button>
+              <button class="btn-primary btn-sm" id="assetEditSave" type="submit">保存修改</button>
+            </div>
+          </form>
         </div>
       </div>
     </div>
 
-    <!-- Memory Composer Modal -->
+    <!-- ============================= Memory Composer ============================= -->
     <div id="memoryModal" class="modal-backdrop" hidden>
       <form class="composer-card" id="memoryForm">
         <div class="lightbox-header">
-          <strong>写入云端回忆</strong>
+          <strong id="memoryModalTitle">写入云端回忆</strong>
           <button id="btnCloseMemoryModal" class="icon-close" type="button" aria-label="关闭">✕</button>
         </div>
         <div class="composer-body">
+          <input id="memEditId" type="hidden" value="" />
           <label class="form-field">
             <span>标题</span>
             <input id="memTitle" type="text" placeholder="例如：2026-12-23 22:35 平安夜前的小约定" required />
@@ -239,6 +343,10 @@
                 <option value="topic">主题 (topic)</option>
                 <option value="core">核心 (core)</option>
               </select>
+            </label>
+            <label class="form-field" id="memTopicField" hidden>
+              <span>主题名称</span>
+              <input id="memTopic" type="text" placeholder="例如：旅行计划" />
             </label>
             <label class="form-field">
               <span>心境</span>
@@ -263,6 +371,12 @@
             <span>正文</span>
             <textarea id="memContent" rows="5" placeholder="记下此刻想一起留存的瞬间..." required></textarea>
           </label>
+
+          <div class="form-field">
+            <span>关联资源库图片（可多选）</span>
+            <div class="asset-picker" id="memAssetPicker"></div>
+          </div>
+
           <p class="error-text" id="memError" hidden></p>
           <div class="composer-actions">
             <button id="btnCancelMemory" class="btn-secondary" type="button">取消</button>
@@ -270,6 +384,191 @@
           </div>
         </div>
       </form>
+    </div>
+
+    <!-- ============================= Handoff Modal (跨端 / 跨对话接力) ============================= -->
+    <div id="handoffModal" class="modal-backdrop" hidden>
+      <div class="composer-card composer-card-wide handoff-modal-card" role="dialog" aria-modal="true" aria-labelledby="handoffModalTitle">
+        <div class="lightbox-header">
+          <strong id="handoffModalTitle">跨端 / 跨对话接力</strong>
+          <button id="btnCloseHandoff" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body handoff-modal-body">
+          <section class="handoff-section handoff-current-section">
+            <div class="handoff-section-head">
+              <h3>当前接力快照</h3>
+              <span id="handoffStatusPill" class="pill handoff-status-pill" hidden></span>
+            </div>
+            <div id="handoffCurrentView" class="handoff-current-view"></div>
+            <div id="handoffCurrentActions" class="handoff-current-actions" hidden>
+              <button id="btnHandoffAccept" class="btn-primary btn-sm" type="button">接入当前对话</button>
+              <button id="btnHandoffNewChatWith" class="btn-secondary btn-sm" type="button">新开对话并续上</button>
+              <button id="btnHandoffMarkComplete" class="btn-secondary btn-sm" type="button">标记完成接力</button>
+              <button id="btnHandoffReactivate" class="btn-secondary btn-sm" type="button">重新激活为待接力</button>
+            </div>
+            <label class="check-inline handoff-auto-toggle">
+              <input id="chkHandoffAutoNewChat" type="checkbox" checked />
+              <span>新对话自动续上待接力快照</span>
+            </label>
+          </section>
+
+          <section class="handoff-section handoff-compose-section">
+            <div class="handoff-section-head">
+              <h3>发起新接力（跨端 / 跨对话）</h3>
+            </div>
+            <p class="form-hint">保存后生成一条新的「待接力」快照。同一设备可点「保存并新开对话接力」，直接在新会话中续上；其他设备 / 电脑端同步后也能看到。</p>
+            <label class="form-field">
+              <span>来源会话标题（可选，默认使用当前会话标题）</span>
+              <input id="handoffSourceTitle" type="text" maxlength="120" placeholder="例如：周三晚上 · 海边的约定" />
+            </label>
+            <div class="handoff-summary-head">
+              <span>进度摘要</span>
+              <button id="btnHandoffAiDraft" class="btn-secondary btn-xs" type="button">✨ AI 提炼当前对话</button>
+            </div>
+            <textarea id="handoffSummary" class="handoff-summary-input" rows="5" placeholder="这段时间聊了什么？进展如何？"></textarea>
+            <label class="form-field">
+              <span>下一步（每行一条，可留空）</span>
+              <textarea id="handoffNextSteps" rows="3" placeholder="整理今天的照片&#10;周末去海边"></textarea>
+            </label>
+            <p class="error-text" id="handoffError" hidden></p>
+            <p class="form-hint" id="handoffDraftHint" hidden></p>
+            <div class="composer-actions handoff-compose-actions">
+              <button id="btnCancelHandoff" class="btn-secondary" type="button">取消</button>
+              <button id="btnSubmitHandoff" class="btn-secondary" type="button">保存接力快照</button>
+              <button id="btnSubmitHandoffNewChat" class="btn-primary" type="button">保存并新开对话接力</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================= Upload Asset Modal ============================= -->
+    <div id="uploadAssetModal" class="modal-backdrop" hidden>
+      <form class="composer-card" id="uploadAssetForm">
+        <div class="lightbox-header">
+          <strong>上传图片到资源库</strong>
+          <button id="btnCloseUpload" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body">
+          <div class="upload-pick-row">
+            <button id="btnPickUploadFile" class="btn-secondary" type="button">选择图片...</button>
+            <span class="form-hint" id="uploadFileMeta">尚未选择（最大 15MB）</span>
+            <input id="uploadFileInput" type="file" accept="image/*" hidden />
+          </div>
+          <div class="upload-preview-wrap" id="uploadPreviewWrap" hidden>
+            <img id="uploadPreview" alt="待上传图片预览" />
+          </div>
+          <label class="form-field">
+            <span>文件名</span>
+            <input id="uploadFilename" type="text" placeholder="例如：海边日落.jpg" />
+          </label>
+          <label class="form-field">
+            <span>摘要</span>
+            <input id="uploadSummary" type="text" placeholder="给这张图片写一句描述..." />
+          </label>
+          <label class="form-field">
+            <span>标签（逗号或空格分隔）</span>
+            <input id="uploadTags" type="text" placeholder="旅行, 日常" />
+          </label>
+          <p class="form-hint">浏览器会先生成约 25KB 的 WebP 缩略图再上传；相同图片会自动去重。</p>
+          <p class="error-text" id="uploadError" hidden></p>
+          <div class="composer-actions">
+            <button id="btnCancelUpload" class="btn-secondary" type="button">取消</button>
+            <button id="btnSubmitUpload" class="btn-primary" type="submit">上传到资源库</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- ============================= Persona Update Request Modal ============================= -->
+    <div id="personaEditModal" class="modal-backdrop" hidden>
+      <form class="composer-card" id="personaEditForm">
+        <div class="lightbox-header">
+          <strong>申请修改人设</strong>
+          <button id="btnClosePersonaEdit" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body">
+          <p class="form-hint">手机端不会直接修改人设。提交后会进入桌面端二次确认队列，由你确认后才会生效。</p>
+          <label class="form-field">
+            <span>显示名</span>
+            <input id="peDisplayName" type="text" />
+          </label>
+          <label class="form-field">
+            <span>简介</span>
+            <textarea id="peDescription" rows="2"></textarea>
+          </label>
+          <div class="form-row-3">
+            <label class="form-field">
+              <span>关系标签</span>
+              <input id="peRelLabel" type="text" />
+            </label>
+            <label class="form-field">
+              <span>亲密度 (0-100)</span>
+              <input id="peIntimacy" type="number" min="0" max="100" step="1" />
+            </label>
+            <label class="form-field">
+              <span>心境</span>
+              <input id="peMood" type="text" />
+            </label>
+          </div>
+          <label class="form-field">
+            <span>印象</span>
+            <textarea id="peImpression" rows="2"></textarea>
+          </label>
+          <label class="form-field">
+            <span>标签（逗号或空格分隔）</span>
+            <input id="peTags" type="text" />
+          </label>
+          <label class="form-field">
+            <span>申请备注（可选）</span>
+            <input id="peReason" type="text" placeholder="为什么想这样修改？" />
+          </label>
+          <p class="error-text" id="personaEditError" hidden></p>
+          <div class="composer-actions">
+            <button id="btnCancelPersonaEdit" class="btn-secondary" type="button">取消</button>
+            <button class="btn-primary" type="submit">提交申请</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- ============================= Generic Approval Modal ============================= -->
+    <div id="approvalModal" class="modal-backdrop" hidden>
+      <form class="composer-card composer-card-sm" id="approvalForm">
+        <div class="lightbox-header">
+          <strong id="approvalTitle">申请桌面端确认</strong>
+          <button id="btnCloseApproval" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body">
+          <p id="approvalPrompt" class="form-hint"></p>
+          <label class="form-field">
+            <span>备注（可选）</span>
+            <textarea id="approvalReason" rows="3" placeholder="想对电脑端的自己说点什么..."></textarea>
+          </label>
+          <p class="error-text" id="approvalError" hidden></p>
+          <div class="composer-actions">
+            <button id="btnCancelApproval" class="btn-secondary" type="button">取消</button>
+            <button class="btn-primary" id="btnSubmitApproval" type="submit">提交申请</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- ============================= Gallery Asset Picker for Chat ============================= -->
+    <div id="assetPickerModal" class="modal-backdrop" hidden>
+      <div class="composer-card">
+        <div class="lightbox-header">
+          <strong>从资源库选择图片</strong>
+          <button id="btnCloseAssetPicker" class="icon-close" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="composer-body">
+          <p class="form-hint">选一张图片作为本次对话的附件（会压缩到 1280px 内再发送）。</p>
+          <div class="asset-picker-grid" id="assetPickerGrid"></div>
+          <div class="composer-actions">
+            <button id="btnCancelAssetPicker" class="btn-secondary" type="button">取消</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="toast" class="toast" hidden></div>

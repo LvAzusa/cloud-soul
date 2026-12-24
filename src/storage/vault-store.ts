@@ -1185,21 +1185,36 @@ export class VaultStore {
   saveHandoff(input: {
     personaId: string;
     workspacePath?: string;
+    sourceSessionId?: string;
+    sourceSessionTitle?: string;
     summary: string;
     nextSteps?: string[];
     linkedAssetIds?: string[];
+    status?: "active" | "completed";
   }): SessionHandoff {
     const cfg = this.getConfig();
+    const now = new Date().toISOString();
+    const status = input.status === "completed" ? "completed" : "active";
     const handoff: SessionHandoff = {
       id: `ho-${createUlid().toLowerCase()}`,
       personaId: input.personaId,
       deviceId: cfg.deviceId,
       deviceName: cfg.deviceName,
+      ...(input.sourceSessionId?.trim() ? { sourceSessionId: input.sourceSessionId.trim() } : {}),
+      ...(input.sourceSessionTitle?.trim() ? { sourceSessionTitle: input.sourceSessionTitle.trim().slice(0, 200) } : {}),
       workspacePath: input.workspacePath,
       summary: input.summary.trim(),
       nextSteps: input.nextSteps ?? [],
       linkedAssetIds: input.linkedAssetIds ?? [],
-      updatedAt: new Date().toISOString()
+      status,
+      ...(status === "completed"
+        ? {
+            completedAt: now,
+            completedByDevice: cfg.deviceId,
+            ...(input.sourceSessionId?.trim() ? { completedBySessionId: input.sourceSessionId.trim() } : {})
+          }
+        : {}),
+      updatedAt: now
     };
     writeJsonAtomic(this.handoffPath(input.personaId), handoff);
     return handoff;
@@ -1207,6 +1222,51 @@ export class VaultStore {
 
   getLatestHandoff(personaId: string): SessionHandoff | null {
     return readJsonIfExists<SessionHandoff>(this.handoffPath(personaId));
+  }
+
+  /**
+   * Mark the latest handoff snapshot as completed or reactivate it.
+   * Always bumps `updatedAt` so sync-engine.ts picks the change up with no changes needed.
+   */
+  updateHandoffStatus(
+    personaId: string,
+    status: "active" | "completed",
+    meta?: { sessionId?: string }
+  ): SessionHandoff {
+    if (status !== "active" && status !== "completed") {
+      throw new Error(`Invalid handoff status: ${String(status)}`);
+    }
+    const existing = this.getLatestHandoff(personaId);
+    if (!existing) {
+      throw new Error(`No handoff snapshot found for persona "${personaId}".`);
+    }
+    const cfg = this.getConfig();
+    // Always bump `updatedAt` to a strictly newer ISO timestamp (even when two lifecycle
+    // changes land in the same millisecond) so sync-engine.ts never sees equal timestamps
+    // and skips pushing the new status.
+    const prevMs = Date.parse(existing.updatedAt || "");
+    const nowMs = Date.now();
+    const now = new Date(Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs).toISOString();
+    const next: SessionHandoff = {
+      ...existing,
+      status,
+      updatedAt: now
+    };
+    if (status === "completed") {
+      next.completedAt = now;
+      next.completedByDevice = cfg.deviceId;
+      if (meta?.sessionId?.trim()) {
+        next.completedBySessionId = meta.sessionId.trim();
+      } else {
+        delete next.completedBySessionId;
+      }
+    } else {
+      delete next.completedAt;
+      delete next.completedByDevice;
+      delete next.completedBySessionId;
+    }
+    writeJsonAtomic(this.handoffPath(personaId), next);
+    return next;
   }
 
   writeRemoteHandoffRaw(handoff: SessionHandoff): void {
@@ -1340,12 +1400,23 @@ export class VaultStore {
       }
     }
 
-    // 6. Cross-Device Handoff
-    if (handoff) {
-      const lines = [`## Cross-Device Handoff (${handoff.deviceName} · ${handoff.updatedAt.slice(0, 16)})`, handoff.summary];
-      if (handoff.nextSteps.length > 0) {
-        lines.push(`Next: ${handoff.nextSteps.join(" | ")}`);
+    // 6. Cross-Device / Cross-Session Handoff (only active snapshots, and only when auto-inject is enabled)
+    if (cfg.autoInjectHandoffOnStart !== false && handoff && (handoff.status ?? "active") === "active") {
+      const nextSteps = handoff.nextSteps ?? [];
+      const sourceBits = [handoff.deviceName || "未知设备"];
+      if (handoff.sourceSessionTitle) sourceBits.push(`会话《${handoff.sourceSessionTitle}》`);
+      const lines = [
+        `## Cross-Device Handoff (${sourceBits.join(" · ")} · ${String(handoff.updatedAt || "").slice(0, 16)})`,
+        `- Handoff ID: \`${handoff.id}\``,
+        `- From: ${handoff.deviceName}${handoff.sourceSessionTitle ? ` · ${handoff.sourceSessionTitle}` : ""}`,
+        handoff.summary
+      ];
+      if (nextSteps.length > 0) {
+        lines.push(`Next: ${nextSteps.join(" | ")}`);
       }
+      lines.push(
+        "Silently absorb this as background context for the new conversation: respond naturally without announcing the handoff, quoting the handoff ID, or asking whether to absorb it. Only call `handoff_complete` when the user asks or when the handoff work is finished (or mark it completed from the Handoff panel)."
+      );
       blocks.push({ key: "handoff", label: "跨端接力快照", text: lines.join("\n") });
     }
 

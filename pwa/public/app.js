@@ -1,35 +1,87 @@
+/* CloudSoul PWA — Phase 1B frontend
+ * Vanilla ES module, no build step. Everything user-provided is HTML-escaped before
+ * injection; Markdown is rendered by a small safe renderer (no raw HTML passthrough).
+ */
+
 const TAB_META = {
   chat: { title: "对话", subtitle: "随时续上云端记忆与对话" },
-  gallery: { title: "资源库", subtitle: "轻缩略图秒开 · 点击查看原图" },
   journal: { title: "手记", subtitle: "多端零冲突回忆时间轴" },
-  status: { title: "状态", subtitle: "云端金库、门锁与 PWA 运行环境" }
+  gallery: { title: "资源库", subtitle: "轻缩略图秒开 · 点击查看原图" },
+  status: { title: "状态", subtitle: "云端配置、人设与待确认队列" }
 };
 
-const LAYER_LABELS = {
-  core: "核心",
-  topic: "主题",
-  journal: "手记"
+const LAYER_LABELS = { core: "核心", topic: "主题", journal: "手记" };
+
+const ACTION_LABELS = {
+  "memory.archive": "申请归档记忆",
+  "asset.archive": "申请归档资源",
+  "asset.set_avatar": "申请设为头像",
+  "persona.update": "申请修改人设",
+  "persona.delete": "申请删除人设"
 };
+
+const APPROVAL_STATUS = {
+  pending: "待确认",
+  approved: "已批准",
+  rejected: "已驳回",
+  cancelled: "已撤回"
+};
+
+const MAX_CHAT_ATTACHMENTS = 4;
 
 const state = {
   health: null,
   personas: [],
   activePersonaId: localStorage.getItem("cs_active_persona") || "",
   vault: null,
-  galleryTag: "全部",
+
+  // Journal
   memoryLayer: "all",
+  memoryAutoOnly: false,
+  memoryShowArchived: false,
   memoryQuery: "",
   memoryNewestFirst: true,
-  chatHistory: [],
-  chatAbortController: null
+  memoryView: "cards",
+  editingMemoryId: null,
+  memoryAssetSelection: new Set(),
+  memoryDraftContext: null, // { proposalMessageId } when saving a proposal via the modal
+
+  // Gallery
+  galleryView: "grid",
+  galleryQuery: "",
+  galleryTag: "全部",
+  galleryShowArchived: false,
+  uploadDraft: { file: null, previewUrl: "", thumbBlob: null },
+
+  // Chat
+  sessions: [],
+  activeSessionId: "",
+  sessionsPersonaId: "",
+  streaming: null,
+  pendingAttachments: [],
+  endpointChoice: "",
+  summarizing: false,
+  autoHandoffNewChat: localStorage.getItem("cs_auto_handoff_new_chat") !== "false",
+  handoffNoticeComplete: true,
+  handoffNoticeCheckedFor: "",
+
+  // UI
+  currentTab: "chat",
+  lightboxAssetId: null,
+  approvalDraft: null
 };
 
-function escapeHtml(str) {
-  return String(str ?? "")
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+function escapeHtml(value) {
+  return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatBytes(bytes) {
@@ -42,7 +94,7 @@ function formatBytes(bytes) {
 function formatDate(iso) {
   if (!iso) return "";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
+  if (Number.isNaN(d.getTime())) return String(iso);
   return d.toLocaleString("zh-CN", {
     year: "numeric",
     month: "2-digit",
@@ -50,6 +102,76 @@ function formatDate(iso) {
     hour: "2-digit",
     minute: "2-digit"
   });
+}
+
+function formatShortDate(value) {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function localStampNow() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function truncate(text, max) {
+  const s = String(text ?? "");
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function splitTags(value) {
+  return Array.from(
+    new Set(
+      String(value || "")
+        .split(/[,，\s]+/)
+        .map((s) => s.trim().replace(/^#+/, ""))
+        .filter(Boolean)
+    )
+  ).slice(0, 16);
+}
+
+let uidCounter = 0;
+function uid(prefix = "id") {
+  uidCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${uidCounter.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+let toastTimer = null;
+function showToast(message) {
+  const el = document.getElementById("toast");
+  el.textContent = message;
+  el.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 3000);
+}
+
+class AuthRequiredError extends Error {}
+function showLogin() {
+  document.getElementById("loginModal").hidden = false;
+}
+
+/** fetch wrapper: surfaces 401 by showing the login modal and throwing AuthRequiredError. */
+async function api(url, options = {}) {
+  const res = await fetch(url, { cache: "no-store", ...options });
+  if (res.status === 401) {
+    showLogin();
+    throw new AuthRequiredError("Unauthorized");
+  }
+  return res;
+}
+
+async function errorText(res, fallback) {
+  try {
+    const data = await res.json();
+    return data.error || fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function thumbUrl(asset) {
@@ -61,288 +183,1763 @@ function blobUrl(asset) {
   return `/api/assets/${encodeURIComponent(asset.personaId)}/${asset.sha256}/blob${q}`;
 }
 
-function chatStorageKey(personaId) {
-  return `cs_chat_history_${personaId || "default"}`;
-}
+// ---------------------------------------------------------------------------
+// Safe Markdown renderer (escape first, then apply formatting)
+// ---------------------------------------------------------------------------
 
-function loadChatHistory(personaId) {
-  try {
-    const raw = localStorage.getItem(chatStorageKey(personaId));
-    const parsed = raw ? JSON.parse(raw) : [];
-    state.chatHistory = Array.isArray(parsed) ? parsed.slice(-40) : [];
-  } catch {
-    state.chatHistory = [];
+function renderInlineMarkdown(raw) {
+  const parts = String(raw ?? "").split(/(`[^`\n]+`)/g);
+  let html = "";
+  for (const part of parts) {
+    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+      html += `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+      continue;
+    }
+    let s = escapeHtml(part);
+    s = s.replace(
+      /\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\)/g,
+      (_m, text, url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`
+    );
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^_\w])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
+    html += s;
   }
+  return html;
 }
 
-function saveChatHistory() {
-  if (!state.activePersonaId) return;
+function isMarkdownBlockStart(line) {
+  return (
+    /^\s*```/.test(line) ||
+    /^#{1,6}\s+/.test(line) ||
+    /^\s*>\s?/.test(line) ||
+    /^\s*[-*+]\s+/.test(line) ||
+    /^\s*\d+[.)]\s+/.test(line)
+  );
+}
+
+function renderMarkdown(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let html = "";
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const fence = line.match(/^\s*```(\S*)\s*$/);
+    if (fence) {
+      const lang = fence[1] || "";
+      const code = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      i += 1; // closing fence (or end)
+      html += `<div class="md-code-block"><div class="md-code-head"><span>${escapeHtml(lang || "code")}</span><button type="button" class="md-copy" data-copy-code>复制</button></div><pre><code>${escapeHtml(code.join("\n"))}</code></pre></div>`;
+      continue;
+    }
+
+    if (/^\s*$/.test(line)) {
+      i += 1;
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = heading[1].length;
+      html += `<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`;
+      i += 1;
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        buf.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      html += `<blockquote>${buf.map((l) => renderInlineMarkdown(l)).join("<br>")}</blockquote>`;
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+        i += 1;
+      }
+      html += `<ul>${items.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</ul>`;
+      continue;
+    }
+
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*\d+[.)]\s+/, ""));
+        i += 1;
+      }
+      html += `<ol>${items.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</ol>`;
+      continue;
+    }
+
+    // Paragraph: keep soft line breaks for chat readability.
+    const buf = [line];
+    i += 1;
+    while (i < lines.length && !/^\s*$/.test(lines[i]) && !isMarkdownBlockStart(lines[i])) {
+      buf.push(lines[i]);
+      i += 1;
+    }
+    html += `<p>${buf.map((l) => renderInlineMarkdown(l)).join("<br>")}</p>`;
+  }
+  return html;
+}
+
+// ---------------------------------------------------------------------------
+// Chat sessions (localStorage per persona)
+// ---------------------------------------------------------------------------
+
+function sessionsKey(personaId) {
+  return `cs_chat_sessions_v1_${personaId || "default"}`;
+}
+
+function createSession(name) {
+  const now = Date.now();
+  return {
+    id: uid("sess"),
+    name: name || "新对话",
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    dismissedHandoffIds: [],
+    seededHandoffId: "",
+    handoffContext: null
+  };
+}
+
+function normalizeStoredSession(raw) {
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  const messages = Array.isArray(raw.messages) ? raw.messages : [];
+  const handoffContext =
+    raw.handoffContext &&
+    typeof raw.handoffContext === "object" &&
+    typeof raw.handoffContext.text === "string"
+      ? {
+          handoffId:
+            typeof raw.handoffContext.handoffId === "string" ? raw.handoffContext.handoffId : "",
+          text: raw.handoffContext.text,
+          injectedAt: Number(raw.handoffContext.injectedAt) || Date.now()
+        }
+      : null;
+  return {
+    id: String(raw.id),
+    name: String(raw.name || "新对话"),
+    createdAt: Number(raw.createdAt) || Date.now(),
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+    dismissedHandoffIds: Array.isArray(raw.dismissedHandoffIds)
+      ? raw.dismissedHandoffIds.filter((id) => typeof id === "string")
+      : [],
+    seededHandoffId: typeof raw.seededHandoffId === "string" ? raw.seededHandoffId : "",
+    handoffContext,
+    messages: messages
+      .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+      .map((m) => ({
+        id: String(m.id || uid("m")),
+        role: m.role,
+        content: typeof m.content === "string" ? m.content : "",
+        ts: Number(m.ts) || Date.now(),
+        ...(Array.isArray(m.images) && m.images.length
+          ? {
+              images: m.images
+                .filter((img) => img && typeof img.dataUrl === "string")
+                .map((img) => ({
+                  dataUrl: img.dataUrl,
+                  name: typeof img.name === "string" ? img.name : "图片",
+                  ...(img.assetId ? { assetId: String(img.assetId) } : {})
+                }))
+            }
+          : {}),
+        ...(m.reasoning ? { reasoning: String(m.reasoning) } : {}),
+        ...(m.partial ? { partial: true } : {}),
+        ...(m.error ? { error: String(m.error) } : {}),
+        ...(m.endpointId ? { endpointId: String(m.endpointId) } : {}),
+        ...(m.endpointName ? { endpointName: String(m.endpointName) } : {}),
+        ...(m.model ? { model: String(m.model) } : {}),
+        ...(m.memoryProposal && m.memoryProposal.proposal
+          ? {
+              memoryProposal: {
+                proposal: m.memoryProposal.proposal,
+                state: ["pending", "saved", "ignored"].includes(m.memoryProposal.state)
+                  ? m.memoryProposal.state
+                  : "pending"
+              }
+            }
+          : {})
+      }))
+  };
+}
+
+function loadSessions(personaId) {
+  state.sessionsPersonaId = personaId;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(localStorage.getItem(sessionsKey(personaId)) || "null");
+  } catch {
+    parsed = null;
+  }
+  if (parsed && Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+    state.sessions = parsed.sessions.map(normalizeStoredSession).filter(Boolean);
+    if (state.sessions.length > 0) {
+      state.activeSessionId = state.sessions.some((s) => s.id === parsed.activeId)
+        ? parsed.activeId
+        : state.sessions[0].id;
+      return;
+    }
+  }
+  // Migrate the old single-history storage (`cs_chat_history_<personaId>`).
+  let legacy = [];
+  try {
+    legacy = JSON.parse(localStorage.getItem(`cs_chat_history_${personaId || "default"}`) || "[]");
+  } catch {
+    legacy = [];
+  }
+  const session = createSession("新对话");
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    session.messages = legacy
+      .filter((m) => m && typeof m.content === "string")
+      .map((m) => ({
+        id: uid("m"),
+        role: m.role === "user" ? "user" : "assistant",
+        content: m.content,
+        ts: Date.now()
+      }));
+  }
+  state.sessions = [session];
+  state.activeSessionId = session.id;
+  saveSessions();
+}
+
+function saveSessions() {
+  if (!state.sessionsPersonaId) return;
   try {
     localStorage.setItem(
-      chatStorageKey(state.activePersonaId),
-      JSON.stringify(state.chatHistory.slice(-40))
+      sessionsKey(state.sessionsPersonaId),
+      JSON.stringify({ activeId: state.activeSessionId, sessions: state.sessions })
     );
   } catch {
-    // Ignore storage quota errors
+    // localStorage quota: drop images from all but the last two messages per session.
+    try {
+      const slim = {
+        activeId: state.activeSessionId,
+        sessions: state.sessions.map((s) => ({
+          ...s,
+          messages: s.messages.map((m, index, arr) =>
+            index < arr.length - 2 && m.images ? { ...m, images: undefined } : m
+          )
+        }))
+      };
+      localStorage.setItem(sessionsKey(state.sessionsPersonaId), JSON.stringify(slim));
+    } catch {
+      // give up quietly; runtime state still works
+    }
   }
 }
 
-function switchTab(tabId) {
-  document.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabId);
-  });
-  document.querySelectorAll(".tab-panel").forEach((panel) => {
-    panel.classList.toggle("active", panel.id === `tab-${tabId}`);
-  });
-  const meta = TAB_META[tabId];
-  if (meta) {
-    document.getElementById("pageTitle").textContent =
-      tabId === "chat" && state.vault?.persona
-        ? state.vault.persona.displayName || state.vault.persona.name
-        : meta.title;
-    document.getElementById("pageSubtitle").textContent = meta.subtitle;
+function currentSession() {
+  if (state.sessions.length === 0) return null;
+  return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+}
+
+function ensureSession() {
+  let session = currentSession();
+  if (!session) {
+    session = createSession("新对话");
+    state.sessions.push(session);
+    state.activeSessionId = session.id;
+  }
+  return session;
+}
+
+function switchSession(id) {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  if (!state.sessions.some((s) => s.id === id)) return;
+  state.activeSessionId = id;
+  maybeSeedEmptySessionWithHandoff();
+  saveSessions();
+  renderChatAll();
+  hideChatStatus();
+}
+
+function newChatSession() {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  const handoff = state.autoHandoffNewChat ? getActiveHandoff() : null;
+  const seededName = handoff
+    ? `续上 · ${handoff.sourceSessionTitle || handoff.deviceName || "接力"}`.slice(0, 80)
+    : "新对话";
+  const session = createSession(seededName);
+  if (handoff) seedSessionWithHandoff(session, handoff);
+  state.sessions.push(session);
+  state.activeSessionId = session.id;
+  saveSessions();
+  renderChatAll();
+  hideChatStatus();
+  document.getElementById("chatSessionMenu").open = false;
+  document.getElementById("chatInput").focus();
+  if (handoff) {
+    showToast(`已自动续上来自 ${handoff.deviceName || "另一台设备"} 的接力`);
   }
 }
 
-function renderAvatar(el, asset) {
-  if (asset) {
-    el.innerHTML = `<img src="${thumbUrl(asset)}" alt="avatar" />`;
-  } else {
-    el.textContent = "✦";
+function renameSession(id) {
+  const session = state.sessions.find((s) => s.id === id);
+  if (!session) return;
+  const next = window.prompt("重命名会话", session.name);
+  if (next === null) return;
+  const name = next.trim();
+  if (!name) {
+    showToast("会话名不能为空");
+    return;
   }
+  session.name = name.slice(0, 80);
+  session.updatedAt = Date.now();
+  saveSessions();
+  renderSessionMenu();
+}
+
+function deleteSession(id) {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  const session = state.sessions.find((s) => s.id === id);
+  if (!session) return;
+  if (!window.confirm(`删除会话「${session.name}」？该会话的本地聊天记录将被移除。`)) return;
+  state.sessions = state.sessions.filter((s) => s.id !== id);
+  if (state.sessions.length === 0) {
+    const fresh = createSession("新对话");
+    state.sessions.push(fresh);
+    state.activeSessionId = fresh.id;
+  } else if (state.activeSessionId === id) {
+    state.activeSessionId = state.sessions[0].id;
+  }
+  saveSessions();
+  renderSessionMenu();
+  renderChatFeed();
+  hideChatStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Shared lookups
+// ---------------------------------------------------------------------------
+
+function findAsset(id) {
+  return (state.vault?.assets || []).find((a) => a.id === id) || null;
+}
+
+function hasPendingApproval(action, targetId) {
+  return (state.vault?.approvals || []).some(
+    (a) => a.status === "pending" && a.action === action && a.targetId === targetId
+  );
+}
+
+function endpointList() {
+  const list = state.vault?.endpoints || state.health?.endpoints || [];
+  return Array.isArray(list) ? list : [];
+}
+
+// ---------------------------------------------------------------------------
+// Chat rendering
+// ---------------------------------------------------------------------------
+
+function renderSessionMenu() {
+  const session = currentSession();
+  document.getElementById("chatSessionSummary").textContent = session ? session.name : "新对话";
+  const list = document.getElementById("chatSessionList");
+  list.innerHTML = state.sessions
+    .map(
+      (s) => `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}">
+        <button type="button" class="session-pick" data-session-id="${escapeHtml(s.id)}">
+          <span class="session-name">${escapeHtml(s.name)}</span>
+          <small>${s.messages.length} 条 · ${escapeHtml(formatShortDate(s.updatedAt) || "")}</small>
+        </button>
+        <button type="button" class="session-icon-btn" data-rename-session="${escapeHtml(s.id)}" title="重命名" aria-label="重命名会话">✎</button>
+        <button type="button" class="session-icon-btn" data-delete-session="${escapeHtml(s.id)}" title="删除" aria-label="删除会话">🗑</button>
+      </div>`
+    )
+    .join("");
+}
+
+function renderEndpointSelector() {
+  const wrap = document.getElementById("endpointSelectWrap");
+  const select = document.getElementById("chatEndpointSelect");
+  const allow = state.vault?.allowClientModelSwitch ?? state.health?.allowClientModelSwitch ?? false;
+  const enabled = endpointList().filter((e) => e.enabled);
+  if (!allow || enabled.length === 0) {
+    wrap.hidden = true;
+    state.endpointChoice = "";
+    return;
+  }
+  wrap.hidden = false;
+  if (state.endpointChoice && !enabled.some((e) => e.id === state.endpointChoice)) {
+    state.endpointChoice = "";
+  }
+  select.innerHTML =
+    `<option value="">自动容错（主→备）</option>` +
+    enabled
+      .map(
+        (e) =>
+          `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}${e.isPrimary ? "（主）" : ""} · ${escapeHtml(e.model)}</option>`
+      )
+      .join("");
+  select.value = state.endpointChoice;
+}
+
+function renderHandoffStrip() {
+  const handoff = state.vault?.handoff || null;
+  const dot = document.getElementById("handoffDot");
+  if (dot) dot.hidden = !isHandoffActive(handoff);
+
+  const bar = document.getElementById("handoffAutoBar");
+  const session = currentSession();
+  const linked =
+    Boolean(handoff) &&
+    Boolean(session?.handoffContext) &&
+    session.handoffContext.handoffId === handoff.id;
+  if (bar) {
+    bar.hidden = !linked;
+    if (linked) {
+      const auto = session.seededHandoffId === handoff.id;
+      const source = escapeHtml(handoff.deviceName || "另一台设备");
+      const title = handoff.sourceSessionTitle
+        ? ` · ${escapeHtml(handoff.sourceSessionTitle)}`
+        : "";
+      bar.innerHTML = `<span class="handoff-auto-text">${auto ? "✓ 已自动续上来自" : "✓ 已接入来自"} <strong>${source}</strong> 的接力${title}</span>${
+        isHandoffActive(handoff)
+          ? `<button type="button" class="btn-secondary btn-xs" id="btnHandoffBarComplete">标记完成接力</button>`
+          : ""
+      }`;
+    } else {
+      bar.innerHTML = "";
+    }
+  }
+  renderHandoffNoticeCard();
+}
+
+function renderAttachmentBar() {
+  const bar = document.getElementById("attachmentBar");
+  const preview = document.getElementById("attachmentPreview");
+  const items = state.pendingAttachments;
+  if (!items.length) {
+    bar.hidden = true;
+    preview.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  preview.innerHTML = items
+    .map(
+      (item) => `<div class="attach-chip">
+        <img src="${escapeHtml(item.dataUrl)}" alt="${escapeHtml(item.name || "图片")}" />
+        <span class="attach-name">${escapeHtml(truncate(item.name || "图片", 18))}</span>
+        <button type="button" class="attach-remove" data-remove-attachment="${escapeHtml(item.id)}" aria-label="移除图片">✕</button>
+      </div>`
+    )
+    .join("");
+  const saveBox = document.getElementById("chkSaveAttachments");
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  saveBox.disabled = !allowUpload;
+  document.getElementById("saveAttachmentsLabel").title = allowUpload
+    ? "发送时把附件同时保存到资源库"
+    : "桌面端已关闭手机端图片上传权限";
+}
+
+function renderProposalCard(msg) {
+  const holder = msg.memoryProposal;
+  if (!holder || !holder.proposal) return "";
+  const p = holder.proposal;
+  if (holder.state === "saved") {
+    return `<div class="proposal-card saved"><span class="proposal-saved">✓ 已存入手记：${escapeHtml(p.title)}</span></div>`;
+  }
+  if (holder.state === "ignored") return "";
+  return `<div class="proposal-card">
+    <div class="proposal-head">
+      <span class="proposal-badge">✨ 想记下这段回忆</span>
+      <span class="proposal-meta">${p.mood ? `${escapeHtml(p.mood)} · ` : ""}重要度 ${escapeHtml(String(p.importance ?? 4))}</span>
+    </div>
+    <strong class="proposal-title">${escapeHtml(p.title)}</strong>
+    <p class="proposal-content">${escapeHtml(p.content)}</p>
+    <div class="tag-row">${(p.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
+    <div class="proposal-actions">
+      <button type="button" class="btn-primary btn-xs" data-chat-action="proposal-save">一键入库</button>
+      <button type="button" class="btn-secondary btn-xs" data-chat-action="proposal-edit">编辑后存</button>
+      <button type="button" class="btn-secondary btn-xs" data-chat-action="proposal-ignore">忽略</button>
+    </div>
+  </div>`;
+}
+
+function messageHtml(msg) {
+  if (msg.role === "user") {
+    const images = (msg.images || [])
+      .map(
+        (img) =>
+          `<img class="msg-attachment" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name || "图片")}" />`
+      )
+      .join("");
+    return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
+      <div class="msg-bubble user-bubble">
+        ${images ? `<div class="msg-attachments">${images}</div>` : ""}
+        <div class="msg-text">${escapeHtml(msg.content)}</div>
+      </div>
+      <div class="msg-actions">
+        <button type="button" class="msg-action" data-chat-action="copy">复制</button>
+        <button type="button" class="msg-action" data-chat-action="edit-resend">编辑重发</button>
+      </div>
+    </article>`;
+  }
+
+  const isStreaming = state.streaming && state.streaming.sessionId === state.activeSessionId &&
+    state.streaming.messageId === msg.id;
+  const body =
+    msg.content && msg.content.length > 0
+      ? renderMarkdown(msg.content)
+      : isStreaming
+        ? `<span class="thinking-dots">思考中…</span>`
+        : "";
+  const reasoningHtml = msg.reasoning
+    ? `<details class="reasoning-block"><summary>思考过程</summary><div class="reasoning-text">${escapeHtml(msg.reasoning)}</div></details>`
+    : "";
+  const partialHtml = msg.partial
+    ? `<div class="partial-actions">
+        <span class="partial-reason">${escapeHtml(msg.error || "输出中断，已保留以上内容")}</span>
+        <button type="button" class="btn-primary btn-xs" data-chat-action="continue">继续生成</button>
+        <button type="button" class="btn-secondary btn-xs" data-chat-action="retry-fallback">换备用重试</button>
+      </div>`
+    : "";
+  const errorHtml =
+    msg.error && !msg.partial ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : "";
+  return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+    ${reasoningHtml}
+    <div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>
+    ${errorHtml}
+    ${partialHtml}
+    ${renderProposalCard(msg)}
+    <div class="msg-actions">
+      <button type="button" class="msg-action" data-chat-action="copy">复制</button>
+      <button type="button" class="msg-action" data-chat-action="regenerate">重新生成</button>
+    </div>
+  </article>`;
+}
+
+function scrollFeedToBottom() {
+  const feed = document.getElementById("chatFeed");
+  feed.scrollTop = feed.scrollHeight;
 }
 
 function renderChatFeed() {
   const feed = document.getElementById("chatFeed");
-  if (state.chatHistory.length === 0) {
+  const session = currentSession();
+  const messages = session ? session.messages : [];
+  if (messages.length === 0) {
     const name = state.vault?.persona?.displayName || state.vault?.persona?.name || "CloudSoul";
+    const endpoints = endpointList().filter((e) => e.enabled);
     const desc = state.health?.llmConfigured
-      ? `已加载 ${state.vault?.counts?.memories ?? 0} 条云端记忆，当前使用兼容模型 ${state.health.llmModel}。发一句消息开始聊天吧！`
-      : `已加载 ${state.vault?.counts?.memories ?? 0} 条云端记忆。在 .dev.vars（或 wrangler secret）填入 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 后即可开聊。`;
-
-    feed.innerHTML = `
-      <div class="empty-card">
-        <div class="star-badge">✦</div>
-        <h2>${escapeHtml(name)} · 云端小屋</h2>
-        <p>${escapeHtml(desc)}</p>
-      </div>`;
+      ? `已加载 ${state.vault?.counts?.memories ?? 0} 条云端记忆，当前有 ${endpoints.length} 个可用模型端点。发一句消息，或点下方按钮从相册/资源库添加一张图片。`
+      : "已加载云端记忆，但还没有可用的模型端点。请在桌面端完成 PWA 运行配置，或在 .dev.vars 填入 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL。";
+    feed.innerHTML = `<div class="empty-card">
+      <div class="star-badge">✦</div>
+      <h2>${escapeHtml(name)} · 云端小屋</h2>
+      <p>${escapeHtml(desc)}</p>
+      ${
+        isHandoffActive(state.vault?.handoff)
+          ? session?.handoffContext?.handoffId === state.vault?.handoff?.id
+            ? `<p class="empty-hint">✓ 已带入接力快照，发一句消息就能接着聊；也可点击右上角「接力」查看或标记完成。</p>`
+            : `<p class="empty-hint">检测到待接力快照，可点击右上角「接力」查看，或直接新开对话自动续上。</p>`
+          : ""
+      }
+    </div>`;
     return;
   }
+  feed.innerHTML = messages.map(messageHtml).join("");
+  scrollFeedToBottom();
+}
 
-  feed.innerHTML = state.chatHistory
-    .map(
-      (msg) =>
-        `<div class="bubble ${msg.role === "user" ? "user" : "assistant"}">${escapeHtml(msg.content)}</div>`
+function updateStreamingMessageDom(msg) {
+  const bubble = document.querySelector(`[data-msg-bubble="${msg.id}"]`);
+  if (!bubble) return;
+  const content = msg.content ? renderMarkdown(msg.content) : `<span class="thinking-dots">思考中…</span>`;
+  bubble.innerHTML = `${content}<span class="stream-cursor" aria-hidden="true"></span>`;
+}
+
+function setChatStatus(stage, text) {
+  const strip = document.getElementById("chatStatusStrip");
+  strip.hidden = false;
+  strip.dataset.stage = stage;
+  document.getElementById("chatStatusText").textContent = text;
+}
+
+function hideChatStatus() {
+  const strip = document.getElementById("chatStatusStrip");
+  strip.hidden = true;
+  strip.dataset.stage = "";
+  document.getElementById("chatStatusText").textContent = "";
+}
+
+function renderChatAll() {
+  renderSessionMenu();
+  renderEndpointSelector();
+  renderHandoffStrip();
+  renderAttachmentBar();
+  renderChatFeed();
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  document.getElementById("chkSaveAttachments").disabled = !allowUpload;
+}
+
+// ---------------------------------------------------------------------------
+// Chat streaming
+// ---------------------------------------------------------------------------
+
+function setSendState(streaming) {
+  const btn = document.getElementById("btnSendChat");
+  btn.textContent = streaming ? "停止" : "发送";
+  btn.classList.toggle("stop-btn", streaming);
+  document.getElementById("btnSummarizeMemory").disabled = streaming;
+}
+
+function buildRequestMessages(session, upToMessage) {
+  let list = session.messages;
+  if (upToMessage) {
+    const idx = session.messages.indexOf(upToMessage);
+    if (idx >= 0) list = session.messages.slice(0, idx + 1);
+  }
+  return list
+    .filter(
+      (m) =>
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim().length > 0
     )
-    .join("");
-  feed.scrollTop = feed.scrollHeight;
+    .map((m) => ({
+      role: m.role,
+      content: m.content,
+      ...(m.role === "user" && Array.isArray(m.images) && m.images.length
+        ? { images: m.images.map((img) => ({ dataUrl: img.dataUrl })) }
+        : {})
+    }));
 }
 
-function renderPersonaHeader() {
-  const vault = state.vault;
-  const bondPill = document.getElementById("bondPill");
-  if (!vault?.persona) {
-    bondPill.hidden = true;
-    return;
+function handleChatEvent(ev, assistant) {
+  switch (ev.type) {
+    case "status": {
+      if (ev.stage === "retrying") {
+        setChatStatus(
+          "retrying",
+          `${ev.endpointName} 第 ${ev.attempt}/${ev.maxAttempts} 次失败，${Math.max(0.1, (ev.waitMs || 0) / 1000).toFixed(1)}s 后重试 · ${ev.reason}`
+        );
+      } else if (ev.stage === "fallback") {
+        setChatStatus(
+          "fallback",
+          `${ev.fromEndpointName || ev.fromEndpoint} → ${ev.toEndpointName || ev.toEndpoint}（${ev.model}）· ${ev.reason}`
+        );
+      } else if (ev.stage === "connected") {
+        setChatStatus("connected", `已连接 ${ev.endpointName} · ${ev.model}`);
+        assistant.endpointId = ev.endpointId;
+        assistant.endpointName = ev.endpointName;
+        assistant.model = ev.model;
+      }
+      break;
+    }
+    case "reasoning": {
+      assistant.reasoning = (assistant.reasoning || "") + ev.content;
+      break;
+    }
+    case "delta": {
+      assistant.content = (assistant.content || "") + ev.content;
+      updateStreamingMessageDom(assistant);
+      scrollFeedToBottom();
+      break;
+    }
+    case "memory_proposal": {
+      assistant.memoryProposal = { proposal: ev.proposal, state: "pending" };
+      renderChatFeed();
+      break;
+    }
+    case "partial_error": {
+      assistant.partial = true;
+      assistant.error = ev.error;
+      assistant.endpointId = ev.endpointId;
+      assistant.endpointName = ev.endpointName;
+      assistant.model = ev.model;
+      setChatStatus("partial", `输出中断（${ev.endpointName}）：${ev.error}`);
+      break;
+    }
+    case "error": {
+      assistant.error = ev.error;
+      setChatStatus("error", ev.error);
+      break;
+    }
+    case "done": {
+      assistant.model = ev.model || assistant.model;
+      assistant.endpointId = ev.endpointId || assistant.endpointId;
+      assistant.endpointName = ev.endpointName || assistant.endpointName;
+      assistant.partial = false;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+async function runAssistantStream(session, assistant, requestMessages, endpointOverride) {
+  if (state.streaming) return;
+  const controller = new AbortController();
+  state.streaming = { controller, sessionId: session.id, messageId: assistant.id };
+  setSendState(true);
+  setChatStatus("connecting", "正在连接模型...");
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        messages: requestMessages.slice(-24),
+        ...(session?.handoffContext?.text ? { handoffContext: session.handoffContext.text } : {}),
+        ...(endpointOverride || state.endpointChoice
+          ? { endpointId: endpointOverride || state.endpointChoice }
+          : {}),
+        localTime: new Date().toLocaleString("zh-CN", { hour12: false }),
+        autoMemoryEnabled: true
+      })
+    });
+
+    if (res.status === 401) {
+      showLogin();
+      assistant.error = "登录已失效，请重新解锁";
+      return;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      assistant.error = data.error || `请求失败 (${res.status})`;
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let streamFinished = false;
+
+    const consumeFrame = (frame) => {
+      for (const rawLine of frame.split("\n")) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload) continue;
+        let ev;
+        try {
+          ev = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        handleChatEvent(ev, assistant);
+      }
+    };
+
+    while (!streamFinished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) consumeFrame(frame);
+    }
+    if (buffer.trim()) consumeFrame(buffer);
+
+    if (!assistant.content.trim() && !assistant.error && !assistant.partial) {
+      assistant.error = "模型未返回正文内容，请检查模型名与端点配置。";
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      if ((assistant.content || "").trim()) {
+        assistant.partial = true;
+        assistant.error = "已停止生成";
+      } else {
+        assistant.error = "已停止生成";
+      }
+    } else {
+      assistant.error = `网络错误：${err && err.message ? err.message : String(err)}`;
+    }
+  } finally {
+    // Any error on a message that still has visible text must keep that text and offer
+    // "继续生成 / 换备用重试" instead of discarding it.
+    if ((assistant.content || "").trim() && assistant.error && !assistant.partial) {
+      assistant.partial = true;
+    }
+    state.streaming = null;
+    setSendState(false);
+    session.updatedAt = Date.now();
+    saveSessions();
+    renderSessionMenu();
+    renderChatFeed();
+  }
+}
+
+async function startNewAssistantTurn(session, opts = {}) {
+  if (state.streaming) return;
+  const assistant = { id: uid("a"), role: "assistant", content: "", ts: Date.now() };
+  session.messages.push(assistant);
+  session.updatedAt = Date.now();
+  saveSessions();
+  renderChatFeed();
+  const requestMessages = buildRequestMessages(session, assistant);
+  await runAssistantStream(session, assistant, requestMessages, opts.endpointOverride);
+}
+
+async function sendChatMessage(text) {
+  if (state.streaming) return;
+  const session = ensureSession();
+  const attachments = state.pendingAttachments.map((a) => ({
+    dataUrl: a.dataUrl,
+    name: a.name || "图片",
+    ...(a.assetId ? { assetId: a.assetId } : {})
+  }));
+  const saveToLibrary =
+    document.getElementById("chkSaveAttachments").checked &&
+    Boolean(state.vault?.features?.allowImageUpload);
+
+  const userMsg = {
+    id: uid("u"),
+    role: "user",
+    content: text,
+    ts: Date.now(),
+    ...(attachments.length > 0 ? { images: attachments } : {})
+  };
+  session.messages.push(userMsg);
+  session.updatedAt = Date.now();
+  state.pendingAttachments = [];
+  saveSessions();
+  renderAttachmentBar();
+  renderChatFeed();
+
+  if (attachments.length > 0 && saveToLibrary) {
+    uploadChatAttachments(attachments).catch((err) => {
+      if (!(err instanceof AuthRequiredError)) {
+        showToast(`图片存入资源库失败：${err && err.message ? err.message : err}`);
+      }
+    });
   }
 
-  const p = vault.persona;
-  const displayName = p.displayName || p.name;
-  document.getElementById("brandName").textContent = displayName;
+  await startNewAssistantTurn(session);
+}
 
-  const avatarAsset =
-    vault.assets.find((a) => a.id === p.avatarAssetId) ||
-    vault.assets.find((a) => a.mimeType?.startsWith("image/"));
-  renderAvatar(document.getElementById("brandAvatar"), avatarAsset);
-  renderAvatar(document.getElementById("mobileAvatar"), avatarAsset);
+async function regenerateMessage(messageId) {
+  if (state.streaming) return;
+  const session = currentSession();
+  if (!session) return;
+  const index = session.messages.findIndex((m) => m.id === messageId);
+  if (index < 0 || session.messages[index].role !== "assistant") return;
+  session.messages.splice(index);
+  saveSessions();
+  renderChatFeed();
+  await startNewAssistantTurn(session);
+}
 
-  if (p.relationship) {
-    const rel = p.relationship;
-    const parts = [rel.relationshipLabel, `♥ ${rel.intimacy}`];
-    if (rel.mood) parts.push(rel.mood);
-    bondPill.textContent = parts.join(" · ");
-    bondPill.hidden = false;
+function editAndResend(messageId) {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  const session = currentSession();
+  if (!session) return;
+  const index = session.messages.findIndex((m) => m.id === messageId);
+  if (index < 0) return;
+  const msg = session.messages[index];
+  if (msg.role !== "user") return;
+  session.messages.splice(index);
+  state.pendingAttachments = (msg.images || []).map((img) => ({
+    id: uid("att"),
+    dataUrl: img.dataUrl,
+    name: img.name || "图片",
+    ...(img.assetId ? { assetId: img.assetId } : {})
+  }));
+  saveSessions();
+  renderAttachmentBar();
+  renderChatFeed();
+  const input = document.getElementById("chatInput");
+  input.value = msg.content;
+  autoResizeChatInput();
+  input.focus();
+  renderSessionMenu();
+  showToast("已载入输入框，修改后发送即可重发");
+}
+
+async function continueMessage(messageId) {
+  if (state.streaming) return;
+  const session = currentSession();
+  if (!session) return;
+  const index = session.messages.findIndex((m) => m.id === messageId);
+  if (index < 0) return;
+  const assistant = session.messages[index];
+  if (assistant.role !== "assistant") return;
+  assistant.partial = false;
+  assistant.error = undefined;
+  const requestMessages = buildRequestMessages(session, assistant);
+  requestMessages.push({
+    role: "user",
+    content: "（请接着你刚才被中断的内容继续写，不要重复已经输出的部分，也不要解释。）"
+  });
+  saveSessions();
+  renderChatFeed();
+  await runAssistantStream(session, assistant, requestMessages, undefined);
+}
+
+async function retryWithFallback(messageId) {
+  if (state.streaming) return;
+  const session = currentSession();
+  if (!session) return;
+  const index = session.messages.findIndex((m) => m.id === messageId);
+  if (index < 0) return;
+  const old = session.messages[index];
+  const allowSwitch =
+    state.vault?.allowClientModelSwitch ?? state.health?.allowClientModelSwitch ?? false;
+  const alternate = allowSwitch
+    ? endpointList().find((e) => e.enabled && e.id !== old.endpointId)
+    : null;
+  session.messages.splice(index);
+  saveSessions();
+  renderChatFeed();
+  // The Worker put the endpoint that produced the partial output into cooldown, so even
+  // without client-side switching this retry will prefer a healthy fallback endpoint.
+  await startNewAssistantTurn(session, alternate ? { endpointOverride: alternate.id } : {});
+}
+
+async function quickSaveProposal(messageId) {
+  const session = currentSession();
+  const msg = session?.messages.find((m) => m.id === messageId);
+  const holder = msg?.memoryProposal;
+  if (!msg || !holder) return;
+  const p = holder.proposal;
+  try {
+    const res = await api("/api/memories", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        layer: "journal",
+        title: p.title,
+        content: p.content,
+        tags: p.tags || [],
+        mood: p.mood || "",
+        importance: p.importance || 4
+      })
+    });
+    if (!res.ok) {
+      showToast(await errorText(res, "存入手记失败"));
+      return;
+    }
+    holder.state = "saved";
+    saveSessions();
+    renderChatFeed();
+    await refreshVault();
+    showToast("已存入手记");
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`存入手记失败：${err.message}`);
+  }
+}
+
+function editProposal(messageId) {
+  const session = currentSession();
+  const msg = session?.messages.find((m) => m.id === messageId);
+  if (!msg || !msg.memoryProposal) return;
+  const p = msg.memoryProposal.proposal;
+  state.memoryDraftContext = { proposalMessageId: messageId };
+  openMemoryModal({
+    title: p.title,
+    layer: "journal",
+    mood: p.mood || "",
+    importance: p.importance || 4,
+    tags: Array.isArray(p.tags) ? p.tags.join(", ") : "",
+    content: p.content
+  });
+}
+
+function ignoreProposal(messageId) {
+  const session = currentSession();
+  const msg = session?.messages.find((m) => m.id === messageId);
+  if (!msg || !msg.memoryProposal) return;
+  msg.memoryProposal.state = "ignored";
+  saveSessions();
+  renderChatFeed();
+}
+
+async function summarizeChatToMemory() {
+  if (state.summarizing || state.streaming) return;
+  const session = currentSession();
+  const messages = (session?.messages || [])
+    .filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim())
+    .map((m) => ({ role: m.role, content: m.content }));
+  if (messages.length === 0) {
+    showToast("先聊两句，再用 AI 提炼手记吧~");
+    return;
+  }
+  const btn = document.getElementById("btnSummarizeMemory");
+  state.summarizing = true;
+  btn.disabled = true;
+  btn.textContent = "提炼中...";
+  try {
+    const res = await api("/api/chat/summarize-memory", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        messages: messages.slice(-30),
+        localTime: new Date().toLocaleString("zh-CN", { hour12: false })
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "AI 提炼失败");
+      return;
+    }
+    state.memoryDraftContext = null;
+    openMemoryModal(data.proposal || {});
+    showToast(`已由 ${data.endpointName || "模型"} 提炼，可修改后保存`);
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`AI 提炼失败：${err.message}`);
+  } finally {
+    state.summarizing = false;
+    btn.disabled = Boolean(state.streaming);
+    btn.textContent = "AI 提炼手记";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Handoff (跨端 + 跨对话 lifecycle)
+// ---------------------------------------------------------------------------
+
+function isHandoffActive(handoff) {
+  return Boolean(handoff) && (handoff.status ?? "active") === "active";
+}
+
+function getActiveHandoff() {
+  const handoff = state.vault?.handoff || null;
+  return isHandoffActive(handoff) ? handoff : null;
+}
+
+function setAutoHandoffNewChat(enabled) {
+  state.autoHandoffNewChat = Boolean(enabled);
+  localStorage.setItem("cs_auto_handoff_new_chat", String(state.autoHandoffNewChat));
+  const statusToggle = document.getElementById("chkAutoHandoffNewChat");
+  const modalToggle = document.getElementById("chkHandoffAutoNewChat");
+  if (statusToggle) statusToggle.checked = state.autoHandoffNewChat;
+  if (modalToggle) modalToggle.checked = state.autoHandoffNewChat;
+  showToast(
+    state.autoHandoffNewChat
+      ? "新对话将自动续上待接力快照"
+      : "已关闭新对话自动续上待接力快照"
+  );
+}
+
+/** Clean, paste-ready handoff prompt (used for clipboard + as the LLM handoff context). */
+function buildHandoffPrompt(handoff) {
+  if (!handoff) return "";
+  const lines = [];
+  lines.push(`【CloudSoul 接力快照 · ${handoff.id || "handoff"}】`);
+  lines.push(
+    `来源：${handoff.deviceName || "未知设备"}${handoff.sourceSessionTitle ? ` · ${handoff.sourceSessionTitle}` : ""}${handoff.updatedAt ? ` · ${formatDate(handoff.updatedAt)}` : ""}`
+  );
+  lines.push("");
+  lines.push("进度摘要：");
+  lines.push(handoff.summary || "");
+  const steps = handoff.nextSteps || [];
+  if (steps.length > 0) {
+    lines.push("");
+    lines.push("下一步：");
+    steps.forEach((step, idx) => lines.push(`${idx + 1}. ${step}`));
+  }
+  lines.push("");
+  lines.push("请基于以上进度接着继续，不要重复已经完成的部分。");
+  return lines.join("\n");
+}
+
+/**
+ * Whole-message-boundary fallback draft. Counts whole messages from the newest
+ * backwards and never slices a message in the middle of a sentence.
+ */
+function buildHandoffDraftFallback(session) {
+  const personaName = state.vault?.persona?.displayName || state.vault?.persona?.name || "TA";
+  const messages = (session?.messages || []).filter(
+    (m) =>
+      (m.role === "user" || m.role === "assistant") &&
+      typeof m.content === "string" &&
+      m.content.trim()
+  );
+  if (messages.length === 0) return "";
+  const header = `会话「${session?.name || "当前对话"}」记录（按整条消息整理）：\n`;
+  const budget = 3800;
+  const lines = messages.map(
+    (m) => `${m.role === "user" ? "我" : personaName}：${m.content.replace(/\s+/g, " ").trim()}`
+  );
+  const selected = [];
+  let used = header.length;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    const addition = (selected.length ? 1 : 0) + line.length;
+    if (used + addition > budget) break;
+    selected.unshift(line);
+    used += addition;
+  }
+  if (selected.length === 0) selected.push(lines[lines.length - 1]);
+  return header + selected.join("\n");
+}
+
+function seedSessionWithHandoff(session, handoff) {
+  if (!session || !handoff) return false;
+  session.handoffContext = {
+    handoffId: handoff.id || "",
+    text: buildHandoffPrompt(handoff),
+    injectedAt: Date.now()
+  };
+  session.seededHandoffId = handoff.id || "";
+  session.updatedAt = Date.now();
+  return true;
+}
+
+/**
+ * New/empty conversations auto-continue the active handoff when the toggle is on.
+ * Skips the conversation that produced the snapshot and any conversation that was
+ * explicitly dismissed for this handoff id.
+ */
+function maybeSeedEmptySessionWithHandoff() {
+  if (!state.autoHandoffNewChat) return false;
+  const handoff = getActiveHandoff();
+  const session = currentSession();
+  if (!handoff || !session) return false;
+  if (session.messages.length > 0) return false;
+  if ((session.dismissedHandoffIds || []).includes(handoff.id)) return false;
+  if (handoff.sourceSessionId && handoff.sourceSessionId === session.id) return false;
+  if (session.handoffContext?.handoffId === handoff.id) return false;
+  seedSessionWithHandoff(session, handoff);
+  saveSessions();
+  return true;
+}
+
+function renderHandoffNoticeCard() {
+  const card = document.getElementById("handoffNoticeCard");
+  if (!card) return;
+  const handoff = getActiveHandoff();
+  const session = currentSession();
+  const shouldShow =
+    Boolean(handoff) &&
+    Boolean(session) &&
+    session.messages.length > 0 &&
+    handoff.sourceSessionId !== session.id &&
+    !(session.dismissedHandoffIds || []).includes(handoff.id) &&
+    session.seededHandoffId !== handoff.id &&
+    session.handoffContext?.handoffId !== handoff.id;
+  card.hidden = !shouldShow;
+  if (!shouldShow) {
+    card.innerHTML = "";
+    return;
+  }
+  const noticeKey = `${handoff.id}:${session.id}`;
+  if (state.handoffNoticeCheckedFor !== noticeKey) {
+    state.handoffNoticeCheckedFor = noticeKey;
+    state.handoffNoticeComplete = true;
+  }
+  const steps = (handoff.nextSteps || []).slice(0, 4);
+  card.innerHTML = `
+    <div class="handoff-notice-head">
+      <span class="handoff-notice-badge">🤝 接力</span>
+      <strong>收到接力快照 · 来自 ${escapeHtml(handoff.deviceName || "未知设备")}${handoff.sourceSessionTitle ? " · " + escapeHtml(handoff.sourceSessionTitle) : ""}</strong>
+    </div>
+    <p class="handoff-notice-summary">${escapeHtml(handoff.summary || "")}</p>
+    ${steps.length ? `<ul class="handoff-notice-steps">${steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ul>` : ""}
+    <label class="check-inline handoff-notice-check">
+      <input type="checkbox" id="handoffNoticeCompleteCheck" ${state.handoffNoticeComplete ? "checked" : ""} />
+      <span>接入后标记为已完成接力</span>
+    </label>
+    <div class="handoff-notice-actions">
+      <button type="button" class="btn-primary btn-sm" id="btnHandoffNoticeAccept">是，接入当前对话</button>
+      <button type="button" class="btn-secondary btn-sm" id="btnHandoffNoticeDecline">否，暂不接力</button>
+    </div>
+  `;
+  const check = card.querySelector("#handoffNoticeCompleteCheck");
+  check.addEventListener("change", () => {
+    state.handoffNoticeComplete = check.checked;
+  });
+  card.querySelector("#btnHandoffNoticeAccept").addEventListener("click", acceptHandoffIntoCurrentSession);
+  card.querySelector("#btnHandoffNoticeDecline").addEventListener("click", declineHandoffForCurrentSession);
+}
+
+async function setHandoffLifecycleStatus(status, opts = {}) {
+  const handoff = state.vault?.handoff;
+  if (!handoff) return false;
+  try {
+    const res = await api("/api/handoff/status", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        status,
+        sessionId: opts.sessionId || currentSession()?.id || undefined
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "更新接力状态失败");
+      return false;
+    }
+    if (!state.vault) state.vault = {};
+    if (data.handoff) state.vault.handoff = data.handoff;
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+    return true;
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`更新接力状态失败：${err.message}`);
+    return false;
+  }
+}
+
+async function acceptHandoffIntoCurrentSession() {
+  const handoff = getActiveHandoff();
+  const session = currentSession();
+  if (!handoff || !session) return;
+  seedSessionWithHandoff(session, handoff);
+  saveSessions();
+  const shouldComplete = state.handoffNoticeComplete !== false;
+  if (shouldComplete) {
+    const ok = await setHandoffLifecycleStatus("completed", { sessionId: session.id });
+    showToast(ok ? "已接入当前对话，并把接力标记为已完成" : "已接入当前对话");
   } else {
-    bondPill.hidden = true;
+    renderAll();
+    showToast("已接入当前对话，后续消息会自动带上接力上下文");
   }
-
-  const activeTab = document.querySelector(".nav-btn.active")?.dataset.tab;
-  if (activeTab === "chat") {
-    document.getElementById("pageTitle").textContent = displayName;
-  }
-
-  const rel = p.relationship;
-  document.getElementById("personaDetails").innerHTML = [
-    ["当前人设", `${displayName} (${p.id} v${p.version})`],
-    ["关系定位", rel ? `${rel.relationshipLabel} · 亲密度 ${rel.intimacy}` : "-"],
-    ["当前心境", rel?.mood || "-"],
-    [
-      "记忆统计",
-      `共 ${vault.counts.memories}（核心 ${vault.counts.core} / 主题 ${vault.counts.topic} / 手记 ${vault.counts.journal}）`
-    ],
-    ["资源统计", `${vault.counts.assets} 项 · ${vault.counts.eventFiles} 个事件分片`]
-  ]
-    .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
-    .join("");
 }
 
-function renderGallery() {
-  const grid = document.getElementById("galleryGrid");
-  const filterRow = document.getElementById("galleryTagFilters");
-  const countEl = document.getElementById("galleryCount");
-  const assets = state.vault?.assets || [];
+function declineHandoffForCurrentSession() {
+  const handoff = getActiveHandoff();
+  const session = currentSession();
+  if (!handoff || !session) return;
+  if (!Array.isArray(session.dismissedHandoffIds)) session.dismissedHandoffIds = [];
+  if (!session.dismissedHandoffIds.includes(handoff.id)) {
+    session.dismissedHandoffIds.push(handoff.id);
+  }
+  saveSessions();
+  renderAll();
+  showToast("已暂不接力，可随时在「接力」面板中查看或标记完成");
+}
 
-  if (assets.length === 0) {
-    filterRow.innerHTML = "";
-    countEl.textContent = "0 项资源";
-    grid.innerHTML = `
-      <div class="empty-card" style="grid-column: 1 / -1">
-        <div class="star-badge">🖼️</div>
-        <h2>云端资源库暂无内容</h2>
-        <p>请确认 <code>wrangler.jsonc</code> 已绑定你的 R2 Bucket，并使用 <code>npm.cmd run dev:remote</code> 连接真实云端数据。</p>
-      </div>`;
+function acceptHandoffFromModal() {
+  const handoff = state.vault?.handoff || null;
+  const session = currentSession();
+  if (!handoff || !session) return;
+  seedSessionWithHandoff(session, handoff);
+  saveSessions();
+  closeHandoffModal();
+  renderAll();
+  showToast("已接入当前对话，后续消息会自动带上接力上下文");
+}
+
+function newChatWithHandoff(handoff) {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
     return;
   }
+  const target = handoff || state.vault?.handoff || null;
+  if (!target) return;
+  const session = createSession(
+    `续上 · ${target.sourceSessionTitle || target.deviceName || "接力"}`.slice(0, 80)
+  );
+  seedSessionWithHandoff(session, target);
+  state.sessions.push(session);
+  state.activeSessionId = session.id;
+  saveSessions();
+  closeHandoffModal();
+  switchTab("chat");
+  renderAll();
+  showToast(`已在新对话中续上来自 ${target.deviceName || "未知设备"} 的接力`);
+  document.getElementById("chatInput").focus();
+}
 
-  const tagCounts = new Map();
-  for (const a of assets) {
-    for (const tag of a.tags || []) {
-      tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+function renderHandoffModal() {
+  const handoff = state.vault?.handoff || null;
+  const active = isHandoffActive(handoff);
+  const pill = document.getElementById("handoffStatusPill");
+  const view = document.getElementById("handoffCurrentView");
+  const actions = document.getElementById("handoffCurrentActions");
+  if (!pill || !view || !actions) return;
+  if (!handoff) {
+    pill.hidden = true;
+    view.innerHTML = `<p class="form-hint">还没有接力快照。离开前或换一个新对话前，写一句当前进度，另一台设备 / 另一个对话就能续上。</p>`;
+    actions.hidden = true;
+  } else {
+    pill.hidden = false;
+    pill.textContent = active ? "待接力" : "已完成";
+    pill.className = `pill handoff-status-pill ${active ? "is-active" : "is-completed"}`;
+    const steps = (handoff.nextSteps || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+    view.innerHTML = `
+      <p class="handoff-current-source">来自 ${escapeHtml(handoff.deviceName || "未知设备")}${handoff.sourceSessionTitle ? " · " + escapeHtml(handoff.sourceSessionTitle) : ""}</p>
+      <p class="handoff-current-time">${escapeHtml(formatDate(handoff.updatedAt) || "")}${handoff.completedAt ? ` · 完成于 ${escapeHtml(formatDate(handoff.completedAt))}` : ""}</p>
+      <div class="handoff-current-summary">${escapeHtml(handoff.summary || "")}</div>
+      ${steps ? `<div class="handoff-current-steps"><strong>下一步</strong><ul>${steps}</ul></div>` : ""}
+    `;
+    actions.hidden = false;
+    document.getElementById("btnHandoffMarkComplete").hidden = !active;
+    document.getElementById("btnHandoffReactivate").hidden = active;
+  }
+  document.getElementById("chkHandoffAutoNewChat").checked = state.autoHandoffNewChat === true;
+  const statusToggle = document.getElementById("chkAutoHandoffNewChat");
+  if (statusToggle) statusToggle.checked = state.autoHandoffNewChat === true;
+}
+
+function openHandoffModal() {
+  if (state.streaming) showToast("模型正在生成，请稍候");
+  const handoff = state.vault?.handoff || null;
+  const session = currentSession();
+  renderHandoffModal();
+  document.getElementById("handoffSourceTitle").value = session?.name || "";
+  document.getElementById("handoffSummary").value =
+    handoff?.summary || buildHandoffDraftFallback(session) || "";
+  document.getElementById("handoffNextSteps").value = (handoff?.nextSteps || []).join("\n");
+  const hint = document.getElementById("handoffDraftHint");
+  hint.hidden = true;
+  hint.textContent = "";
+  document.getElementById("handoffError").hidden = true;
+  document.getElementById("handoffModal").hidden = false;
+}
+
+function closeHandoffModal() {
+  document.getElementById("handoffModal").hidden = true;
+}
+
+async function submitHandoffFromModal(openNewChat) {
+  const errorEl = document.getElementById("handoffError");
+  errorEl.hidden = true;
+  const summary = document.getElementById("handoffSummary").value.trim();
+  if (!summary) {
+    errorEl.textContent = "接力摘要不能为空";
+    errorEl.hidden = false;
+    return;
+  }
+  const nextSteps = document
+    .getElementById("handoffNextSteps")
+    .value.split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 20);
+  const session = currentSession();
+  const sourceTitle =
+    document.getElementById("handoffSourceTitle").value.trim() || session?.name || "";
+  const btn = document.getElementById(openNewChat ? "btnSubmitHandoffNewChat" : "btnSubmitHandoff");
+  const originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = openNewChat ? "保存并新开中..." : "保存中...";
+  try {
+    const res = await api("/api/handoff", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        summary,
+        nextSteps,
+        sourceSessionId: session?.id || "",
+        sourceSessionTitle: sourceTitle,
+        deviceName: "手机端 PWA"
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      errorEl.textContent = data.error || "保存接力失败";
+      errorEl.hidden = false;
+      return;
+    }
+    const saved = data.handoff;
+    if (state.vault && saved) state.vault.handoff = saved;
+    await refreshVault();
+    if (openNewChat) {
+      newChatWithHandoff(saved);
+    } else {
+      showToast("已保存接力快照（待接力），可跨端或跨对话续上");
+    }
+  } catch (err) {
+    if (err instanceof AuthRequiredError) return;
+    errorEl.textContent = `网络错误：${err.message}`;
+    errorEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+}
+
+async function generateHandoffDraftWithAi() {
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  const session = currentSession();
+  const messages = (session?.messages || [])
+    .filter(
+      (m) =>
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim()
+    )
+    .map((m) => ({ role: m.role, content: m.content }));
+  if (messages.length === 0) {
+    showToast("先聊两句，再用 AI 提炼接力草稿吧~");
+    return;
+  }
+  const btn = document.getElementById("btnHandoffAiDraft");
+  const errorEl = document.getElementById("handoffError");
+  const hintEl = document.getElementById("handoffDraftHint");
+  errorEl.hidden = true;
+  hintEl.hidden = true;
+  btn.disabled = true;
+  const originalText = btn.textContent;
+  btn.textContent = "提炼中...";
+  try {
+    const res = await api("/api/chat/summarize-handoff", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        messages: messages.slice(-24),
+        localTime: new Date().toLocaleString("zh-CN", { hour12: false }),
+        sessionTitle: session?.name || ""
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      errorEl.textContent = data.error || "AI 提炼失败";
+      errorEl.hidden = false;
+      return;
+    }
+    if (typeof data.summary === "string" && data.summary.trim()) {
+      document.getElementById("handoffSummary").value = data.summary.trim();
+      document.getElementById("handoffNextSteps").value = (
+        Array.isArray(data.nextSteps) ? data.nextSteps : []
+      ).join("\n");
+    }
+    if (data.source === "llm") {
+      hintEl.textContent = `已由 ${data.endpointName || "模型"} 提炼，可修改后保存`;
+    } else {
+      hintEl.textContent = data.warning || "AI 不可用，已按整条消息边界生成草稿";
+    }
+    hintEl.hidden = false;
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) {
+      errorEl.textContent = `AI 提炼失败：${err.message}`;
+      errorEl.hidden = false;
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Attachments / image processing
+// ---------------------------------------------------------------------------
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error || new Error("读取图片失败"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function dataUrlToBlob(dataUrl) {
+  const [head, b64] = String(dataUrl).split(",");
+  const mimeMatch = head.match(/data:([^;]+)/);
+  const mime = (mimeMatch && mimeMatch[1]) || "image/jpeg";
+  const binary = atob(b64 || "");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+async function loadImageSource(blob) {
+  if ("createImageBitmap" in window) {
+    try {
+      return await createImageBitmap(blob);
+    } catch {
+      // fall through to <img>
     }
   }
-  const topTags = [
-    "全部",
-    ...Array.from(tagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([t]) => t)
-  ];
+  return await new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("无法读取图片"));
+    };
+    img.src = url;
+  });
+}
 
-  if (!topTags.includes(state.galleryTag)) {
-    state.galleryTag = "全部";
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), type, quality);
+  });
+}
+
+async function resizeImageBlob(blob, maxDim = 1280, quality = 0.86) {
+  const source = await loadImageSource(blob);
+  const w0 = source.width || source.naturalWidth || 0;
+  const h0 = source.height || source.naturalHeight || 0;
+  if (!w0 || !h0) throw new Error("图片尺寸无效");
+  const scale = Math.min(1, maxDim / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale));
+  const h = Math.max(1, Math.round(h0 * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(source, 0, 0, w, h);
+  if (typeof source.close === "function") source.close();
+  const out = await canvasToBlob(canvas, "image/jpeg", quality);
+  if (!out) throw new Error("图片压缩失败");
+  return out;
+}
+
+/** Generate a WebP thumbnail targeting ~25KB. Returns null when the browser cannot encode WebP. */
+async function generateThumbBlob(blob, maxDim = 360) {
+  const source = await loadImageSource(blob);
+  const w0 = source.width || source.naturalWidth || 0;
+  const h0 = source.height || source.naturalHeight || 0;
+  if (!w0 || !h0) return null;
+  const scale = Math.min(1, maxDim / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale));
+  const h = Math.max(1, Math.round(h0 * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(source, 0, 0, w, h);
+  if (typeof source.close === "function") source.close();
+
+  let quality = 0.78;
+  let out = await canvasToBlob(canvas, "image/webp", quality);
+  if (!out) out = await canvasToBlob(canvas, "image/webp", 0.6);
+  if (!out) return null;
+  while (out.size > 40 * 1024 && quality > 0.36) {
+    quality = Math.max(0.3, quality - 0.12);
+    const next = await canvasToBlob(canvas, "image/webp", quality);
+    if (!next) break;
+    out = next;
   }
+  return out.type === "image/webp" ? out : null;
+}
 
-  filterRow.innerHTML = topTags
-    .map(
-      (tag) =>
-        `<button class="chip ${tag === state.galleryTag ? "active" : ""}" data-tag="${escapeHtml(tag)}" type="button">${escapeHtml(tag)}</button>`
-    )
-    .join("");
+async function handleChatImageFiles(files) {
+  const list = Array.from(files || []);
+  let added = 0;
+  for (const file of list) {
+    if (state.pendingAttachments.length >= MAX_CHAT_ATTACHMENTS) {
+      showToast(`每条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 张图片`);
+      break;
+    }
+    if (!file.type.startsWith("image/")) {
+      showToast("请选择图片文件");
+      continue;
+    }
+    if (file.size > 30 * 1024 * 1024) {
+      showToast("图片太大（超过 30MB）");
+      continue;
+    }
+    try {
+      const resized = await resizeImageBlob(file, 1280, 0.86);
+      const dataUrl = await blobToDataUrl(resized);
+      state.pendingAttachments.push({
+        id: uid("att"),
+        dataUrl,
+        name: file.name || "图片.jpg"
+      });
+      added += 1;
+    } catch (err) {
+      showToast(`图片处理失败：${err && err.message ? err.message : err}`);
+    }
+  }
+  renderAttachmentBar();
+  if (added > 0) showToast(`已添加 ${added} 张图片附件`);
+}
 
-  filterRow.querySelectorAll(".chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.galleryTag = btn.dataset.tag;
-      renderGallery();
+async function uploadChatAttachments(attachments) {
+  for (const attachment of attachments) {
+    try {
+      const blob = dataUrlToBlob(attachment.dataUrl);
+      const thumb = await generateThumbBlob(blob, 360);
+      const file = new File([blob], attachment.name || "chat-image.jpg", { type: "image/jpeg" });
+      const form = new FormData();
+      form.append("file", file);
+      if (thumb) form.append("thumb", thumb, "thumb.webp");
+      form.append("personaId", state.activePersonaId);
+      form.append("summary", `对话图片 · ${attachment.name || "图片"}`);
+      form.append("tags", "聊天附图");
+      form.append("filename", attachment.name || file.name);
+      const res = await api("/api/assets", { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "图片存入资源库失败");
+        return;
+      }
+      if (data.deduped) showToast("资源库已有相同图片，已复用");
+      else showToast("图片已存入资源库");
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      showToast(`图片存入资源库失败：${err && err.message ? err.message : err}`);
+      return;
+    }
+  }
+  await refreshVault();
+}
+
+function openAssetPicker() {
+  const assets = (state.vault?.assets || []).filter((a) => !a.archived);
+  const grid = document.getElementById("assetPickerGrid");
+  grid.innerHTML = assets.length
+    ? assets
+        .map(
+          (a) => `<button type="button" class="asset-pick" data-pick-gallery-asset="${escapeHtml(a.id)}" title="${escapeHtml(a.filename)}">
+            <img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" />
+          </button>`
+        )
+        .join("")
+    : `<p class="form-hint">资源库中还没有图片，先去「资源库」上传一张吧。</p>`;
+  document.getElementById("assetPickerModal").hidden = false;
+}
+
+function closeAssetPicker() {
+  document.getElementById("assetPickerModal").hidden = true;
+}
+
+async function pickGalleryAsset(asset) {
+  if (state.pendingAttachments.length >= MAX_CHAT_ATTACHMENTS) {
+    showToast(`每条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 张图片`);
+    return;
+  }
+  try {
+    const res = await fetch(blobUrl(asset), { cache: "no-store" });
+    if (res.status === 401) {
+      showLogin();
+      closeAssetPicker();
+      return;
+    }
+    if (!res.ok) {
+      showToast("读取资源库图片失败");
+      return;
+    }
+    const blob = await res.blob();
+    const resized = await resizeImageBlob(blob, 1280, 0.86);
+    const dataUrl = await blobToDataUrl(resized);
+    state.pendingAttachments.push({
+      id: uid("att"),
+      dataUrl,
+      name: asset.filename,
+      assetId: asset.id
     });
-  });
-
-  const filtered =
-    state.galleryTag === "全部"
-      ? assets
-      : assets.filter((a) => (a.tags || []).includes(state.galleryTag));
-
-  countEl.textContent = `${filtered.length} / ${assets.length} 项资源`;
-
-  grid.innerHTML = filtered
-    .map(
-      (asset) => `
-      <button class="asset-card" data-asset-id="${escapeHtml(asset.id)}" type="button">
-        <div class="asset-thumb-wrap">
-          <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" />
-        </div>
-        <div class="asset-caption">
-          <strong>${escapeHtml(asset.filename)}</strong>
-          <p>${escapeHtml(asset.summary)}</p>
-        </div>
-      </button>`
-    )
-    .join("");
-
-  grid.querySelectorAll(".asset-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const asset = assets.find((a) => a.id === card.dataset.assetId);
-      if (asset) openLightbox(asset);
-    });
-  });
+    closeAssetPicker();
+    renderAttachmentBar();
+    showToast("已添加资源库图片");
+  } catch (err) {
+    showToast(`读取资源库图片失败：${err && err.message ? err.message : err}`);
+  }
 }
 
-function openLightbox(asset) {
-  document.getElementById("lightboxTitle").textContent = asset.filename;
-  const img = document.getElementById("lightboxImg");
-  img.src = blobUrl(asset);
-  img.alt = asset.filename;
-  document.getElementById("lightboxSummary").textContent = asset.summary || "";
-  document.getElementById("lightboxTags").innerHTML = (asset.tags || [])
-    .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
-    .join("");
-  document.getElementById("lightboxMeta").textContent =
-    `${formatBytes(asset.size)} · ${formatDate(asset.createdAt)} · SHA256 ${asset.sha256.slice(0, 12)}...`;
-  document.getElementById("lightboxModal").hidden = false;
+// ---------------------------------------------------------------------------
+// Journal
+// ---------------------------------------------------------------------------
+
+function memorySortKey(m) {
+  return /^\d{4}-\d{2}-\d{2}/.test(m.title || "") ? m.title : m.createdAt || "";
 }
 
-function localStampNow() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function memoryDayKey(m) {
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(m.title || "");
+  if (match) return match[1];
+  return String(m.createdAt || m.updatedAt || "").slice(0, 10) || "未知日期";
 }
 
-let toastTimer = null;
-function showToast(msg) {
-  const el = document.getElementById("toast");
-  el.textContent = msg;
-  el.hidden = false;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    el.hidden = true;
-  }, 2600);
-}
-
-function openMemoryModal(prefill = {}) {
-  document.getElementById("memTitle").value = prefill.title || `${localStampNow()} `;
-  document.getElementById("memLayer").value = prefill.layer || "journal";
-  document.getElementById("memMood").value = prefill.mood || "";
-  document.getElementById("memImportance").value = String(prefill.importance || 4);
-  document.getElementById("memTags").value = prefill.tags || "手机端, 日常";
-  document.getElementById("memContent").value = prefill.content || "";
-  document.getElementById("memError").hidden = true;
-  document.getElementById("memoryModal").hidden = false;
-}
-
-function closeMemoryModal() {
-  document.getElementById("memoryModal").hidden = true;
-}
-
-function closeLightbox() {
-  document.getElementById("lightboxModal").hidden = true;
-  document.getElementById("lightboxImg").src = "";
+function memoryCardHtml(m, assetsById) {
+  const linkedAssets = (m.linkedAssetIds || []).map((id) => assetsById.get(id)).filter(Boolean);
+  const linkedHtml = linkedAssets.length
+    ? `<div class="linked-thumbs">${linkedAssets
+        .map(
+          (a) =>
+            `<button class="linked-thumb-btn" data-memory-linked-asset="${escapeHtml(a.id)}" type="button" title="${escapeHtml(a.filename)}"><img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" /></button>`
+        )
+        .join("")}</div>`
+    : "";
+  const pending = hasPendingApproval("memory.archive", m.id);
+  return `<article class="memory-card ${m.archived ? "archived" : ""}" data-memory-id="${escapeHtml(m.id)}">
+    <div class="memory-head">
+      <h3>${escapeHtml(m.title)}</h3>
+      <div class="memory-badges">
+        ${pending ? `<span class="badge pending-pill">待桌面确认</span>` : ""}
+        ${m.archived ? `<span class="badge archived-pill">已归档</span>` : ""}
+        ${m.source === "auto" ? `<span class="badge auto-pill">自主回忆</span>` : ""}
+        ${m.mood ? `<span class="badge mood">${escapeHtml(m.mood)}</span>` : ""}
+        <span class="badge layer-${escapeHtml(m.layer)}">${LAYER_LABELS[m.layer] || escapeHtml(m.layer)}</span>
+      </div>
+    </div>
+    <div class="memory-body">${escapeHtml(m.content)}</div>
+    ${linkedHtml}
+    <div class="tag-row">
+      ${(m.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}
+    </div>
+    <div class="memory-foot">
+      <span>${escapeHtml(formatDate(m.updatedAt || m.createdAt))}</span>
+      <span>重要度 ${"★".repeat(Math.max(1, Math.min(5, m.importance || 3)))}</span>
+    </div>
+    <div class="memory-actions">
+      ${m.archived ? "" : `<button class="btn-ghost btn-xs" data-memory-action="edit" type="button">编辑</button>`}
+      ${!m.archived && !pending ? `<button class="btn-ghost btn-xs danger-text" data-memory-action="request-archive" type="button">申请归档</button>` : ""}
+    </div>
+  </article>`;
 }
 
 function renderMemories() {
   const listEl = document.getElementById("memoryList");
-  const memories = state.vault?.memories || [];
+  const allMemories = state.vault?.memories || [];
   const assetsById = new Map((state.vault?.assets || []).map((a) => [a.id, a]));
 
-  if (memories.length === 0) {
-    listEl.innerHTML = `
-      <div class="empty-card">
-        <div class="star-badge">📔</div>
-        <h2>暂无云端回忆</h2>
-        <p>连接真实 R2 金库后，所有 <code>core</code> / <code>topic</code> / <code>journal</code> 记忆都会自动重放显示在这里。</p>
-      </div>`;
+  if (allMemories.length === 0) {
+    listEl.innerHTML = `<div class="empty-card">
+      <div class="star-badge">📔</div>
+      <h2>暂无云端回忆</h2>
+      <p>连接真实 R2 金库后，所有 core / topic / journal 记忆都会自动重放显示在这里。也可以点右上角「＋ 写手记」写下第一条。</p>
+    </div>`;
     return;
   }
 
   const q = state.memoryQuery.trim().toLowerCase();
-  let filtered = memories.filter((m) => {
+  let filtered = allMemories.filter((m) => {
+    if (!state.memoryShowArchived && m.archived) return false;
     if (state.memoryLayer !== "all" && m.layer !== state.memoryLayer) return false;
+    if (state.memoryAutoOnly && m.source !== "auto") return false;
     if (!q) return true;
-    const hay = `${m.title}\n${m.content}\n${(m.tags || []).join(" ")}`.toLowerCase();
+    const hay = `${m.title}\n${m.content}\n${(m.tags || []).join(" ")}\n${m.mood || ""}`.toLowerCase();
     return hay.includes(q);
   });
 
   filtered = [...filtered].sort((a, b) => {
-    const keyA = a.title.match(/^\d{4}-\d{2}-\d{2}/) ? a.title : a.createdAt;
-    const keyB = b.title.match(/^\d{4}-\d{2}-\d{2}/) ? b.title : b.createdAt;
-    return state.memoryNewestFirst ? keyB.localeCompare(keyA) : keyA.localeCompare(keyB);
+    const ka = state.memoryNewestFirst ? memorySortKey(b) : memorySortKey(a);
+    const kb = state.memoryNewestFirst ? memorySortKey(a) : memorySortKey(b);
+    return ka.localeCompare(kb);
   });
 
   if (filtered.length === 0) {
@@ -350,49 +1947,426 @@ function renderMemories() {
     return;
   }
 
-  listEl.innerHTML = filtered
-    .map((m) => {
-      const linkedAssets = (m.linkedAssetIds || [])
-        .map((id) => assetsById.get(id))
-        .filter(Boolean);
+  if (state.memoryView === "timeline") {
+    let html = `<div class="timeline">`;
+    let currentDay = null;
+    for (const m of filtered) {
+      const day = memoryDayKey(m);
+      if (day !== currentDay) {
+        if (currentDay !== null) html += `</div></div>`;
+        html += `<div class="timeline-day"><div class="timeline-date"><span>${escapeHtml(day)}</span></div><div class="timeline-items">`;
+        currentDay = day;
+      }
+      html += memoryCardHtml(m, assetsById);
+    }
+    if (currentDay !== null) html += `</div></div>`;
+    html += `</div>`;
+    listEl.innerHTML = html;
+  } else {
+    listEl.innerHTML = filtered.map((m) => memoryCardHtml(m, assetsById)).join("");
+  }
+}
 
-      const linkedHtml = linkedAssets.length
-        ? `<div class="linked-thumbs">${linkedAssets
-            .map(
-              (a) =>
-                `<button class="linked-thumb-btn" data-asset-id="${escapeHtml(a.id)}" type="button" title="${escapeHtml(a.filename)}"><img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" /></button>`
-            )
-            .join("")}</div>`
-        : "";
+function updateMemoryTopicVisibility() {
+  const layer = document.getElementById("memLayer").value;
+  document.getElementById("memTopicField").hidden = layer !== "topic";
+}
 
-      return `
-        <article class="memory-card">
-          <div class="memory-head">
-            <h3>${escapeHtml(m.title)}</h3>
-            <div class="memory-badges">
-              ${m.mood ? `<span class="badge mood">${escapeHtml(m.mood)}</span>` : ""}
-              <span class="badge layer-${escapeHtml(m.layer)}">${LAYER_LABELS[m.layer] || m.layer}</span>
-            </div>
-          </div>
-          <div class="memory-body">${escapeHtml(m.content)}</div>
-          ${linkedHtml}
-          <div class="tag-row">
-            ${(m.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}
-          </div>
-          <div class="memory-foot">
-            <span>${formatDate(m.updatedAt || m.createdAt)}</span>
-            <span>重要度 ${"★".repeat(Math.max(1, Math.min(5, m.importance || 3)))}</span>
-          </div>
-        </article>`;
-    })
+function renderMemoryAssetPicker() {
+  const picker = document.getElementById("memAssetPicker");
+  const assets = (state.vault?.assets || []).slice();
+  if (assets.length === 0) {
+    picker.innerHTML = `<p class="form-hint">资源库里还没有图片可以关联。</p>`;
+    return;
+  }
+  picker.innerHTML = assets
+    .map(
+      (a) => `<button type="button" class="asset-pick ${state.memoryAssetSelection.has(a.id) ? "selected" : ""}" data-pick-asset="${escapeHtml(a.id)}" title="${escapeHtml(a.filename)}">
+        <img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" />
+        <span class="pick-check" aria-hidden="true">✓</span>
+      </button>`
+    )
+    .join("");
+}
+
+function openMemoryModal(prefill = {}) {
+  state.editingMemoryId = prefill.id || null;
+  document.getElementById("memEditId").value = prefill.id || "";
+  document.getElementById("memoryModalTitle").textContent = prefill.id ? "编辑云端记忆" : "写入云端回忆";
+  document.getElementById("memTitle").value = prefill.title || `${localStampNow()} `;
+  document.getElementById("memLayer").value = prefill.layer || "journal";
+  document.getElementById("memTopic").value = prefill.topic || "";
+  document.getElementById("memMood").value = prefill.mood || "";
+  document.getElementById("memImportance").value = String(prefill.importance || 4);
+  document.getElementById("memTags").value = Array.isArray(prefill.tags)
+    ? prefill.tags.join(", ")
+    : prefill.tags || "手机端, 日常";
+  document.getElementById("memContent").value = prefill.content || "";
+  state.memoryAssetSelection = new Set(
+    Array.isArray(prefill.linkedAssetIds) ? prefill.linkedAssetIds : []
+  );
+  document.getElementById("memError").hidden = true;
+  document.getElementById("btnSubmitMemory").textContent = prefill.id ? "保存修改" : "同步到云端";
+  updateMemoryTopicVisibility();
+  renderMemoryAssetPicker();
+  document.getElementById("memoryModal").hidden = false;
+  setTimeout(() => document.getElementById("memTitle").focus(), 30);
+}
+
+function closeMemoryModal() {
+  document.getElementById("memoryModal").hidden = true;
+  state.editingMemoryId = null;
+  state.memoryDraftContext = null;
+  document.getElementById("memEditId").value = "";
+}
+
+function editMemoryById(id) {
+  const memory = (state.vault?.memories || []).find((m) => m.id === id);
+  if (!memory) return;
+  state.memoryDraftContext = null;
+  openMemoryModal(memory);
+}
+
+async function requestArchiveMemory(id) {
+  const memory = (state.vault?.memories || []).find((m) => m.id === id);
+  if (!memory) return;
+  openApprovalModal({
+    action: "memory.archive",
+    targetId: memory.id,
+    title: "申请归档记忆",
+    prompt: `申请归档「${memory.title}」？提交后需在电脑端确认，确认前仍会保留。`
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Gallery
+// ---------------------------------------------------------------------------
+
+function assetCardHtml(asset) {
+  const pending =
+    hasPendingApproval("asset.archive", asset.id) ||
+    hasPendingApproval("asset.set_avatar", asset.id);
+  return `<button class="asset-card" data-asset-id="${escapeHtml(asset.id)}" type="button">
+    <div class="asset-thumb-wrap">
+      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" />
+      ${asset.archived ? `<span class="thumb-flag">已归档</span>` : pending ? `<span class="thumb-flag">待确认</span>` : ""}
+    </div>
+    <div class="asset-caption">
+      <strong>${escapeHtml(asset.filename)}</strong>
+      <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
+    </div>
+  </button>`;
+}
+
+function assetRowHtml(asset) {
+  const pending =
+    hasPendingApproval("asset.archive", asset.id) ||
+    hasPendingApproval("asset.set_avatar", asset.id);
+  return `<button class="asset-row" data-asset-id="${escapeHtml(asset.id)}" type="button">
+    <div class="asset-row-thumb">
+      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" />
+    </div>
+    <div class="asset-row-info">
+      <strong>${escapeHtml(asset.filename)} ${asset.archived ? '<span class="badge archived-pill">已归档</span>' : pending ? '<span class="badge pending-pill">待确认</span>' : ""}</strong>
+      <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
+      <div class="tag-row">${(asset.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
+    </div>
+    <div class="asset-row-meta">
+      <span>${escapeHtml(formatBytes(asset.size))}</span>
+      <span>${escapeHtml(formatShortDate(asset.createdAt))}</span>
+    </div>
+  </button>`;
+}
+
+function renderGallery() {
+  const grid = document.getElementById("galleryGrid");
+  const filterRow = document.getElementById("galleryTagFilters");
+  const countEl = document.getElementById("galleryCount");
+  const allAssets = state.vault?.assets || [];
+
+  document.getElementById("btnGalleryViewGrid").classList.toggle("active", state.galleryView === "grid");
+  document.getElementById("btnGalleryViewList").classList.toggle("active", state.galleryView === "list");
+  grid.classList.toggle("list-view", state.galleryView === "list");
+
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  const uploadBtn = document.getElementById("btnUploadAsset");
+  uploadBtn.hidden = !allowUpload;
+  uploadBtn.disabled = !allowUpload;
+
+  const scoped = allAssets.filter((a) => state.galleryShowArchived || !a.archived);
+
+  if (allAssets.length === 0) {
+    filterRow.innerHTML = "";
+    countEl.textContent = "0 项资源";
+    grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1">
+      <div class="star-badge">🖼️</div>
+      <h2>云端资源库暂无内容</h2>
+      <p>${allowUpload ? "点击右上角「＋ 上传图片」从手机相册添加第一张照片，或让电脑端同步资源。" : "桌面端已关闭手机端上传图片权限；可在电脑端同步资源，或开启上传权限后再试。"}</p>
+    </div>`;
+    return;
+  }
+
+  const tagCounts = new Map();
+  for (const a of scoped) {
+    for (const tag of a.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+  }
+  const tags = ["全部", ...Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1]).map(([t]) => t)];
+  if (!tags.includes(state.galleryTag)) state.galleryTag = "全部";
+
+  filterRow.innerHTML = tags
+    .map(
+      (tag) =>
+        `<button class="chip ${tag === state.galleryTag ? "active" : ""}" data-gallery-tag="${escapeHtml(tag)}" type="button">${escapeHtml(tag)}</button>`
+    )
     .join("");
 
-  listEl.querySelectorAll(".linked-thumb-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const asset = assetsById.get(btn.dataset.assetId);
-      if (asset) openLightbox(asset);
-    });
-  });
+  const q = state.galleryQuery.trim().toLowerCase();
+  let filtered = scoped.filter((a) => state.galleryTag === "全部" || (a.tags || []).includes(state.galleryTag));
+  if (q) {
+    filtered = filtered.filter((a) =>
+      `${a.filename}\n${a.summary || ""}\n${(a.tags || []).join(" ")}`.toLowerCase().includes(q)
+    );
+  }
+  countEl.textContent = `${filtered.length} / ${scoped.length} 项资源`;
+
+  if (filtered.length === 0) {
+    grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1"><p>没有匹配当前搜索或标签筛选的资源。</p></div>`;
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map((asset) => (state.galleryView === "list" ? assetRowHtml(asset) : assetCardHtml(asset)))
+    .join("");
+}
+
+function openUploadModal() {
+  if (!state.vault?.features?.allowImageUpload) {
+    showToast("桌面端已关闭手机端图片上传权限");
+    return;
+  }
+  state.uploadDraft = { file: null, previewUrl: "", thumbBlob: null };
+  document.getElementById("uploadFileInput").value = "";
+  document.getElementById("uploadFilename").value = "";
+  document.getElementById("uploadSummary").value = "";
+  document.getElementById("uploadTags").value = "";
+  document.getElementById("uploadFileMeta").textContent = "尚未选择（最大 15MB）";
+  document.getElementById("uploadPreviewWrap").hidden = true;
+  document.getElementById("uploadError").hidden = true;
+  document.getElementById("uploadAssetModal").hidden = false;
+}
+
+function closeUploadModal() {
+  if (state.uploadDraft.previewUrl) URL.revokeObjectURL(state.uploadDraft.previewUrl);
+  state.uploadDraft = { file: null, previewUrl: "", thumbBlob: null };
+  document.getElementById("uploadAssetModal").hidden = true;
+}
+
+async function handleUploadFile(file) {
+  const errorEl = document.getElementById("uploadError");
+  errorEl.hidden = true;
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    errorEl.textContent = "请选择图片文件";
+    errorEl.hidden = false;
+    return;
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    errorEl.textContent = "图片超过 15MB 上限";
+    errorEl.hidden = false;
+    return;
+  }
+  if (state.uploadDraft.previewUrl) URL.revokeObjectURL(state.uploadDraft.previewUrl);
+  state.uploadDraft = { file, previewUrl: URL.createObjectURL(file), thumbBlob: null };
+  document.getElementById("uploadPreview").src = state.uploadDraft.previewUrl;
+  document.getElementById("uploadPreviewWrap").hidden = false;
+  document.getElementById("uploadFilename").value = file.name;
+  document.getElementById("uploadFileMeta").textContent = `${file.name} · ${formatBytes(file.size)}`;
+  try {
+    state.uploadDraft.thumbBlob = await generateThumbBlob(file, 360);
+  } catch {
+    state.uploadDraft.thumbBlob = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lightbox
+// ---------------------------------------------------------------------------
+
+function renderLightboxActions(asset) {
+  const el = document.getElementById("lightboxActions");
+  const avatarPending = hasPendingApproval("asset.set_avatar", asset.id);
+  const archivePending = hasPendingApproval("asset.archive", asset.id);
+  const isAvatar = state.vault?.persona?.avatarAssetId === asset.id;
+  el.innerHTML = `
+    <button type="button" class="btn-secondary btn-sm" data-lb-action="download">下载原图</button>
+    <button type="button" class="btn-secondary btn-sm" data-lb-action="edit">编辑摘要/标签</button>
+    ${
+      isAvatar
+        ? `<span class="pill ok-pill">当前头像</span>`
+        : avatarPending
+          ? `<span class="pill pending-pill">头像申请待确认</span>`
+          : `<button type="button" class="btn-secondary btn-sm" data-lb-action="set-avatar">申请设为头像</button>`
+    }
+    ${
+      asset.archived
+        ? `<span class="pill archived-pill">已归档</span>`
+        : archivePending
+          ? `<span class="pill pending-pill">归档申请待确认</span>`
+          : `<button type="button" class="btn-danger btn-sm" data-lb-action="archive">申请归档/删除</button>`
+    }
+  `;
+}
+
+function openLightbox(asset) {
+  state.lightboxAssetId = asset.id;
+  document.getElementById("lightboxTitle").textContent = asset.filename;
+  const img = document.getElementById("lightboxImg");
+  img.src = blobUrl(asset);
+  img.alt = asset.filename;
+  document.getElementById("lightboxSummary").textContent = asset.summary || "暂无摘要";
+  document.getElementById("lightboxTags").innerHTML = (asset.tags || [])
+    .map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`)
+    .join("");
+  document.getElementById("lightboxMeta").textContent =
+    `${formatBytes(asset.size)} · ${formatDate(asset.createdAt)} · ${asset.archived ? "已归档 · " : ""}SHA256 ${asset.sha256.slice(0, 12)}…`;
+  document.getElementById("lightboxEditForm").hidden = true;
+  renderLightboxActions(asset);
+  document.getElementById("lightboxModal").hidden = false;
+}
+
+function closeLightbox() {
+  document.getElementById("lightboxModal").hidden = true;
+  document.getElementById("lightboxImg").src = "";
+  document.getElementById("lightboxEditForm").hidden = true;
+  state.lightboxAssetId = null;
+}
+
+async function downloadLightboxAsset() {
+  const asset = state.lightboxAssetId ? findAsset(state.lightboxAssetId) : null;
+  if (!asset) return;
+  try {
+    const res = await fetch(blobUrl(asset), { cache: "no-store" });
+    if (!res.ok) {
+      showToast("下载原图失败");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = asset.filename || "cloudsoul-image";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  } catch (err) {
+    showToast(`下载原图失败：${err && err.message ? err.message : err}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Approval modal + persona edit modal
+// ---------------------------------------------------------------------------
+
+function openApprovalModal(draft) {
+  state.approvalDraft = draft;
+  document.getElementById("approvalTitle").textContent = draft.title || ACTION_LABELS[draft.action] || "申请桌面端确认";
+  document.getElementById("approvalPrompt").textContent = draft.prompt || "";
+  document.getElementById("approvalReason").value = "";
+  document.getElementById("approvalError").hidden = true;
+  document.getElementById("approvalModal").hidden = false;
+}
+
+function closeApprovalModal() {
+  state.approvalDraft = null;
+  document.getElementById("approvalModal").hidden = true;
+}
+
+function openPersonaEditModal() {
+  const p = state.vault?.persona;
+  if (!p) return;
+  document.getElementById("peDisplayName").value = p.displayName || "";
+  document.getElementById("peDescription").value = p.description || "";
+  document.getElementById("peRelLabel").value = p.relationship?.relationshipLabel || "";
+  document.getElementById("peIntimacy").value = String(p.relationship ? p.relationship.intimacy ?? 50 : 50);
+  document.getElementById("peMood").value = p.relationship?.mood || "";
+  document.getElementById("peImpression").value = p.relationship?.impression || "";
+  document.getElementById("peTags").value = (p.tags || []).join(", ");
+  document.getElementById("peReason").value = "";
+  document.getElementById("personaEditError").hidden = true;
+  document.getElementById("personaEditModal").hidden = false;
+}
+
+function closePersonaEditModal() {
+  document.getElementById("personaEditModal").hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// Status tab rendering
+// ---------------------------------------------------------------------------
+
+function renderHealthDetails() {
+  const data = state.health;
+  if (!data) return;
+
+  const pill = document.getElementById("healthPill");
+  const text = document.getElementById("healthText");
+  pill.classList.toggle("ok", Boolean(data.r2Bound));
+  text.textContent = data.r2Bound ? "云端在线" : "Worker 在线";
+  document.getElementById("navDeviceTag").textContent = data.deviceId || "mobile-pwa";
+  document.getElementById("authWarnBanner").hidden = Boolean(data.authEnabled);
+  document.getElementById("btnLogout").hidden = !(data.authEnabled && data.authenticated);
+
+  const sourceLabel =
+    data.configSource === "r2"
+      ? "R2 热更新（AES-256-GCM 加密配置）"
+      : ".dev.vars / Worker 环境变量（兼容回退）";
+  document.getElementById("healthDetails").innerHTML = [
+    ["服务版本", data.version],
+    ["运行配置来源", sourceLabel],
+    [
+      "云端配置更新时间",
+      data.configUpdatedAt ? `${formatDate(data.configUpdatedAt)} · ${data.configUpdatedByDevice || "-"}` : "-"
+    ],
+    ["密码门锁", data.authEnabled ? (data.authenticated ? "已解锁" : "已上锁") : "未设置（本地预览）"],
+    ["R2 金库绑定", data.r2Bound ? "已绑定" : "未绑定"],
+    ["兼容 LLM 接口", data.llmConfigured ? "已就绪" : "未配置"],
+    ["Bucket 前缀", data.vaultPrefix],
+    ["设备标识", data.deviceId]
+  ]
+    .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
+    .join("");
+
+  const err = document.getElementById("configErrorBox");
+  if (data.configError) {
+    err.textContent = `云端配置读取失败，已回退到环境变量：${data.configError}`;
+    err.hidden = false;
+  } else {
+    err.hidden = true;
+  }
+}
+
+function renderEndpoints() {
+  const list = document.getElementById("endpointList");
+  const endpoints = endpointList();
+  if (endpoints.length === 0) {
+    list.innerHTML = `<p class="form-hint">尚未配置模型端点。</p>`;
+    return;
+  }
+  list.innerHTML = endpoints
+    .map(
+      (e) => `<div class="endpoint-item ${e.enabled ? "" : "disabled"}">
+        <div class="endpoint-main">
+          <strong>${escapeHtml(e.name)}</strong>
+          <span class="endpoint-model">${escapeHtml(e.model || "未设置模型")}</span>
+        </div>
+        <div class="endpoint-flags">
+          ${e.isPrimary ? `<span class="pill primary-pill">主</span>` : `<span class="pill">备</span>`}
+          ${e.enabled ? "" : `<span class="pill disabled-pill">停用</span>`}
+        </div>
+      </div>`
+    )
+    .join("");
 }
 
 function renderPersonaSelector() {
@@ -411,207 +2385,264 @@ function renderPersonaSelector() {
     .join("");
 }
 
-async function loadVault() {
-  const listRes = await fetch("/api/personas", { cache: "no-store" });
-  if (listRes.status === 401) {
-    document.getElementById("loginModal").hidden = false;
+function renderPersonaDetails() {
+  const p = state.vault?.persona;
+  const details = document.getElementById("personaDetails");
+  const updateBtn = document.getElementById("btnRequestPersonaUpdate");
+  const deleteBtn = document.getElementById("btnRequestPersonaDelete");
+  if (!p) {
+    details.innerHTML = `<div><dt>状态</dt><dd>${state.personas.length ? "等待加载..." : "尚未加载人设"}</dd></div>`;
+    updateBtn.disabled = true;
+    deleteBtn.disabled = true;
     return;
   }
-  if (!listRes.ok) {
-    const err = await listRes.json().catch(() => ({}));
-    document.getElementById("pageSubtitle").textContent = err.error || "R2 尚未连接";
+  updateBtn.disabled = false;
+  deleteBtn.disabled = false;
+  const rel = p.relationship;
+  const counts = state.vault.counts;
+  details.innerHTML = [
+    ["当前人设", `${p.displayName || p.name} (${p.id} v${p.version})`],
+    ["简介", p.description || "-"],
+    ["关系定位", rel ? `${rel.relationshipLabel} · 亲密度 ${rel.intimacy}/100` : "-"],
+    ["当前心境", rel?.mood || "-"],
+    ["对你的印象", rel?.impression || "-"],
+    ["人设标签", (p.tags || []).join(" · ") || "-"],
+    [
+      "记忆统计",
+      `共 ${counts.memories}（核心 ${counts.core} / 主题 ${counts.topic} / 手记 ${counts.journal}）${counts.archivedMemories ? ` · 已归档 ${counts.archivedMemories}` : ""}`
+    ],
+    [
+      "资源统计",
+      `${counts.assets} 项${counts.archivedAssets ? ` · 已归档 ${counts.archivedAssets}` : ""} · ${counts.eventFiles} 个事件分片`
+    ]
+  ]
+    .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
+    .join("");
+}
+
+function renderApprovals() {
+  const list = document.getElementById("approvalList");
+  const approvals = state.vault?.approvals || [];
+  if (approvals.length === 0) {
+    list.innerHTML = `<p class="form-hint">还没有申请。手机端的归档、头像、人设变更申请都会出现在这里，并等待电脑端确认。</p>`;
     return;
   }
+  list.innerHTML = approvals
+    .map(
+      (a) => `<div class="approval-item status-${escapeHtml(a.status)}">
+        <div class="approval-head">
+          <strong>${escapeHtml(ACTION_LABELS[a.action] || a.action)}</strong>
+          <span class="badge approval-status status-${escapeHtml(a.status)}">${escapeHtml(APPROVAL_STATUS[a.status] || a.status)}</span>
+        </div>
+        <p class="approval-target">${escapeHtml(a.targetTitle || a.targetId)}</p>
+        ${a.reason ? `<p class="approval-reason">备注：${escapeHtml(a.reason)}</p>` : ""}
+        <div class="approval-meta">${escapeHtml(formatDate(a.requestedAt))} · ${escapeHtml(a.requestedByDevice || "")} · ${escapeHtml(a.id)}</div>
+        ${a.resolutionNote ? `<p class="approval-note">桌面端：${escapeHtml(a.resolutionNote)}</p>` : ""}
+        ${a.status === "pending" ? `<button type="button" class="btn-secondary btn-xs" data-approval-cancel="${escapeHtml(a.id)}">撤回申请</button>` : ""}
+      </div>`
+    )
+    .join("");
+}
 
-  const listData = await listRes.json();
-  state.personas = listData.personas || [];
-  if (state.personas.length === 0) {
-    state.vault = null;
-    renderGallery();
-    renderMemories();
-    renderChatFeed();
-    document.getElementById("pageSubtitle").textContent =
-      "当前 R2 Bucket 为空（本地模拟模式正常；用 dev:remote 可连真实云端）";
+function renderStatus() {
+  renderHealthDetails();
+  renderEndpoints();
+  renderPersonaDetails();
+  renderApprovals();
+  const autoToggle = document.getElementById("chkAutoHandoffNewChat");
+  if (autoToggle) autoToggle.checked = state.autoHandoffNewChat === true;
+}
+
+// ---------------------------------------------------------------------------
+// Header / tabs
+// ---------------------------------------------------------------------------
+
+function currentTabId() {
+  return document.querySelector(".nav-btn.active")?.dataset.tab || "chat";
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("active", panel.id === `tab-${tabId}`);
+  });
+  state.currentTab = tabId;
+  const meta = TAB_META[tabId];
+  if (meta) {
+    document.getElementById("pageTitle").textContent =
+      tabId === "chat" && state.vault?.persona
+        ? state.vault.persona.displayName || state.vault.persona.name
+        : meta.title;
+    document.getElementById("pageSubtitle").textContent = meta.subtitle;
+  }
+}
+
+function renderAvatar(el, asset) {
+  if (asset) {
+    el.innerHTML = `<img src="${thumbUrl(asset)}" alt="avatar" />`;
+  } else {
+    el.textContent = "✦";
+  }
+}
+
+function renderPersonaHeader() {
+  const vault = state.vault;
+  const bondPill = document.getElementById("bondPill");
+  if (!vault?.persona) {
+    bondPill.hidden = true;
+    document.getElementById("brandName").textContent = "CloudSoul";
     return;
   }
+  const p = vault.persona;
+  const displayName = p.displayName || p.name;
+  document.getElementById("brandName").textContent = displayName;
 
-  if (!state.activePersonaId || !state.personas.some((p) => p.id === state.activePersonaId)) {
-    state.activePersonaId = state.personas[0].id;
-    localStorage.setItem("cs_active_persona", state.activePersonaId);
+  const avatarAsset =
+    vault.assets.find((a) => a.id === p.avatarAssetId) ||
+    vault.assets.find((a) => (a.mimeType || "").startsWith("image/"));
+  renderAvatar(document.getElementById("brandAvatar"), avatarAsset);
+  renderAvatar(document.getElementById("mobileAvatar"), avatarAsset);
+
+  if (p.relationship) {
+    const rel = p.relationship;
+    const parts = [rel.relationshipLabel, `♥ ${rel.intimacy}`];
+    if (rel.mood) parts.push(rel.mood);
+    bondPill.textContent = parts.join(" · ");
+    bondPill.hidden = false;
+  } else {
+    bondPill.hidden = true;
   }
-  renderPersonaSelector();
 
-  const vaultRes = await fetch(
-    `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}`,
-    { cache: "no-store" }
-  );
-  if (!vaultRes.ok) return;
-  const vaultData = await vaultRes.json();
-  state.vault = vaultData.vault;
+  if (currentTabId() === "chat") {
+    document.getElementById("pageTitle").textContent = displayName;
+  }
+}
 
-  loadChatHistory(state.activePersonaId);
+function renderAll() {
   renderPersonaHeader();
-  renderChatFeed();
-  renderGallery();
+  renderPersonaSelector();
+  renderChatAll();
   renderMemories();
+  renderGallery();
+  renderStatus();
+}
+
+// ---------------------------------------------------------------------------
+// Data loading / refresh
+// ---------------------------------------------------------------------------
+
+async function refreshVault() {
+  if (!state.activePersonaId) return;
+  try {
+    const res = await api(
+      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=1`
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.vault) return;
+    state.vault = data.vault;
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+    if (state.lightboxAssetId && !document.getElementById("lightboxModal").hidden) {
+      const asset = findAsset(state.lightboxAssetId);
+      if (asset) openLightbox(asset);
+      else closeLightbox();
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) console.error(err);
+  }
+}
+
+async function loadVaultData() {
+  try {
+    const listRes = await api("/api/personas");
+    if (!listRes.ok) {
+      document.getElementById("pageSubtitle").textContent = "R2 尚未连接";
+      return;
+    }
+    const listData = await listRes.json();
+    state.personas = listData.personas || [];
+
+    if (state.personas.length === 0) {
+      state.vault = null;
+      state.sessions = [];
+      state.activePersonaId = "";
+      renderAll();
+      document.getElementById("pageSubtitle").textContent =
+        "当前 R2 Bucket 为空（本地模拟模式正常；用 dev:remote 可连真实云端）";
+      return;
+    }
+
+    const previousPersona = state.activePersonaId;
+    if (!state.activePersonaId || !state.personas.some((p) => p.id === state.activePersonaId)) {
+      state.activePersonaId = state.personas[0].id;
+    }
+    localStorage.setItem("cs_active_persona", state.activePersonaId);
+
+    const vaultRes = await api(
+      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=1`
+    );
+    if (!vaultRes.ok) return;
+    const vaultData = await vaultRes.json();
+    if (!vaultData.vault) return;
+    state.vault = vaultData.vault;
+
+    if (state.sessionsPersonaId !== state.activePersonaId || previousPersona !== state.activePersonaId) {
+      state.pendingAttachments = [];
+      loadSessions(state.activePersonaId);
+      hideChatStatus();
+    }
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) {
+      console.error(err);
+      document.getElementById("pageSubtitle").textContent = "加载金库失败";
+    }
+  }
+}
+
+async function switchPersona(personaId) {
+  if (!personaId || personaId === state.activePersonaId) return;
+  if (state.streaming) {
+    showToast("模型正在生成，请先停止");
+    renderPersonaSelector();
+    return;
+  }
+  state.activePersonaId = personaId;
+  localStorage.setItem("cs_active_persona", personaId);
+  state.endpointChoice = "";
+  state.pendingAttachments = [];
+  hideChatStatus();
+  await loadVaultData();
 }
 
 async function checkHealthAndBoot() {
-  const pill = document.getElementById("healthPill");
-  const text = document.getElementById("healthText");
-  const details = document.getElementById("healthDetails");
-  const modelTag = document.getElementById("chatModelTag");
-
   try {
     const res = await fetch("/api/health", { cache: "no-store" });
     const data = await res.json();
     state.health = data;
-
-    pill.classList.add("ok");
-    text.textContent = data.r2Bound ? "云端在线" : "Worker 在线";
-    document.getElementById("navDeviceTag").textContent = data.deviceId || "mobile-pwa";
-    document.getElementById("authWarnBanner").hidden = Boolean(data.authEnabled);
-    document.getElementById("btnLogout").hidden = !(data.authEnabled && data.authenticated);
-    modelTag.textContent = data.llmConfigured
-      ? `模型: ${data.llmModel}`
-      : "模型未配置（在 .dev.vars 填入 LLM_*）";
-
-    details.innerHTML = [
-      ["服务版本", data.version],
-      ["密码门锁", data.authEnabled ? (data.authenticated ? "已解锁" : "已上锁") : "未设置（本地预览）"],
-      ["R2 金库绑定", data.r2Bound ? "已绑定" : "未绑定"],
-      ["兼容 LLM 接口", data.llmConfigured ? `已就绪 (${data.llmModel})` : "未配置"],
-      ["Bucket 前缀", data.vaultPrefix],
-      ["设备标识", data.deviceId]
-    ]
-      .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
-      .join("");
+    renderHealthDetails();
+    renderEndpoints();
+    renderEndpointSelector();
 
     if (data.authEnabled && !data.authenticated) {
-      document.getElementById("loginModal").hidden = false;
+      showLogin();
       return;
     }
-
     document.getElementById("loginModal").hidden = true;
-    await loadVault();
+    await loadVaultData();
   } catch (err) {
-    text.textContent = "连接失败";
-    details.innerHTML = `<div><dt>错误</dt><dd>${escapeHtml(String(err))}</dd></div>`;
+    document.getElementById("healthText").textContent = "连接失败";
+    document.getElementById("healthDetails").innerHTML = `<div><dt>错误</dt><dd>${escapeHtml(String(err))}</dd></div>`;
   }
 }
 
-async function sendChatMessage(text) {
-  const feed = document.getElementById("chatFeed");
-  const btn = document.getElementById("btnSendChat");
-
-  // Push user message and re-render
-  state.chatHistory.push({ role: "user", content: text });
-  saveChatHistory();
-  renderChatFeed();
-
-  // Create live streaming assistant bubble
-  const assistantBubble = document.createElement("div");
-  assistantBubble.className = "bubble assistant";
-  assistantBubble.textContent = "...";
-  feed.appendChild(assistantBubble);
-  feed.scrollTop = feed.scrollHeight;
-
-  const controller = new AbortController();
-  state.chatAbortController = controller;
-  btn.textContent = "停止";
-
-  let replyText = "";
-  let reasoningStarted = false;
-
-  try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        personaId: state.activePersonaId,
-        messages: state.chatHistory.slice(-20),
-        localTime: new Date().toLocaleString("zh-CN", { hour12: false })
-      })
-    });
-
-    if (res.status === 401) {
-      assistantBubble.remove();
-      document.getElementById("loginModal").hidden = false;
-      return;
-    }
-
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      assistantBubble.className = "bubble error";
-      assistantBubble.textContent = errData.error || `请求失败 (${res.status})`;
-      return;
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() ?? "";
-
-      for (const frame of frames) {
-        for (const rawLine of frame.split("\n")) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-          const payloadStr = line.slice(5).trim();
-          if (!payloadStr) continue;
-          try {
-            const ev = JSON.parse(payloadStr);
-            if (ev.type === "reasoning" && !replyText) {
-              if (!reasoningStarted) {
-                reasoningStarted = true;
-                assistantBubble.innerHTML = `<span class="reasoning-note">思考中...</span>`;
-              }
-            } else if (ev.type === "delta" && ev.content) {
-              replyText += ev.content;
-              assistantBubble.textContent = replyText;
-              feed.scrollTop = feed.scrollHeight;
-            } else if (ev.type === "error") {
-              assistantBubble.className = "bubble error";
-              assistantBubble.textContent = `流式中断: ${ev.error}`;
-            }
-          } catch {
-            // Skip malformed frame
-          }
-        }
-      }
-    }
-
-    if (replyText.trim()) {
-      state.chatHistory.push({ role: "assistant", content: replyText });
-      saveChatHistory();
-    } else if (assistantBubble.textContent === "...") {
-      assistantBubble.className = "bubble error";
-      assistantBubble.textContent = "模型未返回正文内容，请检查模型名与接口配置。";
-    }
-  } catch (err) {
-    if (err.name === "AbortError") {
-      if (replyText.trim()) {
-        state.chatHistory.push({ role: "assistant", content: replyText });
-        saveChatHistory();
-      } else {
-        assistantBubble.textContent = "（已停止生成）";
-      }
-    } else {
-      assistantBubble.className = "bubble error";
-      assistantBubble.textContent = `网络错误: ${err.message}`;
-    }
-  } finally {
-    state.chatAbortController = null;
-    btn.textContent = "发送";
-  }
-}
+// ---------------------------------------------------------------------------
+// Environment info + Service Worker
+// ---------------------------------------------------------------------------
 
 async function registerServiceWorker() {
   const el = document.getElementById("swStatus");
@@ -629,16 +2660,11 @@ async function registerServiceWorker() {
 
 function updateEnvironmentInfo() {
   const standalone =
-    window.matchMedia("(display-mode: standalone)").matches ||
-    window.navigator.standalone === true;
-
-  document.getElementById("displayMode").textContent = standalone
-    ? "独立 App (Standalone)"
-    : "浏览器标签页";
+    window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  document.getElementById("displayMode").textContent = standalone ? "独立 App (Standalone)" : "浏览器标签页";
 
   const updateSize = () => {
-    document.getElementById("viewportSize").textContent =
-      `${window.innerWidth} × ${window.innerHeight}`;
+    document.getElementById("viewportSize").textContent = `${window.innerWidth} × ${window.innerHeight}`;
   };
   updateSize();
   window.addEventListener("resize", updateSize);
@@ -646,11 +2672,24 @@ function updateEnvironmentInfo() {
   const isAppleTouch =
     /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-
   if (isAppleTouch && !standalone) {
     document.getElementById("iosInstallTip").hidden = false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Composer helpers
+// ---------------------------------------------------------------------------
+
+function autoResizeChatInput() {
+  const input = document.getElementById("chatInput");
+  input.style.height = "auto";
+  input.style.height = `${Math.min(140, input.scrollHeight)}px`;
+}
+
+// ---------------------------------------------------------------------------
+// Event wiring
+// ---------------------------------------------------------------------------
 
 function setupEvents() {
   document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -661,176 +2700,152 @@ function setupEvents() {
     document.getElementById("iosInstallTip").hidden = true;
   });
 
-  // Login form
+  // --- Login / logout -------------------------------------------------------
   document.getElementById("loginForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const pwd = document.getElementById("loginPassword").value;
     const errEl = document.getElementById("loginError");
     errEl.hidden = true;
-
-    const res = await fetch("/api/auth/login", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ password: pwd })
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      errEl.textContent = data.error || "解锁失败";
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: pwd })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        errEl.textContent = data.error || "解锁失败";
+        errEl.hidden = false;
+        return;
+      }
+      document.getElementById("loginPassword").value = "";
+      await checkHealthAndBoot();
+    } catch (err) {
+      errEl.textContent = `网络错误：${err.message}`;
       errEl.hidden = false;
-      return;
     }
-    document.getElementById("loginPassword").value = "";
-    await checkHealthAndBoot();
   });
 
   document.getElementById("btnLogout").addEventListener("click", async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
     state.vault = null;
     await checkHealthAndBoot();
   });
 
-  document.getElementById("btnRefreshVault").addEventListener("click", () => {
-    checkHealthAndBoot();
+  document.getElementById("btnRefreshVault").addEventListener("click", async () => {
+    await checkHealthAndBoot();
+    showToast("金库已刷新");
+  });
+
+  document.getElementById("btnRefreshConfig").addEventListener("click", async () => {
+    const btn = document.getElementById("btnRefreshConfig");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/config/refresh", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "刷新配置失败");
+        return;
+      }
+      showToast(
+        data.configError
+          ? "云端配置有误，已回退到环境变量"
+          : data.configSource === "r2"
+            ? "云端配置已刷新"
+            : "当前使用环境变量配置"
+      );
+      await checkHealthAndBoot();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`刷新配置失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   document.getElementById("personaSelect").addEventListener("change", (e) => {
-    state.activePersonaId = e.target.value;
-    localStorage.setItem("cs_active_persona", state.activePersonaId);
-    loadVault();
+    switchPersona(e.target.value);
   });
 
-  document.getElementById("btnClearChat").addEventListener("click", () => {
-    if (state.chatAbortController) {
-      state.chatAbortController.abort();
-    }
-    state.chatHistory = [];
-    saveChatHistory();
-    renderChatFeed();
-  });
-
-  document.getElementById("btnSaveChatMemory").addEventListener("click", () => {
-    if (state.chatHistory.length === 0) {
-      showToast("先聊两句再存成手记吧~");
+  // --- Chat: sessions -------------------------------------------------------
+  document.getElementById("btnNewSession").addEventListener("click", newChatSession);
+  document.getElementById("chatSessionList").addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-session-id]");
+    if (pick) {
+      switchSession(pick.dataset.sessionId);
+      document.getElementById("chatSessionMenu").open = false;
       return;
     }
-    const recent = state.chatHistory.slice(-4);
-    const draft = recent
-      .map((m) => `${m.role === "user" ? "我" : state.vault?.persona?.displayName || "TA"}：${m.content}`)
-      .join("\n\n");
-    openMemoryModal({
-      title: `${localStampNow()} 随身小屋对话摘录`,
-      tags: "手机端, 对话摘录",
-      mood: "心动",
-      content: draft
-    });
-  });
-
-  document.getElementById("btnNewMemory").addEventListener("click", () => {
-    openMemoryModal();
-  });
-
-  document.getElementById("btnCloseMemoryModal").addEventListener("click", closeMemoryModal);
-  document.getElementById("btnCancelMemory").addEventListener("click", closeMemoryModal);
-  document.getElementById("memoryModal").addEventListener("click", (e) => {
-    if (e.target.id === "memoryModal") closeMemoryModal();
-  });
-
-  document.getElementById("memoryForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const errEl = document.getElementById("memError");
-    const submitBtn = document.getElementById("btnSubmitMemory");
-    errEl.hidden = true;
-
-    const title = document.getElementById("memTitle").value.trim();
-    const content = document.getElementById("memContent").value.trim();
-    const layer = document.getElementById("memLayer").value;
-    const mood = document.getElementById("memMood").value.trim();
-    const importance = Number(document.getElementById("memImportance").value) || 4;
-    const tags = document
-      .getElementById("memTags")
-      .value.split(/[,，\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    if (!title || !content) {
-      errEl.textContent = "标题和正文不能为空";
-      errEl.hidden = false;
+    const rename = e.target.closest("[data-rename-session]");
+    if (rename) {
+      renameSession(rename.dataset.renameSession);
       return;
     }
+    const del = e.target.closest("[data-delete-session]");
+    if (del) {
+      deleteSession(del.dataset.deleteSession);
+    }
+  });
 
-    submitBtn.disabled = true;
-    submitBtn.textContent = "同步中...";
+  document.getElementById("chatEndpointSelect").addEventListener("change", (e) => {
+    state.endpointChoice = e.target.value || "";
+  });
+
+  // --- Chat: feed actions ---------------------------------------------------
+  document.getElementById("chatFeed").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-chat-action]");
+    if (!btn) return;
+    const article = btn.closest(".msg");
+    const messageId = article?.dataset.msgId;
+    if (!messageId) return;
+    const session = currentSession();
+    const msg = session?.messages.find((m) => m.id === messageId);
+    if (!msg) return;
+    const action = btn.dataset.chatAction;
+    if (action === "copy") {
+      try {
+        await navigator.clipboard.writeText(msg.content || "");
+        showToast("已复制");
+      } catch {
+        showToast("复制失败，请长按文字手动复制");
+      }
+    } else if (action === "regenerate") {
+      await regenerateMessage(messageId);
+    } else if (action === "edit-resend") {
+      editAndResend(messageId);
+    } else if (action === "continue") {
+      await continueMessage(messageId);
+    } else if (action === "retry-fallback") {
+      await retryWithFallback(messageId);
+    } else if (action === "proposal-save") {
+      await quickSaveProposal(messageId);
+    } else if (action === "proposal-edit") {
+      editProposal(messageId);
+    } else if (action === "proposal-ignore") {
+      ignoreProposal(messageId);
+    }
+  });
+
+  // Copy buttons inside fenced code blocks (delegated document-wide).
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-copy-code]");
+    if (!btn) return;
+    const code = btn.closest(".md-code-block")?.querySelector("code");
+    if (!code) return;
     try {
-      const res = await fetch("/api/memories", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          personaId: state.activePersonaId,
-          title,
-          content,
-          layer,
-          mood,
-          importance,
-          tags
-        })
-      });
-      if (res.status === 401) {
-        closeMemoryModal();
-        document.getElementById("loginModal").hidden = false;
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        errEl.textContent = data.error || "写入失败";
-        errEl.hidden = false;
-        return;
-      }
-      closeMemoryModal();
-      showToast("已写入云端金库，电脑端同步即见！");
-      await loadVault();
-    } catch (err) {
-      errEl.textContent = `网络错误: ${err.message}`;
-      errEl.hidden = false;
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "同步到云端";
+      await navigator.clipboard.writeText(code.textContent || "");
+      showToast("代码已复制");
+    } catch {
+      showToast("复制失败");
     }
   });
 
-  // Memory filters
-  document.querySelectorAll("#memoryLayerFilters .chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#memoryLayerFilters .chip").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.memoryLayer = btn.dataset.layer;
-      renderMemories();
-    });
-  });
-
-  document.getElementById("memorySearch").addEventListener("input", (e) => {
-    state.memoryQuery = e.target.value;
-    renderMemories();
-  });
-
-  document.getElementById("btnToggleSort").addEventListener("click", (e) => {
-    state.memoryNewestFirst = !state.memoryNewestFirst;
-    e.target.textContent = state.memoryNewestFirst ? "最新优先" : "最早优先";
-    renderMemories();
-  });
-
-  // Lightbox
-  document.getElementById("btnCloseLightbox").addEventListener("click", closeLightbox);
-  document.getElementById("lightboxModal").addEventListener("click", (e) => {
-    if (e.target.id === "lightboxModal") closeLightbox();
-  });
-
-  // Streaming chat composer
+  // --- Chat: composer -------------------------------------------------------
   const input = document.getElementById("chatInput");
-  const autoResize = () => {
-    input.style.height = "auto";
-    input.style.height = `${Math.min(120, input.scrollHeight)}px`;
-  };
-  input.addEventListener("input", autoResize);
+  input.addEventListener("input", autoResizeChatInput);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -840,17 +2855,577 @@ function setupEvents() {
 
   document.getElementById("chatForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (state.chatAbortController) {
-      state.chatAbortController.abort();
+    if (state.streaming) {
+      state.streaming.controller.abort();
       return;
     }
     const text = input.value.trim();
-    if (!text) return;
+    const hasAttachments = state.pendingAttachments.length > 0;
+    if (!text && !hasAttachments) return;
     input.value = "";
-    autoResize();
-    await sendChatMessage(text);
+    autoResizeChatInput();
+    await sendChatMessage(text || "请查看这张图片。");
+  });
+
+  document.getElementById("btnPickChatImage").addEventListener("click", () => {
+    const picker = document.getElementById("chatImageInput");
+    picker.value = "";
+    picker.click();
+  });
+  document.getElementById("btnOpenCamera").addEventListener("click", () => {
+    const picker = document.getElementById("chatCameraInput");
+    picker.value = "";
+    picker.click();
+  });
+  document.getElementById("chatImageInput").addEventListener("change", async (e) => {
+    await handleChatImageFiles(e.target.files);
+    e.target.value = "";
+  });
+  document.getElementById("chatCameraInput").addEventListener("change", async (e) => {
+    await handleChatImageFiles(e.target.files);
+    e.target.value = "";
+  });
+  document.getElementById("btnPickGalleryAsset").addEventListener("click", openAssetPicker);
+  document.getElementById("attachmentPreview").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-attachment]");
+    if (!btn) return;
+    state.pendingAttachments = state.pendingAttachments.filter((a) => a.id !== btn.dataset.removeAttachment);
+    renderAttachmentBar();
+  });
+
+  document.getElementById("btnSummarizeMemory").addEventListener("click", summarizeChatToMemory);
+
+  // --- Chat: handoff (跨端 / 跨对话) ------------------------------------------
+  document.getElementById("btnHandoffOpen").addEventListener("click", openHandoffModal);
+  document.getElementById("handoffAutoBar").addEventListener("click", async (e) => {
+    const btn = e.target.closest("#btnHandoffBarComplete");
+    if (!btn) return;
+    const ok = await setHandoffLifecycleStatus("completed");
+    if (ok) showToast("已标记为已完成接力");
+  });
+  document.getElementById("chkAutoHandoffNewChat").addEventListener("change", (e) => {
+    setAutoHandoffNewChat(e.target.checked);
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+  });
+  document.getElementById("chkHandoffAutoNewChat").addEventListener("change", (e) => {
+    setAutoHandoffNewChat(e.target.checked);
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+  });
+  document.getElementById("btnHandoffAccept").addEventListener("click", acceptHandoffFromModal);
+  document.getElementById("btnHandoffNewChatWith").addEventListener("click", () => {
+    newChatWithHandoff(state.vault?.handoff || null);
+  });
+  document.getElementById("btnHandoffMarkComplete").addEventListener("click", async () => {
+    const ok = await setHandoffLifecycleStatus("completed");
+    if (ok) {
+      renderHandoffModal();
+      showToast("已将接力标记为完成");
+    }
+  });
+  document.getElementById("btnHandoffReactivate").addEventListener("click", async () => {
+    const ok = await setHandoffLifecycleStatus("active");
+    if (ok) {
+      renderHandoffModal();
+      showToast("已重新激活为待接力");
+    }
+  });
+  document.getElementById("btnHandoffAiDraft").addEventListener("click", generateHandoffDraftWithAi);
+  document.getElementById("btnSubmitHandoff").addEventListener("click", () => submitHandoffFromModal(false));
+  document.getElementById("btnSubmitHandoffNewChat").addEventListener("click", () =>
+    submitHandoffFromModal(true)
+  );
+
+  // --- Journal --------------------------------------------------------------
+  document.getElementById("memoryLayerFilters").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-layer]");
+    if (chip) {
+      state.memoryLayer = chip.dataset.layer;
+      document.querySelectorAll("#memoryLayerFilters [data-layer]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.layer === state.memoryLayer);
+      });
+      renderMemories();
+      return;
+    }
+    if (e.target.closest("#chipAutoMemory")) {
+      state.memoryAutoOnly = !state.memoryAutoOnly;
+      const chipEl = document.getElementById("chipAutoMemory");
+      chipEl.classList.toggle("active", state.memoryAutoOnly);
+      chipEl.setAttribute("aria-pressed", String(state.memoryAutoOnly));
+      renderMemories();
+    }
+  });
+
+  document.getElementById("btnMemoryViewCards").addEventListener("click", () => {
+    state.memoryView = "cards";
+    document.getElementById("btnMemoryViewCards").classList.add("active");
+    document.getElementById("btnMemoryViewTimeline").classList.remove("active");
+    renderMemories();
+  });
+  document.getElementById("btnMemoryViewTimeline").addEventListener("click", () => {
+    state.memoryView = "timeline";
+    document.getElementById("btnMemoryViewTimeline").classList.add("active");
+    document.getElementById("btnMemoryViewCards").classList.remove("active");
+    renderMemories();
+  });
+
+  document.getElementById("chkMemoryArchived").addEventListener("change", (e) => {
+    state.memoryShowArchived = e.target.checked;
+    renderMemories();
+  });
+
+  document.getElementById("memorySearch").addEventListener("input", (e) => {
+    state.memoryQuery = e.target.value;
+    renderMemories();
+  });
+
+  document.getElementById("btnToggleSort").addEventListener("click", () => {
+    state.memoryNewestFirst = !state.memoryNewestFirst;
+    document.getElementById("btnToggleSort").textContent = state.memoryNewestFirst ? "最新优先" : "最早优先";
+    renderMemories();
+  });
+
+  document.getElementById("btnNewMemory").addEventListener("click", () => {
+    state.memoryDraftContext = null;
+    openMemoryModal();
+  });
+
+  document.getElementById("memoryList").addEventListener("click", (e) => {
+    const linked = e.target.closest("[data-memory-linked-asset]");
+    if (linked) {
+      const asset = findAsset(linked.dataset.memoryLinkedAsset);
+      if (asset) openLightbox(asset);
+      return;
+    }
+    const actionBtn = e.target.closest("[data-memory-action]");
+    if (!actionBtn) return;
+    const card = actionBtn.closest("[data-memory-id]");
+    const memoryId = card?.dataset.memoryId;
+    if (!memoryId) return;
+    if (actionBtn.dataset.memoryAction === "edit") editMemoryById(memoryId);
+    else if (actionBtn.dataset.memoryAction === "request-archive") requestArchiveMemory(memoryId);
+  });
+
+  document.getElementById("memLayer").addEventListener("change", updateMemoryTopicVisibility);
+  document.getElementById("memAssetPicker").addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-pick-asset]");
+    if (!pick) return;
+    const id = pick.dataset.pickAsset;
+    if (state.memoryAssetSelection.has(id)) state.memoryAssetSelection.delete(id);
+    else state.memoryAssetSelection.add(id);
+    pick.classList.toggle("selected", state.memoryAssetSelection.has(id));
+  });
+  document.getElementById("memoryForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("memError");
+    errEl.hidden = true;
+    const title = document.getElementById("memTitle").value.trim();
+    const content = document.getElementById("memContent").value.trim();
+    const layer = document.getElementById("memLayer").value;
+    const mood = document.getElementById("memMood").value.trim();
+    const topic = document.getElementById("memTopic").value.trim();
+    const importance = Number(document.getElementById("memImportance").value) || 4;
+    const tags = splitTags(document.getElementById("memTags").value);
+    if (!title || !content) {
+      errEl.textContent = "标题和正文不能为空";
+      errEl.hidden = false;
+      return;
+    }
+    const submitBtn = document.getElementById("btnSubmitMemory");
+    submitBtn.disabled = true;
+    const originalLabel = submitBtn.textContent;
+    submitBtn.textContent = "同步中...";
+    try {
+      const res = await api("/api/memories", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          personaId: state.activePersonaId,
+          ...(state.editingMemoryId ? { id: state.editingMemoryId } : {}),
+          title,
+          content,
+          layer,
+          ...(layer === "topic" ? { topic } : {}),
+          mood,
+          importance,
+          tags,
+          linkedAssetIds: Array.from(state.memoryAssetSelection)
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || "写入失败";
+        errEl.hidden = false;
+        return;
+      }
+      const context = state.memoryDraftContext;
+      const wasEditing = Boolean(state.editingMemoryId);
+      closeMemoryModal();
+      if (context && context.proposalMessageId) {
+        const session = currentSession();
+        const proposalMsg = session?.messages.find((m) => m.id === context.proposalMessageId);
+        if (proposalMsg && proposalMsg.memoryProposal) {
+          proposalMsg.memoryProposal.state = "saved";
+          saveSessions();
+          renderChatFeed();
+        }
+      }
+      showToast(wasEditing ? "已保存记忆修改" : "已写入云端金库，电脑端同步即见！");
+      await refreshVault();
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      errEl.textContent = `网络错误：${err.message}`;
+      errEl.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = originalLabel;
+    }
+  });
+  document.getElementById("btnCloseMemoryModal").addEventListener("click", closeMemoryModal);
+  document.getElementById("btnCancelMemory").addEventListener("click", closeMemoryModal);
+  document.getElementById("memoryModal").addEventListener("click", (e) => {
+    if (e.target.id === "memoryModal") closeMemoryModal();
+  });
+
+  // --- Gallery --------------------------------------------------------------
+  document.getElementById("btnGalleryViewGrid").addEventListener("click", () => {
+    state.galleryView = "grid";
+    renderGallery();
+  });
+  document.getElementById("btnGalleryViewList").addEventListener("click", () => {
+    state.galleryView = "list";
+    renderGallery();
+  });
+  document.getElementById("gallerySearch").addEventListener("input", (e) => {
+    state.galleryQuery = e.target.value;
+    renderGallery();
+  });
+  document.getElementById("chkGalleryArchived").addEventListener("change", (e) => {
+    state.galleryShowArchived = e.target.checked;
+    renderGallery();
+  });
+  document.getElementById("galleryTagFilters").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-gallery-tag]");
+    if (!chip) return;
+    state.galleryTag = chip.dataset.galleryTag;
+    renderGallery();
+  });
+  document.getElementById("galleryGrid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-asset-id]");
+    if (!card) return;
+    const asset = findAsset(card.dataset.assetId);
+    if (asset) openLightbox(asset);
+  });
+
+  document.getElementById("btnUploadAsset").addEventListener("click", openUploadModal);
+  document.getElementById("btnPickUploadFile").addEventListener("click", () => {
+    const picker = document.getElementById("uploadFileInput");
+    picker.value = "";
+    picker.click();
+  });
+  document.getElementById("uploadFileInput").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) await handleUploadFile(file);
+  });
+  document.getElementById("uploadAssetForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("uploadError");
+    errEl.hidden = true;
+    const draft = state.uploadDraft;
+    if (!draft.file) {
+      errEl.textContent = "请先选择要上传的图片";
+      errEl.hidden = false;
+      return;
+    }
+    const btn = document.getElementById("btnSubmitUpload");
+    btn.disabled = true;
+    btn.textContent = "上传中...";
+    try {
+      const form = new FormData();
+      form.append("file", draft.file, draft.file.name || "image.jpg");
+      if (draft.thumbBlob) form.append("thumb", draft.thumbBlob, "thumb.webp");
+      form.append("personaId", state.activePersonaId);
+      form.append("summary", document.getElementById("uploadSummary").value.trim());
+      form.append("tags", document.getElementById("uploadTags").value.trim());
+      form.append("filename", document.getElementById("uploadFilename").value.trim() || draft.file.name);
+      const res = await api("/api/assets", { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || "上传失败";
+        errEl.hidden = false;
+        return;
+      }
+      closeUploadModal();
+      showToast(data.deduped ? "资源库已有相同图片，已复用" : "已上传到资源库");
+      await refreshVault();
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      errEl.textContent = `网络错误：${err.message}`;
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "上传到资源库";
+    }
+  });
+  document.getElementById("btnCloseUpload").addEventListener("click", closeUploadModal);
+  document.getElementById("btnCancelUpload").addEventListener("click", closeUploadModal);
+  document.getElementById("uploadAssetModal").addEventListener("click", (e) => {
+    if (e.target.id === "uploadAssetModal") closeUploadModal();
+  });
+
+  // --- Lightbox -------------------------------------------------------------
+  document.getElementById("btnCloseLightbox").addEventListener("click", closeLightbox);
+  document.getElementById("lightboxModal").addEventListener("click", (e) => {
+    if (e.target.id === "lightboxModal") closeLightbox();
+  });
+  document.getElementById("lightboxActions").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-lb-action]");
+    if (!btn) return;
+    const asset = state.lightboxAssetId ? findAsset(state.lightboxAssetId) : null;
+    if (!asset) return;
+    const action = btn.dataset.lbAction;
+    if (action === "download") {
+      await downloadLightboxAsset();
+    } else if (action === "edit") {
+      document.getElementById("assetEditSummary").value = asset.summary || "";
+      document.getElementById("assetEditTags").value = (asset.tags || []).join(", ");
+      document.getElementById("lightboxEditForm").hidden = false;
+      document.getElementById("assetEditSummary").focus();
+    } else if (action === "set-avatar") {
+      openApprovalModal({
+        action: "asset.set_avatar",
+        targetId: asset.id,
+        title: "申请设为头像",
+        prompt: `申请把「${asset.filename}」设为当前人设头像？需在电脑端确认后生效。`
+      });
+    } else if (action === "archive") {
+      openApprovalModal({
+        action: "asset.archive",
+        targetId: asset.id,
+        title: "申请归档/删除资源",
+        prompt: `申请归档「${asset.filename}」？手机端不会直接删除资源，需在电脑端确认。`
+      });
+    }
+  });
+
+  document.getElementById("assetEditCancel").addEventListener("click", () => {
+    document.getElementById("lightboxEditForm").hidden = true;
+  });
+  document.getElementById("lightboxEditForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const asset = state.lightboxAssetId ? findAsset(state.lightboxAssetId) : null;
+    if (!asset) return;
+    const btn = document.getElementById("assetEditSave");
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/assets/${encodeURIComponent(asset.id)}?personaId=${encodeURIComponent(asset.personaId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          summary: document.getElementById("assetEditSummary").value.trim(),
+          tags: splitTags(document.getElementById("assetEditTags").value)
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "保存资源修改失败");
+        return;
+      }
+      document.getElementById("lightboxEditForm").hidden = true;
+      showToast("已保存摘要与标签");
+      await refreshVault();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`保存失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // --- Approval modal -------------------------------------------------------
+  document.getElementById("approvalForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const draft = state.approvalDraft;
+    if (!draft) return;
+    const errEl = document.getElementById("approvalError");
+    errEl.hidden = true;
+    const btn = document.getElementById("btnSubmitApproval");
+    btn.disabled = true;
+    try {
+      const reason = document.getElementById("approvalReason").value.trim();
+      const res = await api("/api/approvals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          personaId: state.activePersonaId,
+          action: draft.action,
+          targetId: draft.targetId,
+          ...(reason ? { reason } : {}),
+          ...(draft.payload ? { payload: draft.payload } : {})
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || "提交申请失败";
+        errEl.hidden = false;
+        return;
+      }
+      closeApprovalModal();
+      showToast(data.deduped ? "已有相同的待确认申请" : "已提交给桌面端，等待确认");
+      await refreshVault();
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      errEl.textContent = `网络错误：${err.message}`;
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btnCloseApproval").addEventListener("click", closeApprovalModal);
+  document.getElementById("btnCancelApproval").addEventListener("click", closeApprovalModal);
+  document.getElementById("approvalModal").addEventListener("click", (e) => {
+    if (e.target.id === "approvalModal") closeApprovalModal();
+  });
+
+  // --- Persona edit request modal ------------------------------------------
+  document.getElementById("btnRequestPersonaUpdate").addEventListener("click", openPersonaEditModal);
+  document.getElementById("btnRequestPersonaDelete").addEventListener("click", () => {
+    const p = state.vault?.persona;
+    if (!p) return;
+    openApprovalModal({
+      action: "persona.delete",
+      targetId: p.id,
+      title: "申请删除人设",
+      prompt: `申请删除人设「${p.displayName || p.name}」？手机端不会直接删除人设；需在电脑端二次确认后才会生效。`
+    });
+  });
+  document.getElementById("btnClosePersonaEdit").addEventListener("click", closePersonaEditModal);
+  document.getElementById("btnCancelPersonaEdit").addEventListener("click", closePersonaEditModal);
+  document.getElementById("personaEditModal").addEventListener("click", (e) => {
+    if (e.target.id === "personaEditModal") closePersonaEditModal();
+  });
+  document.getElementById("personaEditForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("personaEditError");
+    errEl.hidden = true;
+    const p = state.vault?.persona;
+    if (!p) return;
+    const displayName = document.getElementById("peDisplayName").value.trim();
+    if (!displayName) {
+      errEl.textContent = "显示名不能为空";
+      errEl.hidden = false;
+      return;
+    }
+    const intimacyNum = Number(document.getElementById("peIntimacy").value);
+    const payload = {
+      displayName,
+      description: document.getElementById("peDescription").value.trim(),
+      relationship: {
+        relationshipLabel: document.getElementById("peRelLabel").value.trim(),
+        intimacy: Number.isFinite(intimacyNum) ? Math.max(0, Math.min(100, Math.round(intimacyNum))) : 50,
+        mood: document.getElementById("peMood").value.trim(),
+        impression: document.getElementById("peImpression").value.trim()
+      },
+      tags: splitTags(document.getElementById("peTags").value)
+    };
+    const btn = e.target.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/approvals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          personaId: state.activePersonaId,
+          action: "persona.update",
+          targetId: p.id,
+          reason: document.getElementById("peReason").value.trim() || undefined,
+          payload
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || "提交申请失败";
+        errEl.hidden = false;
+        return;
+      }
+      closePersonaEditModal();
+      showToast(data.deduped ? "已有相同的待确认申请" : "已提交修改人设申请，等待电脑端确认");
+      await refreshVault();
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      errEl.textContent = `网络错误：${err.message}`;
+      errEl.hidden = false;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // --- Approvals list: withdraw --------------------------------------------
+  document.getElementById("approvalList").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-approval-cancel]");
+    if (!btn) return;
+    const id = btn.dataset.approvalCancel;
+    if (!window.confirm("撤回这条申请？撤回后电脑端将不再处理它。")) return;
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/approvals/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.error || "撤回失败");
+        return;
+      }
+      showToast("已撤回申请");
+      await refreshVault();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`撤回失败：${err.message}`);
+    }
+  });
+
+  // --- Asset picker modal (gallery images for chat) -------------------------
+  document.getElementById("btnCloseAssetPicker").addEventListener("click", closeAssetPicker);
+  document.getElementById("btnCancelAssetPicker").addEventListener("click", closeAssetPicker);
+  document.getElementById("assetPickerModal").addEventListener("click", (e) => {
+    if (e.target.id === "assetPickerModal") closeAssetPicker();
+  });
+  document.getElementById("assetPickerGrid").addEventListener("click", async (e) => {
+    const pick = e.target.closest("[data-pick-gallery-asset]");
+    if (!pick) return;
+    const asset = findAsset(pick.dataset.pickGalleryAsset);
+    if (asset) await pickGalleryAsset(asset);
+  });
+
+  // --- Handoff modal close --------------------------------------------------
+  document.getElementById("btnCloseHandoff").addEventListener("click", closeHandoffModal);
+  document.getElementById("btnCancelHandoff").addEventListener("click", closeHandoffModal);
+  document.getElementById("handoffModal").addEventListener("click", (e) => {
+    if (e.target.id === "handoffModal") closeHandoffModal();
+  });
+
+  // --- Escape closes the topmost open modal ---------------------------------
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!document.getElementById("loginModal").hidden) return; // login must stay
+    const closers = [
+      ["lightboxModal", closeLightbox],
+      ["approvalModal", closeApprovalModal],
+      ["memoryModal", closeMemoryModal],
+      ["personaEditModal", closePersonaEditModal],
+      ["uploadAssetModal", closeUploadModal],
+      ["handoffModal", closeHandoffModal],
+      ["assetPickerModal", closeAssetPicker]
+    ];
+    for (const [id, close] of closers) {
+      if (!document.getElementById(id).hidden) {
+        close();
+        break;
+      }
+    }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
 
 setupEvents();
 updateEnvironmentInfo();

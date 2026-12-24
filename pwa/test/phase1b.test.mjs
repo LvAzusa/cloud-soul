@@ -1,0 +1,1463 @@
+/**
+ * Phase 1B verification suite.
+ *
+ * Run with: npm test (Node >= 22.18 / 24 — uses native TypeScript type stripping to import
+ * the Worker TypeScript modules directly, plus Node's native WebCrypto + node:crypto).
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+
+import {
+  clearRuntimeConfigCache,
+  createDefaultPwaRetryPolicy,
+  decryptRuntimeConfigEnvelope,
+  loadRuntimeConfig
+} from "../src/config.ts";
+import {
+  createSessionCookie,
+  hashPwaPassword,
+  isRequestAuthenticated,
+  verifyPassword,
+  verifyPwaPasswordHash
+} from "../src/auth.ts";
+import {
+  buildHandoffFallback,
+  MemoryTagFilter,
+  orderCandidateEndpoints,
+  parseMemoryProposal,
+  resetLlmRouterState,
+  streamCompatibleChat,
+  summarizeHandoffFromChat,
+  summarizeMemory
+} from "../src/chat.ts";
+import { readHandoff } from "../src/vault.ts";
+import worker from "../src/worker.ts";
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const MASTER_KEY = "phase1b-test-master-key";
+const CONFIG_KEY = "cloud-soul/pwa/runtime-config.enc.json";
+
+class FakeBucket {
+  constructor() {
+    this.objects = new Map();
+  }
+
+  seed(key, value, contentType) {
+    let bytes;
+    if (typeof value === "string") bytes = encoder.encode(value);
+    else if (value instanceof Uint8Array) bytes = value.slice();
+    else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value.slice(0));
+    else throw new Error("FakeBucket.seed expects string / Uint8Array / ArrayBuffer");
+    this.objects.set(key, { bytes, contentType });
+  }
+
+  text(key) {
+    const entry = this.objects.get(key);
+    return entry ? decoder.decode(entry.bytes) : "";
+  }
+
+  async get(key) {
+    const entry = this.objects.get(key);
+    if (!entry) return null;
+    const bytes = entry.bytes.slice();
+    return {
+      key,
+      httpEtag: `"etag-${key.length}"`,
+      httpMetadata: entry.contentType ? { contentType: entry.contentType } : undefined,
+      text: async () => decoder.decode(bytes),
+      json: async () => JSON.parse(decoder.decode(bytes)),
+      arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      body: new Blob([bytes]).stream()
+    };
+  }
+
+  async head(key) {
+    const entry = this.objects.get(key);
+    if (!entry) return null;
+    return { key, size: entry.bytes.byteLength, httpEtag: `"etag-${key.length}"` };
+  }
+
+  async put(key, value, options) {
+    let bytes;
+    if (typeof value === "string") bytes = encoder.encode(value);
+    else if (value instanceof Uint8Array) bytes = value.slice();
+    else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value.slice(0));
+    else if (value && typeof value.arrayBuffer === "function") {
+      bytes = new Uint8Array(await value.arrayBuffer());
+    } else if (ArrayBuffer.isView(value)) {
+      bytes = new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength));
+    } else {
+      throw new Error("FakeBucket.put: unsupported value");
+    }
+    this.objects.set(key, {
+      bytes,
+      contentType: options?.httpMetadata?.contentType
+    });
+    return { key, httpEtag: `"etag-${key.length}"` };
+  }
+
+  async delete(key) {
+    this.objects.delete(key);
+  }
+
+  async list({ prefix = "", cursor, limit = 1000 } = {}) {
+    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+    const start = cursor ? Number(cursor) : 0;
+    const slice = keys.slice(start, start + limit);
+    const next = start + limit;
+    return {
+      objects: slice.map((key) => ({
+        key,
+        size: this.objects.get(key).bytes.byteLength,
+        httpEtag: `"etag-${key.length}"`
+      })),
+      truncated: next < keys.length,
+      cursor: next < keys.length ? String(next) : undefined
+    };
+  }
+}
+
+function nodeEncrypt(config, masterKey) {
+  const salt = crypto.randomBytes(16).toString("base64url");
+  const iv = crypto.randomBytes(12);
+  const key = crypto
+    .createHash("sha256")
+    .update(`cloud-soul-pwa-config-v1:${masterKey.trim()}:${salt}`, "utf8")
+    .digest();
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+  const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(config), "utf8")), cipher.final()]);
+  const ct = Buffer.concat([ciphertext, cipher.getAuthTag()]).toString("base64url");
+  return {
+    v: 1,
+    alg: "AES-256-GCM",
+    kdf: "SHA-256",
+    salt,
+    iv: iv.toString("base64url"),
+    ct,
+    updatedAt: config.updatedAt,
+    updatedByDevice: config.updatedByDevice
+  };
+}
+
+function makePasswordAuth(password, authVersion = 1) {
+  const passwordSalt = crypto.randomBytes(16).toString("base64url");
+  const passwordHash = crypto
+    .createHash("sha256")
+    .update(`cloud-soul-pwa-pw-v1:${passwordSalt}:${String(password).trim()}`, "utf8")
+    .digest("hex");
+  return { enabled: true, passwordSalt, passwordHash, authVersion };
+}
+
+function makeConfig(overrides = {}) {
+  const base = {
+    schemaVersion: 1,
+    pwaUrl: "https://cloud-soul-pwa.example.test",
+    auth: { ...makePasswordAuth("phase1b-password", 7) },
+    llm: {
+      primary: {
+        id: "primary",
+        name: "主模型",
+        baseUrl: "https://primary.test/v1",
+        apiKey: "PRIMARY-SECRET-KEY-123",
+        model: "primary-model",
+        enabled: true
+      },
+      fallbacks: [
+        {
+          id: "fallback-1",
+          name: "备用一号",
+          baseUrl: "https://fallback.test/v1",
+          apiKey: "FALLBACK-SECRET-KEY-456",
+          model: "fallback-model",
+          enabled: true
+        }
+      ],
+      retryPolicy: {
+        requestTimeoutMs: 1000,
+        retryCount: 2,
+        retryDelayMs: 1,
+        backoffMultiplier: 1,
+        retryStatusCodes: [429, 502, 503, 504],
+        cooldownMs: 60000
+      },
+      allowClientModelSwitch: true
+    },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true },
+    updatedAt: "2026-12-24T02:00:00.000Z",
+    updatedByDevice: "desktop-test"
+  };
+  return {
+    ...base,
+    ...overrides,
+    auth: overrides.auth ? { ...base.auth, ...overrides.auth } : base.auth,
+    llm: overrides.llm ? { ...base.llm, ...overrides.llm, retryPolicy: { ...base.llm.retryPolicy, ...(overrides.llm.retryPolicy || {}) } } : base.llm,
+    features: overrides.features ? { ...base.features, ...overrides.features } : base.features
+  };
+}
+
+function makeVault(overrides = {}) {
+  const now = "2026-12-24T02:00:00.000Z";
+  return {
+    persona: {
+      id: "luna",
+      name: "Luna",
+      displayName: "露娜",
+      description: "一位温柔的旅伴",
+      systemPrompt: "你是露娜，一位温柔而清醒的旅伴。",
+      anchorSummary: "清晨相遇",
+      tags: ["测试"],
+      relationship: {
+        intimacy: 62,
+        relationshipLabel: "朋友",
+        mood: "平静",
+        impression: "细心",
+        updatedAt: now,
+        updatedBy: "user"
+      },
+      version: 1,
+      updatedAt: now,
+      updatedByDevice: "desktop-test"
+    },
+    memories: [],
+    assets: [],
+    counts: {
+      memories: 0,
+      core: 0,
+      topic: 0,
+      journal: 0,
+      assets: 0,
+      eventFiles: 0,
+      archivedMemories: 0,
+      archivedAssets: 0
+    },
+    ...overrides
+  };
+}
+
+function sseResponse(chunks, status = 200) {
+  const body =
+    chunks
+      .map((content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+      .join("") + "data: [DONE]\n\n";
+  return new Response(body, {
+    status,
+    headers: { "content-type": "text/event-stream; charset=utf-8" }
+  });
+}
+
+function parseSse(text) {
+  const events = [];
+  for (const block of text.split(/\n\n/)) {
+    const dataLines = block
+      .split(/\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim());
+    for (const data of dataLines) {
+      if (!data || data === "[DONE]") continue;
+      try {
+        events.push(JSON.parse(data));
+      } catch {
+        // ignore non-JSON frames
+      }
+    }
+  }
+  return events;
+}
+
+async function withMockFetch(handler, run) {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    let parsedBody = null;
+    if (typeof init?.body === "string") {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = null;
+      }
+    }
+    const call = { url, init, body: parsedBody };
+    calls.push(call);
+    return handler(url, init, call);
+  };
+  try {
+    return await run(calls);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+function cookieTokenFromSetCookie(setCookie) {
+  return decodeURIComponent(setCookie.split(";")[0].slice("cs_session=".length));
+}
+
+function cookieRequest(token) {
+  return new Request("https://pwa.test/api/vault", {
+    headers: { cookie: `cs_session=${encodeURIComponent(token)}` }
+  });
+}
+
+function decodeTokenPayload(token) {
+  return JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
+}
+
+function seedPersona(bucket, persona) {
+  bucket.seed(
+    `cloud-soul/personas/${persona.id}/profile.json`,
+    JSON.stringify(persona)
+  );
+}
+
+function makeWorkerEnv(bucket, overrides = {}) {
+  return {
+    ASSETS: { fetch: async () => new Response("static-asset") },
+    VAULT_BUCKET: bucket,
+    VAULT_PREFIX: "cloud-soul",
+    PWA_DEVICE_ID: "mobile-pwa",
+    PWA_CONFIG_KEY: MASTER_KEY,
+    ...overrides
+  };
+}
+
+async function callWorker(env, path, init = {}) {
+  const res = await worker.fetch(new Request(`https://pwa.test${path}`, init), env);
+  const text = await res.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  return { res, text, body };
+}
+
+function jsonInit(method, body) {
+  return {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body)
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. AES-256-GCM runtime config (Node encrypt → WebCrypto decrypt)
+// ---------------------------------------------------------------------------
+
+test("Node AES-256-GCM envelope decrypts via pwa/src/config.ts and rejects abuse", async () => {
+  const config = makeConfig();
+  const envelope = nodeEncrypt(config, "  phase1b-key-with-spaces  ");
+
+  assert.equal(envelope.v, 1);
+  assert.equal(envelope.alg, "AES-256-GCM");
+  assert.equal(envelope.kdf, "SHA-256");
+  assert.equal(Buffer.from(envelope.salt, "base64url").length, 16);
+  assert.equal(Buffer.from(envelope.iv, "base64url").length, 12);
+
+  const decrypted = await decryptRuntimeConfigEnvelope(envelope, "  phase1b-key-with-spaces  ");
+  assert.deepEqual(decrypted, config);
+  assert.equal(decrypted.llm.primary.apiKey, "PRIMARY-SECRET-KEY-123");
+
+  await assert.rejects(
+    () => decryptRuntimeConfigEnvelope(envelope, "wrong-master-key"),
+    (err) => err.code === "CONFIG_DECRYPT_FAILED" && !String(err.message).includes("PRIMARY-SECRET")
+  );
+
+  const tampered = Buffer.from(envelope.ct, "base64url");
+  tampered[0] ^= 0xff;
+  await assert.rejects(
+    () => decryptRuntimeConfigEnvelope({ ...envelope, ct: tampered.toString("base64url") }, "phase1b-key-with-spaces"),
+    (err) => err.code === "CONFIG_DECRYPT_FAILED"
+  );
+
+  // Wrong salt length / malformed envelope is rejected before decryption.
+  await assert.rejects(
+    () => decryptRuntimeConfigEnvelope({ ...envelope, iv: "AAAA" }, "phase1b-key-with-spaces"),
+    (err) => err.code === "CONFIG_SCHEMA_INVALID"
+  );
+});
+
+test("runtime config loader caches 30s, force-refreshes, and env-falls back with configError", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const env = {
+    VAULT_BUCKET: bucket,
+    VAULT_PREFIX: "cloud-soul",
+    PWA_CONFIG_KEY: MASTER_KEY,
+    APP_PASSWORD: "env-fallback-password",
+    LLM_BASE_URL: "https://env-fallback.test/v1",
+    LLM_API_KEY: "env-fallback-key",
+    LLM_MODEL: "env-fallback-model"
+  };
+
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(makeConfig({ auth: { authVersion: 7 } }), MASTER_KEY)));
+  const first = await loadRuntimeConfig(env);
+  assert.equal(first.source, "r2");
+  assert.equal(first.config.auth.authVersion, 7);
+
+  // Without forceRefresh the isolate keeps serving the cached v7 config.
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(makeConfig({ auth: { authVersion: 8 } }), MASTER_KEY)));
+  const cached = await loadRuntimeConfig(env);
+  assert.equal(cached.config.auth.authVersion, 7);
+
+  const refreshed = await loadRuntimeConfig(env, { forceRefresh: true });
+  assert.equal(refreshed.config.auth.authVersion, 8);
+
+  // PWA_CONFIG_KEY unset → env fallback, same retry policy defaults.
+  const noKey = await loadRuntimeConfig({ ...env, PWA_CONFIG_KEY: undefined });
+  assert.equal(noKey.source, "env");
+  assert.equal(noKey.config.auth.authVersion, 1);
+  assert.equal(noKey.config.auth.enabled, true);
+  assert.equal(noKey.config.llm.primary.baseUrl, "https://env-fallback.test/v1");
+  assert.equal(noKey.config.llm.primary.model, "env-fallback-model");
+  assert.deepEqual(noKey.config.llm.retryPolicy, createDefaultPwaRetryPolicy());
+  assert.equal(noKey.configError, undefined);
+
+  // Missing R2 object with key set → env fallback without configError.
+  clearRuntimeConfigCache();
+  const missing = await loadRuntimeConfig({ ...env, VAULT_BUCKET: new FakeBucket() });
+  assert.equal(missing.source, "env");
+  assert.equal(missing.configError, undefined);
+  assert.equal(missing.config.llm.primary.apiKey, "env-fallback-key");
+
+  // Key set but decrypt fails → env fallback + secret-free configError.
+  clearRuntimeConfigCache();
+  const failed = await loadRuntimeConfig({ ...env, PWA_CONFIG_KEY: "wrong-master-key" });
+  assert.equal(failed.source, "env");
+  assert.ok(failed.configError);
+  assert.equal(failed.configErrorCode, "CONFIG_DECRYPT_FAILED");
+  assert.equal(failed.configError.includes("wrong-master-key"), false);
+  assert.equal(failed.configError.includes("PRIMARY-SECRET"), false);
+  assert.equal(failed.config.llm.primary.model, "env-fallback-model");
+});
+
+// ---------------------------------------------------------------------------
+// 2. Salted password + authVersion session invalidation
+// ---------------------------------------------------------------------------
+
+test("salted password hash matches the desktop contract", async () => {
+  const passwordSalt = crypto.randomBytes(16).toString("base64url");
+  const password = "  Test-only password  ";
+  const expected = crypto
+    .createHash("sha256")
+    .update(`cloud-soul-pwa-pw-v1:${passwordSalt}:${password.trim()}`, "utf8")
+    .digest("hex");
+
+  assert.equal(await hashPwaPassword(password, passwordSalt), expected);
+  assert.equal(await verifyPwaPasswordHash("Test-only password", passwordSalt, expected), true);
+  assert.equal(await verifyPwaPasswordHash("  Test-only password  ", passwordSalt, expected), true);
+  assert.equal(await verifyPwaPasswordHash("wrong password", passwordSalt, expected), false);
+});
+
+test("authVersion mismatch invalidates old session cookies and a fresh login works", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const v7 = makeConfig({ auth: { authVersion: 7 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(v7, MASTER_KEY)));
+  const env = { VAULT_BUCKET: bucket, VAULT_PREFIX: "cloud-soul", PWA_CONFIG_KEY: MASTER_KEY };
+
+  const loginRequest = new Request("https://pwa.test/api/auth/login");
+  assert.equal(await verifyPassword("phase1b-password", env), true);
+  assert.equal(await verifyPassword("phase1b-wrong", env), false);
+
+  const setCookie = await createSessionCookie(loginRequest, env);
+  const token7 = cookieTokenFromSetCookie(setCookie);
+  const payload = decodeTokenPayload(token7);
+  assert.equal(payload.v, 7);
+  assert.ok(payload.exp > Math.floor(Date.now() / 1000));
+  assert.ok(setCookie.includes("HttpOnly"));
+  assert.equal(await isRequestAuthenticated(cookieRequest(token7), env), true);
+  assert.equal(await isRequestAuthenticated(new Request("https://pwa.test/api/vault"), env), false);
+
+  // Desktop bumps authVersion (password change / "一键全员下线").
+  const v8 = makeConfig({ auth: { authVersion: 8 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(v8, MASTER_KEY)));
+
+  // Simulate the cache having been refreshed to v8: the old v7 cookie triggers a forced
+  // re-read of R2, still mismatches, and is rejected with 401 semantics.
+  const refreshed = await loadRuntimeConfig(env, { forceRefresh: true });
+  assert.equal(refreshed.config.auth.authVersion, 8);
+  assert.equal(await isRequestAuthenticated(cookieRequest(token7), env), false);
+
+  // A fresh login cookie carries v=8 and is accepted.
+  const setCookie8 = await createSessionCookie(new Request("https://pwa.test/"), env);
+  const token8 = cookieTokenFromSetCookie(setCookie8);
+  assert.equal(decodeTokenPayload(token8).v, 8);
+  assert.equal(await isRequestAuthenticated(cookieRequest(token8), env), true);
+
+  // The revoked cookie stays invalid.
+  assert.equal(await isRequestAuthenticated(cookieRequest(token7), env), false);
+
+  // Env fallback password still works as before (authVersion = 1).
+  clearRuntimeConfigCache();
+  const envOnly = {
+    APP_PASSWORD: "legacy-env-password",
+    LLM_BASE_URL: "https://env.test/v1",
+    LLM_API_KEY: "env-key",
+    LLM_MODEL: "env-model"
+  };
+  assert.equal(await verifyPassword("legacy-env-password", envOnly), true);
+  assert.equal(await verifyPassword("nope", envOnly), false);
+  const envCookie = await createSessionCookie(new Request("https://pwa.test/"), envOnly);
+  const envToken = cookieTokenFromSetCookie(envCookie);
+  assert.equal(decodeTokenPayload(envToken).v, 1);
+  assert.equal(await isRequestAuthenticated(cookieRequest(envToken), envOnly), true);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Retry / fallback router, SSE statuses, partial output, memory card filter
+// ---------------------------------------------------------------------------
+
+test("503 primary retries, falls back to 200 fallback, and emits SSE status events", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault();
+
+  await withMockFetch(
+    (url) => {
+      if (url.includes("primary.test")) {
+        return new Response(JSON.stringify({ error: { message: "busy primary" } }), {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return sseResponse(["你好", "，备用模型"]);
+    },
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "你好" }]
+      });
+      assert.equal(res.status, 200);
+      assert.ok(res.headers.get("content-type").includes("text/event-stream"));
+
+      const events = parseSse(await res.text());
+      const retrying = events.filter((e) => e.type === "status" && e.stage === "retrying");
+      assert.equal(retrying.length, 2);
+      assert.deepEqual(retrying.map((e) => e.attempt), [1, 2]);
+      assert.ok(retrying.every((e) => e.maxAttempts === 3));
+      assert.ok(retrying.every((e) => e.waitMs === 1));
+      assert.ok(retrying.every((e) => e.endpointId === "primary"));
+      assert.ok(retrying.every((e) => e.endpointName === "主模型"));
+      assert.ok(retrying.every((e) => e.model === "primary-model"));
+      assert.ok(retrying[0].reason.includes("503"));
+
+      const fallback = events.find((e) => e.type === "status" && e.stage === "fallback");
+      assert.ok(fallback);
+      assert.equal(fallback.fromEndpoint, "primary");
+      assert.equal(fallback.toEndpoint, "fallback-1");
+      assert.equal(fallback.model, "fallback-model");
+      assert.ok(fallback.reason.includes("503"));
+
+      const connected = events.find((e) => e.type === "status" && e.stage === "connected");
+      assert.ok(connected);
+      assert.equal(connected.endpointId, "fallback-1");
+      assert.equal(connected.endpointName, "备用一号");
+      assert.equal(connected.model, "fallback-model");
+
+      const text = events.filter((e) => e.type === "delta").map((e) => e.content).join("");
+      assert.equal(text, "你好，备用模型");
+      const done = events.find((e) => e.type === "done");
+      assert.ok(done);
+      assert.equal(done.model, "fallback-model");
+      assert.equal(events.some((e) => e.type === "error"), false);
+
+      // 3 attempts on primary + 1 successful attempt on the fallback.
+      assert.equal(calls.length, 4);
+      assert.ok(calls.slice(0, 3).every((c) => c.url === "https://primary.test/v1/chat/completions"));
+      assert.equal(calls[3].url, "https://fallback.test/v1/chat/completions");
+      assert.equal(calls[3].body.model, "fallback-model");
+      assert.equal(calls[3].body.stream, true);
+      assert.equal(calls[3].init.headers.authorization, "Bearer FALLBACK-SECRET-KEY-456");
+    }
+  );
+
+  // After exhausting retries the primary is cooling down; the fallback is ordered first.
+  const order = orderCandidateEndpoints(config);
+  assert.equal(order[0].id, "fallback-1");
+  assert.equal(order[1].id, "primary");
+
+  // allowClientModelSwitch=false ignores endpointId (primary stays first when healthy).
+  resetLlmRouterState();
+  const noSwitch = makeConfig({
+    llm: { ...makeConfig().llm, allowClientModelSwitch: false }
+  });
+  assert.equal(orderCandidateEndpoints(noSwitch, "fallback-1")[0].id, "primary");
+  assert.equal(orderCandidateEndpoints(noSwitch, "unknown")[0].id, "primary");
+  // allowClientModelSwitch=true honors a valid enabled endpointId.
+  assert.equal(orderCandidateEndpoints(config, "fallback-1")[0].id, "fallback-1");
+  assert.equal(orderCandidateEndpoints(config, "does-not-exist")[0].id, "primary"); // unknown id ignored
+});
+
+test("partial output protection: emits partial_error and stops retrying after a delta", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault();
+
+  await withMockFetch(
+    () => {
+      let pullCount = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          pullCount += 1;
+          if (pullCount === 1) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({ choices: [{ delta: { content: "已经被看到的部分" } }] })}\n\n`
+              )
+            );
+          } else {
+            controller.error(new Error("socket reset"));
+          }
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" }
+      });
+    },
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "写点东西" }]
+      });
+      const events = parseSse(await res.text());
+      assert.equal(calls.length, 1, "must not retry another endpoint after visible deltas");
+      const partial = events.find((e) => e.type === "partial_error");
+      assert.ok(partial);
+      assert.equal(partial.endpointId, "primary");
+      assert.equal(partial.endpointName, "主模型");
+      assert.equal(partial.model, "primary-model");
+      assert.ok(typeof partial.error === "string" && partial.error.length > 0);
+      assert.equal(
+        events.filter((e) => e.type === "delta").map((e) => e.content).join(""),
+        "已经被看到的部分"
+      );
+      assert.equal(events.some((e) => e.type === "done"), false);
+      assert.equal(
+        events.some((e) => e.type === "status" && (e.stage === "retrying" || e.stage === "fallback")),
+        false
+      );
+    }
+  );
+});
+
+test("auto-memory tags are stripped across streamed chunks and emitted as a proposal", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault();
+  const proposal = {
+    title: "2026-12-24 10:00 午后散步",
+    mood: "放松",
+    tags: ["散步", "阳光"],
+    importance: 5,
+    content: "午后一起沿着河堤散步，风很轻。"
+  };
+
+  await withMockFetch(
+    () =>
+      sseResponse([
+        "今天真不错。\n<cloud_soul_mem",
+        `ory>${JSON.stringify(proposal)}</cloud_soul_`,
+        "memory>"
+      ]),
+    async () => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "我们散散步吧" }]
+      });
+      const events = parseSse(await res.text());
+      const text = events.filter((e) => e.type === "delta").map((e) => e.content).join("");
+      assert.equal(text.includes("cloud_soul_memory"), false);
+      assert.equal(text.trim(), "今天真不错。");
+      const memoryEvent = events.find((e) => e.type === "memory_proposal");
+      assert.ok(memoryEvent);
+      assert.deepEqual(memoryEvent.proposal, proposal);
+      assert.ok(events.find((e) => e.type === "status" && e.stage === "connected"));
+      assert.ok(events.find((e) => e.type === "done"));
+    }
+  );
+
+  // autoMemoryEnabled=false disables the prompt + proposal protocol.
+  resetLlmRouterState();
+  await withMockFetch(
+    () => sseResponse(["普通回复"]),
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "hi" }],
+        autoMemoryEnabled: false
+      });
+      await res.text();
+      assert.equal(calls[0].body.messages[0].content.includes("<cloud_soul_memory>"), false);
+    }
+  );
+
+  // The feature flag gates it too.
+  resetLlmRouterState();
+  const noAuto = makeConfig({ features: { allowAutoMemoryCard: false } });
+  await withMockFetch(
+    () => sseResponse(["普通回复"]),
+    async (calls) => {
+      const res = await streamCompatibleChat(noAuto, vault, {
+        messages: [{ role: "user", content: "hi" }]
+      });
+      await res.text();
+      assert.equal(calls[0].body.messages[0].content.includes("<cloud_soul_memory>"), false);
+    }
+  );
+
+  // Unit-level filter checks (boundary prefixes, unclosed blocks never leak).
+  const filter = new MemoryTagFilter();
+  assert.equal(filter.feed("A<cloud_soul_mem"), "A");
+  assert.equal(filter.feed("ory>{\"title\":\"t\",\"content\":\"c\"}</cloud_soul_"), "");
+  assert.equal(filter.feed("memory>B"), "B");
+  assert.deepEqual(filter.takeProposals().map((p) => p.content), ["c"]);
+  assert.equal(filter.flush(), "");
+
+  const dangling = new MemoryTagFilter();
+  assert.equal(dangling.feed("hello <cloud_soul_memory>{\"title\":\"x\""), "hello ");
+  assert.equal(dangling.flush(), "");
+  assert.equal(parseMemoryProposal("not json"), null);
+});
+
+test("vision images map to OpenAI-compatible content parts and invalid images are rejected", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault();
+  const dataUrl = `data:image/png;base64,${Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]).toString("base64")}`;
+
+  await withMockFetch(
+    () => sseResponse(["看到了"]),
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "看看这张图", images: [{ dataUrl }] }]
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+      const sent = calls[0].body.messages;
+      assert.equal(sent[0].role, "system");
+      assert.equal(sent[1].role, "user");
+      assert.ok(Array.isArray(sent[1].content));
+      assert.deepEqual(sent[1].content[0], { type: "text", text: "看看这张图" });
+      assert.deepEqual(sent[1].content[1], { type: "image_url", image_url: { url: dataUrl } });
+    }
+  );
+
+  const bad = await streamCompatibleChat(config, vault, {
+    messages: [
+      { role: "user", content: "x", images: [{ dataUrl: "data:text/html;base64,PHNjcmlwdD4=" }] }
+    ]
+  });
+  assert.equal(bad.status, 400);
+  const badBody = await bad.json();
+  assert.equal(badBody.ok, false);
+
+  const tooMany = await streamCompatibleChat(config, vault, {
+    messages: [{ role: "user", content: "x", images: Array.from({ length: 5 }, () => ({ dataUrl })) }]
+  });
+  assert.equal(tooMany.status, 400);
+});
+
+test("summarize-memory uses the resilient non-streaming router and always returns a journal proposal", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault();
+  const proposal = {
+    title: "2026-12-24 10:30 河堤散步",
+    mood: "开心",
+    importance: 4,
+    tags: ["散步"],
+    content: "我们一起在河堤散步，聊了很多。"
+  };
+
+  await withMockFetch(
+    (url) => {
+      if (url.includes("primary.test")) {
+        return new Response("busy", { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(proposal) } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    },
+    async (calls) => {
+      const result = await summarizeMemory(config, vault, {
+        messages: [
+          { role: "user", content: "今天去河堤散步吧" },
+          { role: "assistant", content: "好呀，风很舒服。" }
+        ],
+        localTime: "2026-12-24 10:30"
+      });
+      assert.equal(result.proposal.layer, "journal");
+      assert.equal(result.proposal.title, proposal.title);
+      assert.equal(result.proposal.importance, 4);
+      assert.deepEqual(result.proposal.tags, ["散步"]);
+      assert.equal(result.endpointId, "fallback-1");
+      assert.equal(calls.at(-1).body.stream, false);
+      assert.ok(calls.length >= 2);
+    }
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4. Worker integration: vault CRUD, asset upload, handoff, approvals, redaction
+// ---------------------------------------------------------------------------
+
+test("worker: vault, memory edit, asset upload/dedupe, handoff, approvals, and strict redaction", async () => {
+  clearRuntimeConfigCache();
+  resetLlmRouterState();
+  const bucket = new FakeBucket();
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1, passwordSalt: undefined, passwordHash: undefined },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true }
+  });
+  // Strip undefined keys left by spread above.
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const persona = makeVault().persona;
+  seedPersona(bucket, persona);
+  const env = makeWorkerEnv(bucket);
+
+  // --- health is public and strictly redacted ---
+  const health = await callWorker(env, "/api/health");
+  assert.equal(health.res.status, 200);
+  assert.equal(health.body.configSource, "r2");
+  assert.equal(health.body.authEnabled, false);
+  assert.equal(health.body.endpoints.length, 2);
+  assert.deepEqual(Object.keys(health.body.endpoints[0]).sort(), [
+    "enabled",
+    "id",
+    "isPrimary",
+    "model",
+    "name"
+  ]);
+  for (const forbidden of [
+    "PRIMARY-SECRET-KEY-123",
+    "FALLBACK-SECRET-KEY-456",
+    "phase1b-test-master-key",
+    "phase1b-password",
+    "primary.test",
+    "fallback.test",
+    "passwordHash",
+    "passwordSalt",
+    "apiKey",
+    "baseUrl"
+  ]) {
+    assert.equal(health.text.includes(forbidden), false, `health leaked ${forbidden}`);
+  }
+
+  // --- vault shape ---
+  const vault0 = await callWorker(env, "/api/vault?personaId=luna&includeArchived=1");
+  assert.equal(vault0.res.status, 200);
+  const v0 = vault0.body.vault;
+  assert.equal(v0.persona.id, "luna");
+  assert.deepEqual(v0.memories, []);
+  assert.deepEqual(v0.assets, []);
+  assert.equal(v0.handoff, null);
+  assert.deepEqual(v0.approvals, []);
+  assert.equal(v0.endpoints.length, 2);
+  assert.equal(v0.features.allowImageUpload, true);
+  assert.equal(v0.counts.approvalsPending, 0);
+  assert.equal(vault0.text.includes("PRIMARY-SECRET-KEY-123"), false);
+  assert.equal(vault0.text.includes("primary.test"), false);
+  assert.equal(vault0.text.includes("passwordHash"), false);
+
+  // --- create memory ---
+  const createRes = await callWorker(env, "/api/memories", {
+    ...jsonInit("POST", {
+      personaId: "luna",
+      layer: "journal",
+      title: "2026-12-24 10:00 初次手记",
+      content: "手机端写下的第一条云端记忆。",
+      tags: ["手机端", "日常"],
+      mood: "开心",
+      importance: 4
+    })
+  });
+  assert.equal(createRes.res.status, 201);
+  assert.equal(createRes.body.created, true);
+  const mem = createRes.body.memory;
+  assert.ok(mem.id);
+  assert.equal(mem.archived, false);
+  assert.equal(mem.createdAt, mem.updatedAt);
+
+  // --- mobile asset upload (multipart) with dedupe ---
+  const bytes = Buffer.from([1, 2, 3, 4, 5, 250, 251, 252, 253, 254, 255]);
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  const thumbBytes = Buffer.from("RIFF-fake-webp-thumb");
+  const form = new FormData();
+  form.append("file", new File([bytes], "beach.jpg", { type: "image/jpeg" }));
+  form.append("thumb", new File([thumbBytes], "beach-thumb.webp", { type: "image/webp" }));
+  form.append("personaId", "luna");
+  form.append("summary", "海边的下午");
+  form.append("tags", "旅行, 海边");
+  form.append("filename", "beach.jpg");
+  const upload = await callWorker(env, "/api/assets", { method: "POST", body: form });
+  assert.equal(upload.res.status, 201, upload.text);
+  assert.equal(upload.body.created, true);
+  assert.equal(upload.body.deduped, false);
+  const asset = upload.body.asset;
+  assert.equal(asset.sha256, sha256);
+  assert.equal(asset.mimeType, "image/jpeg");
+  assert.equal(asset.size, bytes.length);
+  assert.equal(asset.summary, "海边的下午");
+  assert.deepEqual(asset.tags, ["旅行", "海边"]);
+  assert.equal(asset.archived, false);
+
+  const shard = sha256.slice(0, 2);
+  const blobKey = `cloud-soul/personas/luna/blobs/${shard}/${sha256}`;
+  const thumbKey = `cloud-soul/personas/luna/thumbs/${shard}/${sha256}.webp`;
+  assert.ok(bucket.objects.has(blobKey), "blob written to CAS key");
+  assert.ok(bucket.objects.has(thumbKey), "webp thumb written");
+  assert.equal(decoder.decode(bucket.objects.get(thumbKey).bytes), thumbBytes.toString());
+  const month = new Date().toISOString().slice(0, 7);
+  const eventKey = `cloud-soul/personas/luna/events/mobile-pwa/${month}.jsonl`;
+  const eventCountAfterUpload = bucket.text(eventKey).trim().split("\n").length;
+  assert.ok(bucket.text(eventKey).includes('"op":"asset.register"'));
+
+  // Same image again → deduped, no extra event line.
+  const form2 = new FormData();
+  form2.append("file", new File([bytes], "beach-copy.jpg", { type: "image/jpeg" }));
+  form2.append("personaId", "luna");
+  form2.append("summary", "重复上传");
+  const upload2 = await callWorker(env, "/api/assets", { method: "POST", body: form2 });
+  assert.equal(upload2.res.status, 200, upload2.text);
+  assert.equal(upload2.body.deduped, true);
+  assert.equal(upload2.body.asset.id, asset.id);
+  assert.equal(bucket.text(eventKey).trim().split("\n").length, eventCountAfterUpload);
+
+  // --- PATCH asset: edit summary/tags, reject archive ---
+  const patchRes = await callWorker(env, `/api/assets/${asset.id}?personaId=luna`, {
+    ...jsonInit("PATCH", { summary: "傍晚的海边", tags: ["海边", "夕阳"] })
+  });
+  assert.equal(patchRes.res.status, 200, patchRes.text);
+  assert.equal(patchRes.body.asset.summary, "傍晚的海边");
+  assert.deepEqual(patchRes.body.asset.tags, ["海边", "夕阳"]);
+
+  const patchArchive = await callWorker(env, `/api/assets/${asset.id}?personaId=luna`, {
+    ...jsonInit("PATCH", { archived: true })
+  });
+  assert.equal(patchArchive.res.status, 400);
+  assert.equal(patchArchive.body.code, "ARCHIVE_REQUIRES_APPROVAL");
+
+  // --- edit memory: preserves createdAt, links assets, cannot archive ---
+  const editRes = await callWorker(env, "/api/memories", {
+    ...jsonInit("POST", {
+      personaId: "luna",
+      id: mem.id,
+      title: "2026-12-24 10:00 修改后的手记",
+      content: "编辑后的正文，补充了照片。",
+      layer: "journal",
+      tags: ["手机端", "照片"],
+      mood: "平静",
+      importance: 5,
+      linkedAssetIds: [asset.id, "ast-does-not-exist"]
+    })
+  });
+  assert.equal(editRes.res.status, 200, editRes.text);
+  assert.equal(editRes.body.created, false);
+  assert.equal(editRes.body.memory.id, mem.id);
+  assert.equal(editRes.body.memory.createdAt, mem.createdAt);
+  assert.equal(editRes.body.memory.title, "2026-12-24 10:00 修改后的手记");
+  assert.equal(editRes.body.memory.importance, 5);
+  // References are preserved as supplied (desktop parity), even before they sync here.
+  assert.deepEqual(editRes.body.memory.linkedAssetIds, [asset.id, "ast-does-not-exist"]);
+  assert.equal(editRes.body.memory.archived, false);
+
+  const archiveAttempt = await callWorker(env, "/api/memories", {
+    ...jsonInit("POST", { personaId: "luna", id: mem.id, archived: true })
+  });
+  assert.equal(archiveAttempt.res.status, 400);
+  assert.equal(archiveAttempt.body.code, "ARCHIVE_REQUIRES_APPROVAL");
+
+  // --- handoff ---
+  const handoffRes = await callWorker(env, "/api/handoff", {
+    ...jsonInit("POST", {
+      personaId: "luna",
+      summary: "今天聊到了旅行计划和海边照片。",
+      nextSteps: ["整理相册", "约定周末再聊"],
+      linkedAssetIds: [asset.id],
+      deviceName: "测试手机"
+    })
+  });
+  assert.equal(handoffRes.res.status, 200, handoffRes.text);
+  const handoff = handoffRes.body.handoff;
+  assert.equal(handoff.personaId, "luna");
+  assert.equal(handoff.deviceId, "mobile-pwa");
+  assert.equal(handoff.deviceName, "测试手机");
+  assert.deepEqual(handoff.nextSteps, ["整理相册", "约定周末再聊"]);
+  assert.deepEqual(handoff.linkedAssetIds, [asset.id]);
+  assert.ok(handoff.id.startsWith("ho-"));
+  assert.ok(handoff.updatedAt);
+  assert.ok(bucket.objects.has("cloud-soul/personas/luna/handoff.json"));
+  const handoffGet = await callWorker(env, "/api/handoff?personaId=luna");
+  assert.equal(handoffGet.body.handoff.id, handoff.id);
+
+  // --- approvals: create, dedupe, list, cancel, re-request ---
+  const createApprovalRes = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", {
+      personaId: "luna",
+      action: "memory.archive",
+      targetId: mem.id,
+      reason: "这条记忆不再需要了"
+    })
+  });
+  assert.equal(createApprovalRes.res.status, 201, createApprovalRes.text);
+  const approval = createApprovalRes.body.approval;
+  assert.match(approval.id, /^req-[0-9A-HJKMNP-TV-Z]{26}$/);
+  assert.equal(approval.status, "pending");
+  assert.equal(approval.action, "memory.archive");
+  assert.equal(approval.targetId, mem.id);
+  assert.equal(approval.targetTitle, "2026-12-24 10:00 修改后的手记");
+  assert.equal(approval.requestedByDevice, "mobile-pwa");
+  assert.equal(approval.reason, "这条记忆不再需要了");
+  assert.ok(bucket.objects.has(`cloud-soul/pwa/approvals/${approval.id}.json`));
+
+  const dup = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "memory.archive", targetId: mem.id })
+  });
+  assert.equal(dup.res.status, 200);
+  assert.equal(dup.body.deduped, true);
+  assert.equal(dup.body.approval.id, approval.id);
+
+  const badAction = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "memory.delete", targetId: mem.id })
+  });
+  assert.equal(badAction.res.status, 400);
+
+  // Other approval actions exist and validate their targets.
+  const avatarReq = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "asset.set_avatar", targetId: asset.id })
+  });
+  assert.equal(avatarReq.res.status, 201, avatarReq.text);
+  assert.equal(avatarReq.body.approval.targetTitle, "beach.jpg");
+  assert.equal(avatarReq.body.approval.targetMeta.sha256, sha256);
+
+  const assetArchiveReq = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "asset.archive", targetId: asset.id })
+  });
+  assert.equal(assetArchiveReq.res.status, 201, assetArchiveReq.text);
+
+  const personaUpdateReq = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", {
+      personaId: "luna",
+      action: "persona.update",
+      targetId: "luna",
+      payload: {
+        displayName: "露娜·新",
+        description: "修改后的人设简介",
+        relationship: { mood: "安静", intimacy: 70 },
+        unknownField: "should be dropped",
+        systemPrompt: "   "
+      }
+    })
+  });
+  assert.equal(personaUpdateReq.res.status, 201, personaUpdateReq.text);
+  assert.equal(personaUpdateReq.body.approval.payload.displayName, "露娜·新");
+  assert.equal(personaUpdateReq.body.approval.payload.unknownField, undefined);
+  assert.equal(personaUpdateReq.body.approval.payload.systemPrompt, undefined);
+  assert.equal(personaUpdateReq.body.approval.payload.relationship.mood, "安静");
+
+  const personaDeleteReq = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "persona.delete", targetId: "luna" })
+  });
+  assert.equal(personaDeleteReq.res.status, 201, personaDeleteReq.text);
+
+  const listApprovals = await callWorker(env, "/api/approvals?personaId=luna");
+  assert.equal(listApprovals.res.status, 200);
+  assert.equal(listApprovals.body.pendingCount, 5);
+  const requestedAts = listApprovals.body.approvals.map((a) => a.requestedAt);
+  assert.deepEqual([...requestedAts].sort().reverse(), requestedAts, "newest first");
+
+  // No direct destructive endpoints exist.
+  for (const [method, path] of [
+    ["DELETE", `/api/memories/${mem.id}`],
+    ["POST", `/api/memories/${mem.id}/archive`],
+    ["DELETE", `/api/assets/${asset.id}`],
+    ["POST", `/api/assets/${asset.id}/archive`],
+    ["DELETE", "/api/personas/luna"],
+    ["POST", "/api/personas/luna/delete"]
+  ]) {
+    const probe = await callWorker(env, path, { method });
+    assert.equal(probe.res.status, 404, `${method} ${path} must not exist (got ${probe.res.status})`);
+  }
+
+  // --- vault includes archived-inclusive data, handoff, approvals, redacted endpoints ---
+  const vault1 = await callWorker(env, "/api/vault?personaId=luna&includeArchived=1");
+  assert.equal(vault1.res.status, 200);
+  const v1 = vault1.body.vault;
+  assert.equal(v1.memories.length, 1);
+  assert.deepEqual(v1.memories[0].linkedAssetIds, [asset.id, "ast-does-not-exist"]);
+  assert.equal(v1.assets.length, 1);
+  assert.equal(v1.assets[0].summary, "傍晚的海边");
+  assert.equal(v1.handoff.id, handoff.id);
+  assert.equal(v1.approvals.length, 5);
+  assert.equal(v1.counts.approvalsPending, 5);
+  assert.equal(v1.counts.memories, 1);
+  assert.equal(v1.counts.assets, 1);
+  assert.equal(v1.counts.archivedMemories, 0);
+  assert.equal(vault1.text.includes("PRIMARY-SECRET-KEY-123"), false);
+  assert.equal(vault1.text.includes("primary.test"), false);
+
+  // --- withdraw own pending request (cancelled, never deleted) ---
+  const cancel = await callWorker(env, `/api/approvals/${approval.id}`, { method: "DELETE" });
+  assert.equal(cancel.res.status, 200, cancel.text);
+  assert.equal(cancel.body.approval.status, "cancelled");
+  assert.ok(cancel.body.approval.resolvedAt);
+  assert.ok(bucket.objects.has(`cloud-soul/pwa/approvals/${approval.id}.json`));
+  const cancelAgain = await callWorker(env, `/api/approvals/${approval.id}`, { method: "DELETE" });
+  assert.equal(cancelAgain.res.status, 409);
+
+  // A withdrawn request no longer blocks a new pending request for the same target.
+  const reRequest = await callWorker(env, "/api/approvals", {
+    ...jsonInit("POST", { personaId: "luna", action: "memory.archive", targetId: mem.id })
+  });
+  assert.equal(reRequest.res.status, 201, reRequest.text);
+  assert.notEqual(reRequest.body.approval.id, approval.id);
+
+  // --- feature gates ---
+  const noUploadConfig = structuredClone(config);
+  noUploadConfig.features.allowImageUpload = false;
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(noUploadConfig, MASTER_KEY)));
+  await loadRuntimeConfig(env, { forceRefresh: true });
+  const blockedForm = new FormData();
+  blockedForm.append("file", new File([bytes], "x.jpg", { type: "image/jpeg" }));
+  blockedForm.append("personaId", "luna");
+  const blocked = await callWorker(env, "/api/assets", { method: "POST", body: blockedForm });
+  assert.equal(blocked.res.status, 403);
+  assert.equal(blocked.body.code, "IMAGE_UPLOAD_DISABLED");
+
+  const noHandoffConfig = structuredClone(config);
+  noHandoffConfig.features.allowHandoffWrite = false;
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(noHandoffConfig, MASTER_KEY)));
+  await loadRuntimeConfig(env, { forceRefresh: true });
+  const blockedHandoff = await callWorker(env, "/api/handoff", {
+    ...jsonInit("POST", { personaId: "luna", summary: "x" })
+  });
+  assert.equal(blockedHandoff.res.status, 403);
+  assert.equal(blockedHandoff.body.code, "HANDOFF_WRITE_DISABLED");
+});
+
+test("worker auth: R2 salted login sets a versioned cookie and authVersion bump revokes it", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig();
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  const health = await callWorker(env, "/api/health");
+  assert.equal(health.body.authEnabled, true);
+  assert.equal(health.body.authenticated, false);
+
+  const unauth = await callWorker(env, "/api/vault?personaId=luna");
+  assert.equal(unauth.res.status, 401);
+
+  const badLogin = await callWorker(env, "/api/auth/login", jsonInit("POST", { password: "wrong-password" }));
+  assert.equal(badLogin.res.status, 401);
+  assert.equal(badLogin.res.headers.get("set-cookie"), null);
+
+  const login = await callWorker(env, "/api/auth/login", jsonInit("POST", { password: "phase1b-password" }));
+  assert.equal(login.res.status, 200, login.text);
+  const setCookie = login.res.headers.get("set-cookie");
+  assert.ok(setCookie && setCookie.startsWith("cs_session="));
+  assert.ok(setCookie.includes("HttpOnly"));
+  const token = cookieTokenFromSetCookie(setCookie);
+  assert.equal(decodeTokenPayload(token).v, 7);
+
+  const vaultRes = await worker.fetch(
+    new Request("https://pwa.test/api/vault?personaId=luna", {
+      headers: { cookie: `cs_session=${encodeURIComponent(token)}` }
+    }),
+    env
+  );
+  assert.equal(vaultRes.status, 200);
+
+  // Desktop bumps authVersion → cached config refreshed → old cookie rejected.
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(makeConfig({ auth: { authVersion: 8 } }), MASTER_KEY)));
+  await loadRuntimeConfig(env, { forceRefresh: true });
+  const revoked = await worker.fetch(
+    new Request("https://pwa.test/api/vault?personaId=luna", {
+      headers: { cookie: `cs_session=${encodeURIComponent(token)}` }
+    }),
+    env
+  );
+  assert.equal(revoked.status, 401);
+
+  // Logging in again (same password, new salt from makeConfig) yields an accepted v8 cookie.
+  const login8 = await callWorker(env, "/api/auth/login", jsonInit("POST", { password: "phase1b-password" }));
+  assert.equal(login8.res.status, 200, login8.text);
+  const token8 = cookieTokenFromSetCookie(login8.res.headers.get("set-cookie"));
+  assert.equal(decodeTokenPayload(token8).v, 8);
+  const vaultRes8 = await worker.fetch(
+    new Request("https://pwa.test/api/vault?personaId=luna", {
+      headers: { cookie: `cs_session=${encodeURIComponent(token8)}` }
+    }),
+    env
+  );
+  assert.equal(vaultRes8.status, 200);
+});
+
+test("handoff status lifecycle: source session round-trip, complete/reactivate metadata, updatedAt bump, and write-gate bypass", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true }
+  });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  // Legacy handoff files without a status field are normalised to active on read.
+  bucket.seed(
+    "cloud-soul/personas/luna/handoff.json",
+    JSON.stringify({
+      id: "ho-legacy",
+      personaId: "luna",
+      deviceId: "old-pc",
+      deviceName: "Old-PC",
+      summary: "旧版快照",
+      nextSteps: [],
+      linkedAssetIds: [],
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    })
+  );
+  const legacy = await readHandoff(bucket, "cloud-soul", "luna");
+  assert.equal(legacy.status, "active");
+  assert.equal(legacy.sourceSessionId, undefined);
+
+  const created = await callWorker(
+    env,
+    "/api/handoff",
+    jsonInit("POST", {
+      personaId: "luna",
+      summary: "跨对话接力：从会话 A 到会话 B。",
+      nextSteps: ["打开新对话", "接上进度"],
+      sourceSessionId: "sess-A",
+      sourceSessionTitle: "会话 A · 起程",
+      deviceName: "测试手机"
+    })
+  );
+  assert.equal(created.res.status, 200, created.text);
+  const h1 = created.body.handoff;
+  assert.equal(h1.status, "active");
+  assert.equal(h1.sourceSessionId, "sess-A");
+  assert.equal(h1.sourceSessionTitle, "会话 A · 起程");
+  assert.equal(h1.completedAt, undefined);
+
+  const fetched = await callWorker(env, "/api/handoff?personaId=luna");
+  assert.equal(fetched.body.handoff.id, h1.id);
+  assert.equal(fetched.body.handoff.status, "active");
+  assert.equal(fetched.body.handoff.sourceSessionId, "sess-A");
+  assert.equal(fetched.body.handoff.sourceSessionTitle, "会话 A · 起程");
+
+  // No sleep needed: completion must always produce a strictly newer ISO timestamp.
+  const completed = await callWorker(
+    env,
+    "/api/handoff/status",
+    jsonInit("POST", { personaId: "luna", status: "completed", sessionId: "sess-B" })
+  );
+  assert.equal(completed.res.status, 200, completed.text);
+  const h2 = completed.body.handoff;
+  assert.equal(h2.status, "completed");
+  assert.ok(h2.completedAt);
+  assert.equal(h2.completedByDevice, "mobile-pwa");
+  assert.equal(h2.completedBySessionId, "sess-B");
+  assert.ok(h2.updatedAt > h1.updatedAt, "completion must bump updatedAt for the sync engine");
+
+  const stored = JSON.parse(bucket.text("cloud-soul/personas/luna/handoff.json"));
+  assert.equal(stored.status, "completed");
+  assert.equal(stored.completedBySessionId, "sess-B");
+  assert.ok(stored.completedAt);
+  const vaultCompleted = await callWorker(env, "/api/vault?personaId=luna&includeArchived=1");
+  assert.equal(vaultCompleted.res.status, 200, vaultCompleted.text);
+  assert.equal(vaultCompleted.body.vault.handoff.status, "completed");
+  assert.equal(vaultCompleted.body.vault.handoff.completedByDevice, "mobile-pwa");
+
+  const reactivated = await callWorker(
+    env,
+    "/api/handoff/status",
+    jsonInit("POST", { personaId: "luna", status: "active" })
+  );
+  assert.equal(reactivated.res.status, 200, reactivated.text);
+  const h3 = reactivated.body.handoff;
+  assert.equal(h3.status, "active");
+  assert.equal(h3.completedAt, undefined);
+  assert.equal(h3.completedByDevice, undefined);
+  assert.equal(h3.completedBySessionId, undefined);
+  assert.ok(h3.updatedAt > h2.updatedAt);
+
+  const invalid = await callWorker(
+    env,
+    "/api/handoff/status",
+    jsonInit("POST", { personaId: "luna", status: "paused" })
+  );
+  assert.equal(invalid.res.status, 400);
+
+  // Lifecycle toggling stays available for any authenticated user even when creating
+  // new handoffs from mobile is disabled; only POST /api/handoff stays gated.
+  const noWrite = structuredClone(config);
+  noWrite.features.allowHandoffWrite = false;
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(noWrite, MASTER_KEY)));
+  await loadRuntimeConfig(env, { forceRefresh: true });
+  const blockedCreate = await callWorker(
+    env,
+    "/api/handoff",
+    jsonInit("POST", { personaId: "luna", summary: "不允许的新交接" })
+  );
+  assert.equal(blockedCreate.res.status, 403);
+  assert.equal(blockedCreate.body.code, "HANDOFF_WRITE_DISABLED");
+  const lockedToggle = await callWorker(
+    env,
+    "/api/handoff/status",
+    jsonInit("POST", { personaId: "luna", status: "completed", sessionId: "sess-C" })
+  );
+  assert.equal(lockedToggle.res.status, 200, lockedToggle.text);
+  assert.equal(lockedToggle.body.handoff.status, "completed");
+  assert.equal(lockedToggle.body.handoff.completedBySessionId, "sess-C");
+});
+
+test("POST /api/chat/summarize-handoff: LLM JSON via the router, with whole-message fallback when unconfigured/unavailable", async () => {
+  clearRuntimeConfigCache();
+  resetLlmRouterState();
+  const messages = [
+    { role: "user", content: "周末想去海边看日落，顺便拍一些照片。" },
+    { role: "assistant", content: "好啊，我们可以下午先到海边，傍晚看日落，记得带外套。" }
+  ];
+
+  // 1) No enabled endpoint → deterministic whole-message fallback, still HTTP 200.
+  const bucket1 = new FakeBucket();
+  const noLlm = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  noLlm.auth = { enabled: false, authVersion: 1 };
+  noLlm.llm.primary.enabled = false;
+  noLlm.llm.fallbacks[0].enabled = false;
+  bucket1.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(noLlm, MASTER_KEY)));
+  seedPersona(bucket1, makeVault().persona);
+  const env1 = makeWorkerEnv(bucket1);
+  await loadRuntimeConfig(env1, { forceRefresh: true });
+  const fallbackRes = await callWorker(
+    env1,
+    "/api/chat/summarize-handoff",
+    jsonInit("POST", { personaId: "luna", messages, sessionTitle: "海边计划" })
+  );
+  assert.equal(fallbackRes.res.status, 200, fallbackRes.text);
+  assert.equal(fallbackRes.body.ok, true);
+  assert.equal(fallbackRes.body.source, "fallback");
+  assert.ok(fallbackRes.body.summary.includes("海边"));
+  assert.ok(fallbackRes.body.summary.includes("记得带外套。"));
+  assert.ok(fallbackRes.body.summary.trim().endsWith("。"), "fallback must end on a whole sentence");
+  assert.ok(Array.isArray(fallbackRes.body.nextSteps));
+  assert.ok(fallbackRes.body.warning);
+
+  // Long history must drop whole messages from the oldest side, never slice one in half.
+  const longHistory = [];
+  for (let i = 0; i < 40; i++) {
+    longHistory.push({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `第${i}条消息。${"补充说明，".repeat(200)}结束标记${i}。`,
+      images: []
+    });
+  }
+  const fb = buildHandoffFallback(longHistory, "露娜", "长会话");
+  assert.ok(fb.summary.length <= 8000);
+  assert.ok(fb.summary.trim().endsWith("。"));
+  const includedLines = fb.summary.split("\n").slice(1);
+  assert.ok(includedLines.length > 0);
+  for (const line of includedLines) {
+    assert.ok(
+      line.trim().endsWith("。"),
+      `included line must be a whole message: …${line.slice(-20)}`
+    );
+  }
+  assert.ok(fb.summary.includes("结束标记39。"), "newest message preserved");
+
+  // 2) Successful LLM JSON via the resilient multi-endpoint router.
+  const bucket2 = new FakeBucket();
+  const llmConfig = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  llmConfig.auth = { enabled: false, authVersion: 1 };
+  bucket2.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(llmConfig, MASTER_KEY)));
+  seedPersona(bucket2, makeVault().persona);
+  const env2 = makeWorkerEnv(bucket2);
+  await loadRuntimeConfig(env2, { forceRefresh: true });
+  resetLlmRouterState();
+  await withMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  summary: "整理了海边日落计划，已约定傍晚出发。",
+                  nextSteps: ["预订车票", "查看天气"]
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+    async (calls) => {
+      const ok = await callWorker(
+        env2,
+        "/api/chat/summarize-handoff",
+        jsonInit("POST", { personaId: "luna", messages })
+      );
+      assert.equal(ok.res.status, 200, ok.text);
+      assert.equal(ok.body.source, "llm");
+      assert.equal(ok.body.summary, "整理了海边日落计划，已约定傍晚出发。");
+      assert.deepEqual(ok.body.nextSteps, ["预订车票", "查看天气"]);
+      assert.equal(ok.body.endpointName, "主模型");
+      assert.equal(calls.at(-1).body.stream, false);
+    }
+  );
+
+  // 3) Every endpoint unavailable → fallback (HTTP 200) rather than a 5xx.
+  resetLlmRouterState();
+  await withMockFetch(
+    () => new Response("unavailable", { status: 503 }),
+    async () => {
+      const failed = await callWorker(
+        env2,
+        "/api/chat/summarize-handoff",
+        jsonInit("POST", { personaId: "luna", messages })
+      );
+      assert.equal(failed.res.status, 200, failed.text);
+      assert.equal(failed.body.source, "fallback");
+      assert.ok(failed.body.summary.includes("记得带外套。"));
+      assert.ok(failed.body.warning.includes("AI 提炼失败"));
+    }
+  );
+  resetLlmRouterState();
+});
+
+test("chat handoffContext is appended to the system prompt so seeded sessions continue cleanly", async () => {
+  resetLlmRouterState();
+  const config = makeConfig({
+    features: { allowAutoMemoryCard: false, allowImageUpload: true, allowHandoffWrite: true }
+  });
+  const vault = makeVault();
+  await withMockFetch(
+    () => sseResponse(["好的，我们接着刚才的进度继续。"]),
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, {
+        messages: [{ role: "user", content: "继续" }],
+        handoffContext: "[CloudSoul 接力快照 · ho-ctx-123] 来自 Office-PC 的接力内容"
+      });
+      const sse = await res.text();
+      assert.ok(sse.includes("data:"));
+      const system = calls[0].body.messages[0];
+      assert.equal(system.role, "system");
+      assert.ok(system.content.includes("## Active Handoff Context"));
+      assert.ok(system.content.includes("ho-ctx-123"));
+      assert.ok(system.content.includes("Office-PC"));
+    }
+  );
+  resetLlmRouterState();
+});

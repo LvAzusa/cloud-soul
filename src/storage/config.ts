@@ -23,6 +23,7 @@ export function createDefaultConfig(): LocalConfig {
     autoSyncOnStart: true,
     autoSyncIntervalMinutes: 5,
     contextMode: "compact",
+    autoInjectHandoffOnStart: true,
     devicePersonaSettings: {}
   };
 }
@@ -118,7 +119,9 @@ export function encodePairingCode(config: LocalConfig): string {
     v: 1,
     vaultId: config.vaultId,
     activePersonaId: config.activePersonaId,
-    s3: normalizeS3Config(config.s3)
+    s3: normalizeS3Config(config.s3),
+    ...(config.pwaConfigKey?.trim() ? { pwaConfigKey: config.pwaConfigKey.trim() } : {}),
+    ...(config.pwaUrl?.trim() ? { pwaUrl: config.pwaUrl.trim() } : {})
   };
   const payload = Buffer.from(JSON.stringify(bundle), "utf8").toString("base64url");
   return `${PAIRING_PREFIX}${payload}`;
@@ -137,6 +140,12 @@ export function decodePairingCode(code: string): PairingBundle {
     v: 1,
     vaultId: parsed.vaultId,
     activePersonaId: parsed.activePersonaId ?? null,
-    s3: normalizeS3Config(parsed.s3)
+    s3: normalizeS3Config(parsed.s3),
+    ...(typeof parsed.pwaConfigKey === "string" && parsed.pwaConfigKey.trim()
+      ? { pwaConfigKey: parsed.pwaConfigKey.trim() }
+      : {}),
+    ...(typeof parsed.pwaUrl === "string" && parsed.pwaUrl.trim()
+      ? { pwaUrl: parsed.pwaUrl.trim() }
+      : {})
   };
 }

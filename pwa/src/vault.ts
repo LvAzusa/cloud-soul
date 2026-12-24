@@ -1,3 +1,12 @@
+import {
+  PWA_APPROVALS_PREFIX,
+  PWA_APPROVAL_ACTIONS,
+  normalizePrefix,
+  type PwaApprovalAction,
+  type PwaApprovalRequest,
+  type PwaApprovalStatus
+} from "./config.ts";
+
 export type MemoryLayer = "core" | "topic" | "journal";
 
 export interface PersonaRelationship {
@@ -61,6 +70,26 @@ export interface AssetRecord {
   archived: boolean;
 }
 
+export type HandoffStatus = "active" | "completed";
+
+export interface SessionHandoff {
+  id: string;
+  personaId: string;
+  deviceId: string;
+  deviceName: string;
+  sourceSessionId?: string;
+  sourceSessionTitle?: string;
+  workspacePath?: string;
+  summary: string;
+  nextSteps: string[];
+  linkedAssetIds: string[];
+  status?: HandoffStatus; // missing status treated as "active" for legacy files
+  completedAt?: string;
+  completedByDevice?: string;
+  completedBySessionId?: string;
+  updatedAt: string;
+}
+
 type VaultEventOp =
   | "memory.upsert"
   | "memory.archive"
@@ -77,38 +106,56 @@ interface VaultEvent {
   payload: unknown;
 }
 
+export interface VaultCounts {
+  memories: number;
+  core: number;
+  topic: number;
+  journal: number;
+  assets: number;
+  eventFiles: number;
+  archivedMemories: number;
+  archivedAssets: number;
+}
+
 export interface HydratedVault {
   persona: PersonaCard;
   memories: MemoryItem[];
   assets: AssetRecord[];
-  counts: {
-    memories: number;
-    core: number;
-    topic: number;
-    journal: number;
-    assets: number;
-    eventFiles: number;
-  };
+  counts: VaultCounts;
+}
+
+export class VaultError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status = 400, code?: string) {
+    super(message);
+    this.name = "VaultError";
+    this.status = status;
+    if (code !== undefined) this.code = code;
+  }
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
-
-export function normalizePrefix(prefix?: string): string {
-  return (prefix || "cloud-soul").replace(/^\/+|\/+$/g, "");
-}
+export const MAX_ASSET_BYTES = 15 * 1024 * 1024;
+export const MAX_THUMB_BYTES = 2 * 1024 * 1024;
 
 export function isValidId(id: string): boolean {
-  return SAFE_ID_RE.test(id) && !id.includes("..");
+  return typeof id === "string" && SAFE_ID_RE.test(id) && !id.includes("..") && id.length <= 200;
 }
 
 export function isValidSha256(hash: string): boolean {
   return SHA256_RE.test(hash);
 }
 
-function joinKey(prefix: string, ...parts: string[]): string {
+export function joinKey(prefix: string, ...parts: string[]): string {
   const clean = [prefix, ...parts].filter(Boolean).map((p) => p.replace(/^\/+|\/+$/g, ""));
   return clean.join("/");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> {
@@ -123,6 +170,102 @@ async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> 
   } while (cursor);
   return keys;
 }
+
+function basenameFilename(name: string): string {
+  const clean = (name || "image").replace(/\\/g, "/").split("/").pop() || "image";
+  const trimmed = clean.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 180);
+  return trimmed || "image";
+}
+
+/** Strip leading '#', trim, dedupe and bound a list of free-form strings. */
+export function cleanStringList(values: unknown, maxItems = 20, maxLength = 80): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const value = raw.trim().replace(/^#+/, "").trim().slice(0, maxLength);
+    if (value && !out.includes(value)) out.push(value);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/** Parse tags from either a JSON array string, a comma/space-separated string, or an array. */
+export function parseTagsInput(input: unknown, maxItems = 20): string[] {
+  if (Array.isArray(input)) return cleanStringList(input, maxItems);
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return cleanStringList(parsed, maxItems);
+      } catch {
+        // fall through to delimiter parsing
+      }
+    }
+    return cleanStringList(trimmed.split(/[,，;；\s]+/), maxItems);
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// ULID (monotonic within an isolate, compatible with the desktop generator)
+// ---------------------------------------------------------------------------
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+let lastUlidTime = 0;
+let lastUlidRandom = 0n;
+
+function random80(): bigint {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  let bits = 0n;
+  for (const byte of bytes) bits = (bits << 8n) | BigInt(byte);
+  return bits;
+}
+
+function encodeUlid(timeMs: number, random: bigint): string {
+  const timeChars = new Array<string>(10);
+  let t = timeMs;
+  for (let i = 9; i >= 0; i--) {
+    timeChars[i] = CROCKFORD[t % 32];
+    t = Math.floor(t / 32);
+  }
+  const randChars = new Array<string>(16);
+  let bits = random;
+  for (let i = 15; i >= 0; i--) {
+    randChars[i] = CROCKFORD[Number(bits & 31n)];
+    bits >>= 5n;
+  }
+  return timeChars.join("") + randChars.join("");
+}
+
+export function createUlid(nowMs = Date.now()): string {
+  let time = Math.floor(nowMs);
+  let random = random80();
+  if (time <= lastUlidTime) {
+    time = lastUlidTime;
+    random = lastUlidRandom + 1n;
+    if (random >= 1n << 80n) {
+      random = 0n;
+      time += 1;
+    }
+  }
+  lastUlidTime = time;
+  lastUlidRandom = random;
+  return encodeUlid(time, random);
+}
+
+function utcMonthKey(date = new Date()): string {
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `${yyyy}-${mm}`;
+}
+
+// ---------------------------------------------------------------------------
+// Personas & vault replay
+// ---------------------------------------------------------------------------
 
 export async function listPersonas(bucket: R2Bucket, rawPrefix?: string): Promise<PersonaCard[]> {
   const prefix = normalizePrefix(rawPrefix);
@@ -151,19 +294,57 @@ export async function listPersonas(bucket: R2Bucket, rawPrefix?: string): Promis
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function loadPersonaVault(
+export async function loadPersonaCard(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   personaId: string
-): Promise<HydratedVault | null> {
+): Promise<PersonaCard | null> {
   if (!isValidId(personaId)) return null;
   const prefix = normalizePrefix(rawPrefix);
   const profileKey = joinKey(prefix, "personas", personaId, "profile.json");
   const profileObj = await bucket.get(profileKey);
   if (!profileObj) return null;
+  try {
+    const persona = (await profileObj.json()) as PersonaCard;
+    return persona && !persona.deleted ? persona : null;
+  } catch {
+    return null;
+  }
+}
 
-  const persona = (await profileObj.json()) as PersonaCard;
-  if (persona.deleted) return null;
+function normalizeMemoryItem(item: MemoryItem): MemoryItem {
+  return {
+    ...item,
+    tags: Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string") : [],
+    linkedAssetIds: Array.isArray(item.linkedAssetIds)
+      ? item.linkedAssetIds.filter((id) => typeof id === "string")
+      : [],
+    archived: item.archived === true
+  };
+}
+
+function normalizeAssetRecord(record: AssetRecord): AssetRecord {
+  return {
+    ...record,
+    tags: Array.isArray(record.tags) ? record.tags.filter((t) => typeof t === "string") : [],
+    linkedMemoryIds: Array.isArray(record.linkedMemoryIds)
+      ? record.linkedMemoryIds.filter((id) => typeof id === "string")
+      : [],
+    archived: record.archived === true
+  };
+}
+
+export async function loadPersonaVault(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  options?: { includeArchived?: boolean }
+): Promise<HydratedVault | null> {
+  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
+  if (!persona) return null;
+
+  const prefix = normalizePrefix(rawPrefix);
+  const includeArchived = options?.includeArchived === true;
 
   // Fetch all per-device monthly JSONL event shards
   const eventsBase = joinKey(prefix, "personas", personaId, "events") + "/";
@@ -201,30 +382,38 @@ export async function loadPersonaVault(
   for (const ev of allEvents) {
     switch (ev.op) {
       case "memory.upsert": {
-        const item = ev.payload as MemoryItem;
-        if (item?.id) memoriesMap.set(item.id, item);
+        const raw = ev.payload as MemoryItem;
+        if (raw && raw.id) memoriesMap.set(raw.id, normalizeMemoryItem(raw));
         break;
       }
       case "memory.archive": {
-        const { id, archived } = ev.payload as { id: string; archived: boolean };
+        const { id, archived } = (ev.payload || {}) as { id?: string; archived?: boolean };
+        if (!id) break;
         const existing = memoriesMap.get(id);
         if (existing) {
-          memoriesMap.set(id, { ...existing, archived, updatedAt: ev.ts, deviceId: ev.deviceId });
+          memoriesMap.set(id, {
+            ...existing,
+            archived: archived !== false,
+            updatedAt: ev.ts,
+            deviceId: ev.deviceId
+          });
         }
         break;
       }
       case "asset.register": {
-        const record = ev.payload as AssetRecord;
-        if (record?.id) assetsMap.set(record.id, record);
+        const raw = ev.payload as AssetRecord;
+        if (raw && raw.id) assetsMap.set(raw.id, normalizeAssetRecord(raw));
         break;
       }
       case "asset.update": {
-        const patch = ev.payload as Partial<AssetRecord> & { id: string };
+        const patch = (ev.payload || {}) as Partial<AssetRecord> & { id?: string };
+        if (!patch.id) break;
         const existing = assetsMap.get(patch.id);
         if (existing) {
+          const { archived: _ignoredArchived, ...safePatch } = patch;
           assetsMap.set(patch.id, {
             ...existing,
-            ...patch,
+            ...safePatch,
             updatedAt: ev.ts,
             deviceId: ev.deviceId
           });
@@ -232,38 +421,238 @@ export async function loadPersonaVault(
         break;
       }
       case "asset.archive": {
-        const { id, archived } = ev.payload as { id: string; archived: boolean };
+        const { id, archived } = (ev.payload || {}) as { id?: string; archived?: boolean };
+        if (!id) break;
         const existing = assetsMap.get(id);
         if (existing) {
-          assetsMap.set(id, { ...existing, archived, updatedAt: ev.ts, deviceId: ev.deviceId });
+          assetsMap.set(id, {
+            ...existing,
+            archived: archived !== false,
+            updatedAt: ev.ts,
+            deviceId: ev.deviceId
+          });
         }
         break;
       }
     }
   }
 
-  const memories = Array.from(memoriesMap.values())
-    .filter((m) => !m.archived)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-
-  const assets = Array.from(assetsMap.values())
-    .filter((a) => !a.archived)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const allMemories = Array.from(memoriesMap.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+  const allAssets = Array.from(assetsMap.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+  const activeMemories = allMemories.filter((m) => !m.archived);
+  const activeAssets = allAssets.filter((a) => !a.archived);
 
   return {
     persona,
-    memories,
-    assets,
+    memories: includeArchived ? allMemories : activeMemories,
+    assets: includeArchived ? allAssets : activeAssets,
     counts: {
-      memories: memories.length,
-      core: memories.filter((m) => m.layer === "core").length,
-      topic: memories.filter((m) => m.layer === "topic").length,
-      journal: memories.filter((m) => m.layer === "journal").length,
-      assets: assets.length,
-      eventFiles: eventKeys.length
+      memories: activeMemories.length,
+      core: activeMemories.filter((m) => m.layer === "core").length,
+      topic: activeMemories.filter((m) => m.layer === "topic").length,
+      journal: activeMemories.filter((m) => m.layer === "journal").length,
+      assets: activeAssets.length,
+      eventFiles: eventKeys.length,
+      archivedMemories: allMemories.length - activeMemories.length,
+      archivedAssets: allAssets.length - activeAssets.length
     }
   };
 }
+
+// ---------------------------------------------------------------------------
+// Event shard appends
+// ---------------------------------------------------------------------------
+
+async function appendVaultEvent(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: { personaId: string; deviceId: string; op: VaultEventOp; payload: unknown }
+): Promise<{ event: VaultEvent; eventKey: string }> {
+  if (!isValidId(input.personaId)) throw new VaultError("Invalid personaId", 400);
+  if (!isValidId(input.deviceId)) throw new VaultError("Invalid deviceId", 400);
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const event: VaultEvent = {
+    id: createUlid(now.getTime()),
+    ts: nowIso,
+    deviceId: input.deviceId,
+    personaId: input.personaId,
+    op: input.op,
+    payload: input.payload
+  };
+
+  const prefix = normalizePrefix(rawPrefix);
+  const eventKey = joinKey(
+    prefix,
+    "personas",
+    input.personaId,
+    "events",
+    input.deviceId,
+    `${utcMonthKey(now)}.jsonl`
+  );
+
+  const existing = await bucket.get(eventKey);
+  const prevText = existing ? await existing.text() : "";
+  const separator = prevText.length > 0 && !prevText.endsWith("\n") ? "\n" : "";
+  const nextBody = `${prevText}${separator}${JSON.stringify(event)}\n`;
+
+  await bucket.put(eventKey, nextBody, {
+    httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" }
+  });
+
+  return { event, eventKey };
+}
+
+// ---------------------------------------------------------------------------
+// Memory create / edit
+// ---------------------------------------------------------------------------
+
+export interface SaveMemoryInput {
+  personaId: string;
+  deviceId: string;
+  /** When present, edits the existing memory while preserving createdAt. */
+  id?: string;
+  layer?: string;
+  topic?: string;
+  title?: string;
+  content?: string;
+  tags?: unknown;
+  mood?: string;
+  importance?: number;
+  linkedAssetIds?: unknown;
+  /** Explicitly rejected: archiving must go through the desktop approval queue. */
+  archived?: unknown;
+}
+
+export interface SaveMemoryResult {
+  memory: MemoryItem;
+  eventKey: string;
+  created: boolean;
+}
+
+/**
+ * Create or edit a memory by appending a `memory.upsert` event to this PWA's dedicated
+ * per-device monthly JSONL shard. Editing preserves `createdAt` and never changes `archived`.
+ */
+export async function saveMemory(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: SaveMemoryInput
+): Promise<SaveMemoryResult> {
+  if (input.archived === true || input.archived === "true" || input.archived === 1) {
+    throw new VaultError("归档必须提交给桌面端二次确认，手机端不能直接归档记忆", 400, "ARCHIVE_REQUIRES_APPROVAL");
+  }
+  if (!isValidId(input.personaId)) {
+    throw new VaultError("无效的人设 ID", 400);
+  }
+
+  const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
+  if (!vault) {
+    throw new VaultError("R2 金库中尚未找到该人设", 404);
+  }
+
+  const requestedId = typeof input.id === "string" ? input.id.trim() : "";
+  const existing = requestedId ? vault.memories.find((m) => m.id === requestedId) : undefined;
+  if (requestedId && !existing) {
+    if (!isValidId(requestedId)) throw new VaultError("无效的记忆 ID", 400);
+    throw new VaultError("要编辑的记忆不存在", 404);
+  }
+  if (existing?.archived) {
+    throw new VaultError("已归档的记忆不可编辑", 409, "MEMORY_ARCHIVED");
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  const titleInput = typeof input.title === "string" ? input.title.trim() : undefined;
+  const contentInput = typeof input.content === "string" ? input.content.trim() : undefined;
+  const title = titleInput !== undefined ? titleInput : existing?.title ?? "";
+  const content = contentInput !== undefined ? contentInput : existing?.content ?? "";
+  if (!title || !content) {
+    throw new VaultError("标题和正文不能为空", 400);
+  }
+
+  const rawLayer = input.layer ?? existing?.layer ?? "journal";
+  const layer: MemoryLayer =
+    rawLayer === "core" || rawLayer === "topic" || rawLayer === "journal" ? rawLayer : "journal";
+
+  const tagsProvided = input.tags !== undefined;
+  let tags = tagsProvided ? parseTagsInput(input.tags, 16) : existing?.tags ?? [];
+  if (!existing && !tagsProvided) tags = ["手机端"];
+  if (!existing && tags.length === 0) tags = ["手机端"];
+
+  const importanceRaw =
+    input.importance !== undefined ? Number(input.importance) : existing?.importance ?? 4;
+  const importance = Math.max(1, Math.min(5, Math.round(Number.isFinite(importanceRaw) ? importanceRaw : 4)));
+
+  let linkedAssetIds = existing?.linkedAssetIds ?? [];
+  if (input.linkedAssetIds !== undefined) {
+    // Like the desktop store, keep the caller's references (deduped + bounded) rather
+    // than silently dropping IDs that have not synced to this Worker yet.
+    linkedAssetIds = cleanStringList(input.linkedAssetIds, 50, 200);
+  }
+
+  const topicValue = layer === "topic" ? (input.topic ?? existing?.topic ?? "").trim() : "";
+  const moodValue = input.mood !== undefined ? String(input.mood).trim() : existing?.mood ?? "";
+
+  const memory: MemoryItem = {
+    id: existing?.id ?? `mem-${createUlid(now.getTime() + 1).toLowerCase()}`,
+    personaId: input.personaId,
+    layer,
+    ...(topicValue ? { topic: topicValue.slice(0, 120) } : {}),
+    title: title.slice(0, 300),
+    content: content.slice(0, 20000),
+    tags,
+    linkedAssetIds,
+    importance,
+    ...(existing?.source ? { source: existing.source } : { source: "user" as const }),
+    ...(moodValue ? { mood: moodValue.slice(0, 80) } : {}),
+    createdAt: existing?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+    deviceId: input.deviceId,
+    archived: existing?.archived ?? false
+  };
+
+  const { eventKey } = await appendVaultEvent(bucket, rawPrefix, {
+    personaId: input.personaId,
+    deviceId: input.deviceId,
+    op: "memory.upsert",
+    payload: memory
+  });
+
+  return { memory, eventKey, created: !existing };
+}
+
+export interface CreateMemoryInput {
+  personaId: string;
+  layer?: MemoryLayer;
+  topic?: string;
+  title: string;
+  content: string;
+  tags?: string[];
+  mood?: string;
+  importance?: number;
+  deviceId: string;
+}
+
+/** Backward-compatible create-only entry point. */
+export async function appendMemoryToR2(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: CreateMemoryInput
+): Promise<{ memory: MemoryItem; eventKey: string }> {
+  const result = await saveMemory(bucket, rawPrefix, { ...input, id: undefined });
+  return { memory: result.memory, eventKey: result.eventKey };
+}
+
+// ---------------------------------------------------------------------------
+// Assets: media fetch, mobile upload, metadata update
+// ---------------------------------------------------------------------------
 
 export async function fetchAssetMedia(
   bucket: R2Bucket,
@@ -293,128 +682,560 @@ export async function fetchAssetMedia(
   return { object: blobObj, contentType };
 }
 
-const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-export function createUlid(nowMs = Date.now()): string {
-  const timeChars = new Array<string>(10);
-  let t = nowMs;
-  for (let i = 9; i >= 0; i--) {
-    timeChars[i] = CROCKFORD[t % 32];
-    t = Math.floor(t / 32);
-  }
-
-  const rand = new Uint8Array(10);
-  crypto.getRandomValues(rand);
-  let bits = 0n;
-  for (const byte of rand) {
-    bits = (bits << 8n) | BigInt(byte);
-  }
-  const randChars = new Array<string>(16);
-  for (let i = 15; i >= 0; i--) {
-    randChars[i] = CROCKFORD[Number(bits & 31n)];
-    bits >>= 5n;
-  }
-  return timeChars.join("") + randChars.join("");
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
 }
 
-function utcMonthKey(date = new Date()): string {
-  const yyyy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  return `${yyyy}-${mm}`;
-}
-
-export interface CreateMemoryInput {
+export interface UploadAssetInput {
   personaId: string;
-  layer?: MemoryLayer;
-  topic?: string;
-  title: string;
-  content: string;
-  tags?: string[];
-  mood?: string;
-  importance?: number;
   deviceId: string;
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+  summary: string;
+  tags: string[];
+  thumbBytes?: Uint8Array | null;
+}
+
+export interface UploadAssetResult {
+  asset: AssetRecord;
+  deduped: boolean;
+  created: boolean;
+  blobReused: boolean;
+  eventKey?: string;
 }
 
 /**
- * Append a new `memory.upsert` event to this PWA's dedicated per-device monthly JSONL shard.
- * Because desktop clients only write to their own `<deviceId>` shards, this stays conflict-free.
+ * Upload a mobile image asset:
+ * - rejects > 15MB / non-image payloads
+ * - SHA-256 content address: `blobs/<h[0..1]>/<h>` (dedup when an active record already exists)
+ * - optional WebP thumb at `thumbs/<h[0..1]>/<h>.webp`
+ * - appends `asset.register` to `events/<PWA_DEVICE_ID>/<YYYY-MM>.jsonl`
  */
-export async function appendMemoryToR2(
+export async function uploadAsset(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
-  input: CreateMemoryInput
-): Promise<{ memory: MemoryItem; eventKey: string }> {
-  if (!isValidId(input.personaId)) {
-    throw new Error("Invalid personaId");
+  input: UploadAssetInput
+): Promise<UploadAssetResult> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (input.bytes.byteLength === 0) throw new VaultError("图片内容为空", 400);
+  if (input.bytes.byteLength > MAX_ASSET_BYTES) {
+    throw new VaultError("图片超过 15MB 上限", 413, "ASSET_TOO_LARGE");
   }
-  if (!isValidId(input.deviceId)) {
-    throw new Error("Invalid deviceId");
+  if (!/^image\//i.test(input.mimeType)) {
+    throw new VaultError("只能上传图片文件", 400, "INVALID_ASSET_TYPE");
+  }
+  if (input.thumbBytes && input.thumbBytes.byteLength > MAX_THUMB_BYTES) {
+    throw new VaultError("缩略图过大", 413, "THUMB_TOO_LARGE");
+  }
+
+  const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
+  if (!vault) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const digest = await crypto.subtle.digest("SHA-256", input.bytes);
+  const sha256 = bytesToHex(new Uint8Array(digest));
+  const prefix = normalizePrefix(rawPrefix);
+  const shard = sha256.slice(0, 2);
+  const blobKey = joinKey(prefix, "personas", input.personaId, "blobs", shard, sha256);
+  const thumbKey = joinKey(prefix, "personas", input.personaId, "thumbs", shard, `${sha256}.webp`);
+
+  const blobExists = Boolean(await bucket.head(blobKey));
+  const thumbExists = input.thumbBytes ? Boolean(await bucket.head(thumbKey)) : true;
+
+  // Content-addressed dedup: an active record with the same digest is reused as-is.
+  const existing = vault.assets.find((a) => !a.archived && a.sha256.toLowerCase() === sha256);
+  if (existing) {
+    if (!blobExists) {
+      await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: input.mimeType } });
+    }
+    if (input.thumbBytes && input.thumbBytes.byteLength > 0 && !thumbExists) {
+      await bucket.put(thumbKey, input.thumbBytes, { httpMetadata: { contentType: "image/webp" } });
+    }
+    return { asset: existing, deduped: true, created: false, blobReused: true };
+  }
+
+  if (!blobExists) {
+    await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: input.mimeType } });
+  }
+  if (input.thumbBytes && input.thumbBytes.byteLength > 0 && !thumbExists) {
+    await bucket.put(thumbKey, input.thumbBytes, { httpMetadata: { contentType: "image/webp" } });
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const eventId = createUlid(now.getTime());
-  const memoryId = `mem-${createUlid(now.getTime() + 1).toLowerCase()}`;
-  const layer: MemoryLayer =
-    input.layer === "core" || input.layer === "topic" || input.layer === "journal"
-      ? input.layer
-      : "journal";
-
-  const tags = Array.from(
-    new Set(
-      (input.tags || [])
-        .map((t) => t.trim())
-        .filter(Boolean)
-    )
-  ).slice(0, 12);
-
-  const importance = Math.max(1, Math.min(5, Math.round(Number(input.importance) || 4)));
-
-  const memory: MemoryItem = {
-    id: memoryId,
+  const record: AssetRecord = {
+    id: `ast-${createUlid(now.getTime() + 1).toLowerCase()}`,
     personaId: input.personaId,
-    layer,
-    ...(layer === "topic" && input.topic?.trim() ? { topic: input.topic.trim() } : {}),
-    title: input.title.trim(),
-    content: input.content.trim(),
-    tags: tags.length > 0 ? tags : ["手机端"],
-    linkedAssetIds: [],
-    importance,
-    source: "user",
-    ...(input.mood?.trim() ? { mood: input.mood.trim() } : {}),
+    sha256,
+    filename: basenameFilename(input.filename),
+    mimeType: input.mimeType,
+    size: input.bytes.byteLength,
+    summary: input.summary.trim().slice(0, 2000),
+    tags: cleanStringList(input.tags, 16),
+    linkedMemoryIds: [],
     createdAt: nowIso,
     updatedAt: nowIso,
     deviceId: input.deviceId,
     archived: false
   };
 
-  const event: VaultEvent = {
-    id: eventId,
-    ts: nowIso,
-    deviceId: input.deviceId,
+  const { eventKey } = await appendVaultEvent(bucket, rawPrefix, {
     personaId: input.personaId,
-    op: "memory.upsert",
-    payload: memory
+    deviceId: input.deviceId,
+    op: "asset.register",
+    payload: record
+  });
+
+  return { asset: record, deduped: false, created: true, blobReused: blobExists, eventKey };
+}
+
+export interface UpdateAssetInput {
+  personaId: string;
+  deviceId: string;
+  assetId: string;
+  summary?: string;
+  tags?: string[];
+  linkedMemoryIds?: string[];
+}
+
+export interface UpdateAssetResult {
+  asset: AssetRecord;
+  eventKey: string;
+}
+
+export async function updateAsset(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: UpdateAssetInput
+): Promise<UpdateAssetResult> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
+  if (!vault) throw new VaultError("R2 金库中尚未找到该人设", 404);
+  const existing = vault.assets.find((a) => a.id === input.assetId);
+  if (!existing) throw new VaultError("资源不存在", 404);
+  if (existing.archived) throw new VaultError("已归档的资源不可编辑", 409, "ASSET_ARCHIVED");
+
+  const patch: Partial<AssetRecord> & { id: string } = { id: existing.id };
+  if (input.summary !== undefined) patch.summary = input.summary.trim().slice(0, 2000);
+  if (input.tags !== undefined) patch.tags = cleanStringList(input.tags, 16);
+  if (input.linkedMemoryIds !== undefined) {
+    patch.linkedMemoryIds = cleanStringList(input.linkedMemoryIds, 100, 200);
+  }
+  if (Object.keys(patch).length === 1) {
+    throw new VaultError("没有可更新的字段", 400);
+  }
+
+  const { event, eventKey } = await appendVaultEvent(bucket, rawPrefix, {
+    personaId: input.personaId,
+    deviceId: input.deviceId,
+    op: "asset.update",
+    payload: patch
+  });
+
+  const asset: AssetRecord = {
+    ...existing,
+    ...patch,
+    updatedAt: event.ts,
+    deviceId: input.deviceId
+  };
+  return { asset, eventKey };
+}
+
+// ---------------------------------------------------------------------------
+// Session handoff
+// ---------------------------------------------------------------------------
+
+export async function readHandoff(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<SessionHandoff | null> {
+  if (!isValidId(personaId)) return null;
+  const prefix = normalizePrefix(rawPrefix);
+  const key = joinKey(prefix, "personas", personaId, "handoff.json");
+  const obj = await bucket.get(key);
+  if (!obj) return null;
+  try {
+    const parsed = (await obj.json()) as Partial<SessionHandoff>;
+    if (!parsed || typeof parsed.summary !== "string") return null;
+    const status: HandoffStatus = parsed.status === "completed" ? "completed" : "active";
+    return {
+      id: typeof parsed.id === "string" ? parsed.id : "",
+      personaId,
+      deviceId: typeof parsed.deviceId === "string" ? parsed.deviceId : "",
+      deviceName: typeof parsed.deviceName === "string" ? parsed.deviceName : "",
+      ...(typeof parsed.sourceSessionId === "string" && parsed.sourceSessionId.trim()
+        ? { sourceSessionId: parsed.sourceSessionId.trim() }
+        : {}),
+      ...(typeof parsed.sourceSessionTitle === "string" && parsed.sourceSessionTitle.trim()
+        ? { sourceSessionTitle: parsed.sourceSessionTitle.trim() }
+        : {}),
+      ...(typeof parsed.workspacePath === "string" ? { workspacePath: parsed.workspacePath } : {}),
+      summary: parsed.summary,
+      nextSteps: Array.isArray(parsed.nextSteps)
+        ? parsed.nextSteps.filter((s): s is string => typeof s === "string")
+        : [],
+      linkedAssetIds: Array.isArray(parsed.linkedAssetIds)
+        ? parsed.linkedAssetIds.filter((s): s is string => typeof s === "string")
+        : [],
+      status,
+      ...(status === "completed" && typeof parsed.completedAt === "string"
+        ? { completedAt: parsed.completedAt }
+        : {}),
+      ...(status === "completed" && typeof parsed.completedByDevice === "string"
+        ? { completedByDevice: parsed.completedByDevice }
+        : {}),
+      ...(status === "completed" && typeof parsed.completedBySessionId === "string"
+        ? { completedBySessionId: parsed.completedBySessionId }
+        : {}),
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface SaveHandoffInput {
+  personaId: string;
+  deviceId: string;
+  deviceName: string;
+  sourceSessionId?: string;
+  sourceSessionTitle?: string;
+  summary: string;
+  nextSteps?: string[];
+  linkedAssetIds?: string[];
+  status?: HandoffStatus;
+  completedAt?: string;
+  completedByDevice?: string;
+  completedBySessionId?: string;
+}
+
+export async function saveHandoff(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: SaveHandoffInput
+): Promise<SessionHandoff> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  const summary = (input.summary || "").trim();
+  if (!summary) throw new VaultError("交接摘要不能为空", 400);
+  if (summary.length > 8000) throw new VaultError("交接摘要过长（最多 8000 字）", 400);
+
+  const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
+  if (!vault) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const linkedAssetIds = cleanStringList(input.linkedAssetIds ?? [], 50, 200);
+  const nextSteps = cleanStringList(input.nextSteps ?? [], 20, 500);
+  const now = new Date().toISOString();
+  const status: HandoffStatus = input.status === "completed" ? "completed" : "active";
+  const sourceSessionId = typeof input.sourceSessionId === "string" ? input.sourceSessionId.trim() : "";
+  const sourceSessionTitle = typeof input.sourceSessionTitle === "string" ? input.sourceSessionTitle.trim() : "";
+
+  const handoff: SessionHandoff = {
+    id: `ho-${createUlid().toLowerCase()}`,
+    personaId: input.personaId,
+    deviceId: input.deviceId,
+    deviceName: (input.deviceName || "手机端 PWA").trim().slice(0, 80) || "手机端 PWA",
+    ...(sourceSessionId ? { sourceSessionId: sourceSessionId.slice(0, 200) } : {}),
+    ...(sourceSessionTitle ? { sourceSessionTitle: sourceSessionTitle.slice(0, 200) } : {}),
+    summary: summary.slice(0, 8000),
+    nextSteps,
+    linkedAssetIds,
+    status,
+    ...(status === "completed"
+      ? {
+          completedAt: (input.completedAt || "").trim() || now,
+          completedByDevice: (input.completedByDevice || "").trim() || input.deviceId,
+          ...(input.completedBySessionId?.trim()
+            ? { completedBySessionId: input.completedBySessionId.trim().slice(0, 200) }
+            : {})
+        }
+      : {}),
+    updatedAt: now
   };
 
   const prefix = normalizePrefix(rawPrefix);
-  const eventKey = joinKey(
-    prefix,
-    "personas",
-    input.personaId,
-    "events",
-    input.deviceId,
-    `${utcMonthKey(now)}.jsonl`
-  );
-
-  const existing = await bucket.get(eventKey);
-  const prevText = existing ? await existing.text() : "";
-  const separator = prevText.length > 0 && !prevText.endsWith("\n") ? "\n" : "";
-  const nextBody = `${prevText}${separator}${JSON.stringify(event)}\n`;
-
-  await bucket.put(eventKey, nextBody, {
-    httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" }
+  const key = joinKey(prefix, "personas", input.personaId, "handoff.json");
+  await bucket.put(key, JSON.stringify(handoff, null, 2) + "\n", {
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
   });
+  return handoff;
+}
 
-  return { memory, eventKey };
+export interface UpdateHandoffStatusInput {
+  personaId: string;
+  status: HandoffStatus;
+  deviceId: string;
+  sessionId?: string;
+}
+
+/**
+ * Flip the lifecycle status of the latest handoff snapshot. Always bumps `updatedAt`
+ * so the desktop sync engine automatically picks up the status change across R2.
+ * Marking completed records who/when; reactivating clears the completion metadata.
+ */
+export async function updateHandoffStatus(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: UpdateHandoffStatusInput
+): Promise<SessionHandoff> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (input.status !== "completed" && input.status !== "active") {
+    throw new VaultError("无效的接力状态", 400);
+  }
+  const existing = await readHandoff(bucket, rawPrefix, input.personaId);
+  if (!existing) {
+    throw new VaultError("尚未找到接力快照，无法更新状态", 404, "HANDOFF_NOT_FOUND");
+  }
+  // Ensure a strictly newer ISO timestamp even when two lifecycle changes land in the
+  // same millisecond, so the desktop sync engine always sees the status change.
+  const prevMs = Date.parse(existing.updatedAt || "");
+  const nowMs = Date.now();
+  const now = new Date(Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs).toISOString();
+  const updated: SessionHandoff = {
+    ...existing,
+    status: input.status,
+    updatedAt: now
+  };
+  if (input.status === "completed") {
+    updated.completedAt = now;
+    updated.completedByDevice = input.deviceId;
+    const sessionId = input.sessionId?.trim();
+    if (sessionId) {
+      updated.completedBySessionId = sessionId.slice(0, 200);
+    } else {
+      delete updated.completedBySessionId;
+    }
+  } else {
+    delete updated.completedAt;
+    delete updated.completedByDevice;
+    delete updated.completedBySessionId;
+  }
+
+  const prefix = normalizePrefix(rawPrefix);
+  const key = joinKey(prefix, "personas", input.personaId, "handoff.json");
+  await bucket.put(key, JSON.stringify(updated, null, 2) + "\n", {
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
+  });
+  return updated;
+}
+
+// ---------------------------------------------------------------------------
+// Secondary approval queue (<prefix>/pwa/approvals/req-<ulid>.json)
+// ---------------------------------------------------------------------------
+
+const APPROVAL_ID_RE = /^(?:req-)?[0-9A-HJKMNP-TV-Z]{26}$/i;
+const APPROVAL_FILE_RE = /^req-[0-9A-HJKMNP-TV-Z]{26}\.json$/i;
+
+export function isValidApprovalId(id: string): boolean {
+  return typeof id === "string" && APPROVAL_ID_RE.test(id);
+}
+
+export function normalizeApprovalId(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.startsWith("req-") ? trimmed : `req-${trimmed}`;
+}
+
+function approvalsBase(rawPrefix: string | undefined): string {
+  return joinKey(normalizePrefix(rawPrefix), PWA_APPROVALS_PREFIX.replace(/\/+$/, "")) + "/";
+}
+
+function approvalKey(rawPrefix: string | undefined, approvalId: string): string {
+  return `${approvalsBase(rawPrefix)}${normalizeApprovalId(approvalId)}.json`;
+}
+
+function parseApproval(input: unknown, expectedId?: string): PwaApprovalRequest | null {
+  if (!isRecord(input)) return null;
+  const action = input.action;
+  const status = input.status;
+  if (!PWA_APPROVAL_ACTIONS.includes(action as PwaApprovalAction)) return null;
+  if (!["pending", "approved", "rejected", "cancelled"].includes(String(status))) return null;
+  if (
+    typeof input.id !== "string" ||
+    !isValidApprovalId(input.id) ||
+    typeof input.personaId !== "string" ||
+    typeof input.targetId !== "string" ||
+    typeof input.targetTitle !== "string" ||
+    typeof input.requestedByDevice !== "string" ||
+    typeof input.requestedAt !== "string"
+  ) {
+    return null;
+  }
+  if (expectedId && normalizeApprovalId(input.id) !== normalizeApprovalId(expectedId)) return null;
+
+  const request: PwaApprovalRequest = {
+    id: input.id,
+    personaId: input.personaId,
+    action: action as PwaApprovalAction,
+    targetId: input.targetId,
+    targetTitle: input.targetTitle,
+    status: status as PwaApprovalStatus,
+    requestedByDevice: input.requestedByDevice,
+    requestedAt: input.requestedAt
+  };
+  if (isRecord(input.targetMeta)) {
+    const meta: NonNullable<PwaApprovalRequest["targetMeta"]> = {};
+    if (typeof input.targetMeta.sha256 === "string" && input.targetMeta.sha256) meta.sha256 = input.targetMeta.sha256;
+    if (typeof input.targetMeta.layer === "string" && input.targetMeta.layer) meta.layer = input.targetMeta.layer;
+    if (typeof input.targetMeta.summary === "string" && input.targetMeta.summary) meta.summary = input.targetMeta.summary;
+    if (Object.keys(meta).length > 0) request.targetMeta = meta;
+  }
+  if (typeof input.reason === "string" && input.reason.trim()) request.reason = input.reason.trim().slice(0, 1000);
+  if (isRecord(input.payload)) request.payload = { ...input.payload };
+  if (typeof input.resolvedAt === "string" && input.resolvedAt) request.resolvedAt = input.resolvedAt;
+  if (typeof input.resolvedByDevice === "string" && input.resolvedByDevice) {
+    request.resolvedByDevice = input.resolvedByDevice;
+  }
+  if (typeof input.resolutionNote === "string" && input.resolutionNote) {
+    request.resolutionNote = input.resolutionNote;
+  }
+  return request;
+}
+
+/** All approval requests (all personas), newest first. Malformed files are skipped. */
+export async function listApprovals(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined
+): Promise<PwaApprovalRequest[]> {
+  const base = approvalsBase(rawPrefix);
+  const keys = (await listAllKeys(bucket, base)).filter((key) => {
+    const rel = key.slice(base.length);
+    return APPROVAL_FILE_RE.test(rel);
+  });
+  const loaded = await Promise.all(
+    keys.map(async (key) => {
+      const obj = await bucket.get(key);
+      if (!obj) return null;
+      try {
+        const expected = key.slice(base.length).replace(/\.json$/i, "");
+        return parseApproval(await obj.json(), expected);
+      } catch {
+        return null;
+      }
+    })
+  );
+  return loaded
+    .filter((item): item is PwaApprovalRequest => Boolean(item))
+    .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+}
+
+export async function getApproval(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  approvalId: string
+): Promise<PwaApprovalRequest | null> {
+  if (!isValidApprovalId(approvalId)) return null;
+  const obj = await bucket.get(approvalKey(rawPrefix, approvalId));
+  if (!obj) return null;
+  try {
+    return parseApproval(await obj.json(), normalizeApprovalId(approvalId));
+  } catch {
+    return null;
+  }
+}
+
+async function writeApproval(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  approval: PwaApprovalRequest
+): Promise<void> {
+  await bucket.put(approvalKey(rawPrefix, approval.id), JSON.stringify(approval, null, 2) + "\n", {
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
+  });
+}
+
+export interface CreateApprovalInput {
+  personaId: string;
+  action: PwaApprovalAction;
+  targetId: string;
+  targetTitle: string;
+  targetMeta?: PwaApprovalRequest["targetMeta"];
+  reason?: string;
+  payload?: Record<string, unknown>;
+  deviceId: string;
+}
+
+/**
+ * Create a pending secondary-approval request. Deduplicates an identical pending request
+ * for the same `(personaId, action, targetId)`.
+ */
+export async function createApproval(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: CreateApprovalInput
+): Promise<{ approval: PwaApprovalRequest; deduped: boolean }> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!PWA_APPROVAL_ACTIONS.includes(input.action)) {
+    throw new VaultError("不支持的审批操作", 400, "INVALID_APPROVAL_ACTION");
+  }
+  if (!input.targetId || !input.targetTitle) throw new VaultError("审批目标不能为空", 400);
+  if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
+
+  const existing = (await listApprovals(bucket, rawPrefix)).find(
+    (item) =>
+      item.status === "pending" &&
+      item.personaId === input.personaId &&
+      item.action === input.action &&
+      item.targetId === input.targetId
+  );
+  if (existing) return { approval: existing, deduped: true };
+
+  const now = new Date();
+  const approval: PwaApprovalRequest = {
+    id: `req-${createUlid(now.getTime())}`,
+    personaId: input.personaId,
+    action: input.action,
+    targetId: input.targetId,
+    targetTitle: input.targetTitle.slice(0, 300),
+    status: "pending",
+    requestedByDevice: input.deviceId,
+    requestedAt: now.toISOString()
+  };
+  if (input.targetMeta) {
+    const meta: NonNullable<PwaApprovalRequest["targetMeta"]> = {};
+    if (input.targetMeta.sha256) meta.sha256 = input.targetMeta.sha256.slice(0, 128);
+    if (input.targetMeta.layer) meta.layer = input.targetMeta.layer.slice(0, 40);
+    if (input.targetMeta.summary) meta.summary = input.targetMeta.summary.slice(0, 500);
+    if (Object.keys(meta).length > 0) approval.targetMeta = meta;
+  }
+  if (input.reason && input.reason.trim()) approval.reason = input.reason.trim().slice(0, 1000);
+  if (input.payload && Object.keys(input.payload).length > 0) {
+    const serialized = JSON.stringify(input.payload);
+    if (serialized.length > 24000) throw new VaultError("审批附加内容过大", 413);
+    approval.payload = input.payload;
+  }
+
+  await writeApproval(bucket, rawPrefix, approval);
+  return { approval, deduped: false };
+}
+
+/**
+ * Cancel a still-pending request that was created by this PWA device. Never deletes the
+ * approval object; the desktop queue keeps an audit trail of withdrawn requests.
+ */
+export async function cancelApproval(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  approvalId: string,
+  deviceId: string
+): Promise<PwaApprovalRequest> {
+  if (!isValidApprovalId(approvalId)) throw new VaultError("无效的审批 ID", 400);
+  const approval = await getApproval(bucket, rawPrefix, approvalId);
+  if (!approval) throw new VaultError("审批申请不存在", 404);
+  if (approval.requestedByDevice !== deviceId) {
+    throw new VaultError("只能撤回本设备提交的申请", 403);
+  }
+  if (approval.status !== "pending") {
+    throw new VaultError("该申请已处理，无法撤回", 409, "APPROVAL_NOT_PENDING");
+  }
+  const cancelled: PwaApprovalRequest = {
+    ...approval,
+    status: "cancelled",
+    resolvedAt: new Date().toISOString(),
+    resolvedByDevice: deviceId,
+    resolutionNote: "由手机端撤回"
+  };
+  await writeApproval(bucket, rawPrefix, cancelled);
+  return cancelled;
 }
