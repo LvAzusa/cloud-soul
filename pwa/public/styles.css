@@ -76,6 +76,7 @@ body {
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  touch-action: pan-x pan-y;
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-width: thin;
 }
@@ -83,6 +84,7 @@ html {
 body {
   min-height: 100%;
   overflow: hidden;
+  touch-action: pan-x pan-y;
   font-family: var(--font-body);
   font-size: calc(var(--font-size) * 1.08);
   line-height: 1.55;
@@ -473,9 +475,7 @@ body.keyboard-open .app-shell::after {
   gap: 10px;
   padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
   border-bottom: 1px solid var(--border);
-  background:
-    linear-gradient(180deg, rgba(var(--accent-rgb), 0.15) 0%, rgba(var(--secondary-rgb), 0.06) 56%, transparent 100%),
-    var(--surface);
+  background: linear-gradient(180deg, var(--bg) 0%, var(--bg) 28%, var(--surface) 100%);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(165%);
   backdrop-filter: blur(var(--glass-blur)) saturate(165%);
 }
@@ -5000,6 +5000,15 @@ button.lb-tool:hover {
    -------------------------------------------------------------------------- */
 
 @media (max-width: 839px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  textarea {
+    font-size: 16px !important;
+  }
+
+  body.keyboard-open .composer-dock {
+    padding-bottom: 8px;
+  }
+
   .top-bar {
     padding: calc(env(safe-area-inset-top, 0px) + 8px) calc(16px + env(safe-area-inset-right, 0px)) 10px calc(16px + env(safe-area-inset-left, 0px));
   }

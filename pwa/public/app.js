@@ -3114,11 +3114,29 @@ function setupViewportTracking() {
   const root = document.documentElement;
   const vv = window.visualViewport;
   let baselineHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
+
+  // Native iOS app feel: disable pinch-to-zoom and accidental double-tap zoom
+  const blockZoom = (event) => {
+    event.preventDefault();
+  };
+  document.addEventListener("gesturestart", blockZoom, { passive: false });
+  document.addEventListener("gesturechange", blockZoom, { passive: false });
+  document.addEventListener("gestureend", blockZoom, { passive: false });
+  document.addEventListener(
+    "touchmove",
+    (event) => {
+      if (event.touches && event.touches.length > 1) {
+        event.preventDefault();
+      }
+    },
+    { passive: false }
+  );
+
   const sync = () => {
     const height = vv ? vv.height : window.innerHeight;
     const top = vv ? vv.offsetTop || 0 : 0;
     const keyboardOpen = vv
-      ? Math.max(baselineHeight, window.innerHeight) - vv.height - top > 140
+      ? Math.max(baselineHeight, window.innerHeight) - vv.height > 120
       : false;
     if (keyboardOpen) {
       root.style.setProperty("--app-height", `${Math.round(height)}px`);
@@ -3136,6 +3154,15 @@ function setupViewportTracking() {
     vv.addEventListener("scroll", sync);
   }
   window.addEventListener("resize", sync);
+  document.addEventListener("focusout", (event) => {
+    const el = event.target;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+      setTimeout(() => {
+        window.scrollTo(0, 0);
+        sync();
+      }, 80);
+    }
+  });
   window.addEventListener("orientationchange", () => {
     setTimeout(() => {
       baselineHeight = Math.max(window.innerHeight, vv ? vv.height : 0);
