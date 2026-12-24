@@ -5182,7 +5182,11 @@ button.lb-tool:hover {
   }
 
   .top-bar {
-    padding-top: calc(env(safe-area-inset-top, 0px) + 18px);
+    padding-top: calc(max(env(safe-area-inset-top, 44px), 44px) + 24px);
+  }
+
+  .toast {
+    top: calc(max(env(safe-area-inset-top, 44px), 44px) + 22px);
   }
 }
 
