@@ -965,25 +965,24 @@ function blendHexWithOverlay(baseHex, overlayRgb, alpha) {
 export function syncStatusBarThemeColor() {
   if (typeof document === "undefined") return;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (!meta) return;
-  const baseHex = document.documentElement.dataset.baseThemeColor || "#141123";
+  const root = document.documentElement;
+  const baseHex = root.dataset.baseThemeColor || "#141123";
   const openModals = Array.from(document.querySelectorAll(".modal-backdrop")).filter(
     (el) => !el.hidden && !el.classList.contains("is-closing")
   );
-  if (openModals.length === 0) {
-    meta.setAttribute("content", baseHex);
-    return;
+  let targetHex = baseHex;
+  if (openModals.length > 0) {
+    if (openModals.some((el) => el.id === "lightboxModal")) {
+      targetHex = blendHexWithOverlay(baseHex, [5, 4, 14], 0.9);
+    } else if (!openModals.every((el) => el.id === "loginModal")) {
+      // Match the mobile bottom-sheet darkened backdrop: rgba(5, 4, 14, 0.52)
+      targetHex = blendHexWithOverlay(baseHex, [5, 4, 14], 0.52);
+    }
   }
-  if (openModals.some((el) => el.id === "lightboxModal")) {
-    meta.setAttribute("content", blendHexWithOverlay(baseHex, [5, 4, 14], 0.9));
-    return;
-  }
-  if (openModals.every((el) => el.id === "loginModal")) {
-    meta.setAttribute("content", baseHex);
-    return;
-  }
-  // Match the mobile bottom-sheet darkened backdrop: rgba(5, 4, 14, 0.52)
-  meta.setAttribute("content", blendHexWithOverlay(baseHex, [5, 4, 14], 0.52));
+  if (meta) meta.setAttribute("content", targetHex);
+  // iOS 26 standalone WebClip samples html/body background-color (not only theme-color)
+  root.style.backgroundColor = targetHex;
+  if (document.body) document.body.style.backgroundColor = targetHex;
 }
 
 export function syncThemeStudioData() {
