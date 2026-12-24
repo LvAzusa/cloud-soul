@@ -565,8 +565,8 @@ function applyThemeToDom(settings) {
   };
   for (const [key, value] of Object.entries(vars)) setVar(root, key, value);
 
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", pal.bg);
+  root.dataset.baseThemeColor = pal.bg;
+  syncStatusBarThemeColor();
 
   const wallpaper = document.getElementById("wallpaperLayer");
   if (wallpaper) {
@@ -946,6 +946,44 @@ export function syncThemeStudioUI() {
   document.querySelectorAll("[data-theme-active-preset]").forEach((el) => {
     el.textContent = eff.preset.name;
   });
+}
+
+function blendHexWithOverlay(baseHex, overlayRgb, alpha) {
+  const clean = String(baseHex || "").replace("#", "").trim();
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return baseHex || "#141123";
+  const br = parseInt(full.slice(0, 2), 16);
+  const bg = parseInt(full.slice(2, 4), 16);
+  const bb = parseInt(full.slice(4, 6), 16);
+  const a = clamp(Number(alpha) || 0, 0, 1);
+  const r = Math.round(br * (1 - a) + overlayRgb[0] * a);
+  const g = Math.round(bg * (1 - a) + overlayRgb[1] * a);
+  const b = Math.round(bb * (1 - a) + overlayRgb[2] * a);
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function syncStatusBarThemeColor() {
+  if (typeof document === "undefined") return;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta) return;
+  const baseHex = document.documentElement.dataset.baseThemeColor || "#141123";
+  const openModals = Array.from(document.querySelectorAll(".modal-backdrop")).filter(
+    (el) => !el.hidden && !el.classList.contains("is-closing")
+  );
+  if (openModals.length === 0) {
+    meta.setAttribute("content", baseHex);
+    return;
+  }
+  if (openModals.some((el) => el.id === "lightboxModal")) {
+    meta.setAttribute("content", blendHexWithOverlay(baseHex, [5, 4, 14], 0.9));
+    return;
+  }
+  if (openModals.every((el) => el.id === "loginModal")) {
+    meta.setAttribute("content", baseHex);
+    return;
+  }
+  // Match the mobile bottom-sheet darkened backdrop: rgba(5, 4, 14, 0.52)
+  meta.setAttribute("content", blendHexWithOverlay(baseHex, [5, 4, 14], 0.52));
 }
 
 export function syncThemeStudioData() {

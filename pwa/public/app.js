@@ -5,6 +5,7 @@
 
 import {
   initThemeStudio,
+  syncStatusBarThemeColor,
   syncThemeStudioData,
   updateThemeSettings
 } from "./theme-studio.js";
@@ -88,6 +89,7 @@ function updateModalBodyState() {
     (el) => !el.hidden && !el.classList.contains("is-closing")
   );
   document.body.classList.toggle("modal-open", anyOpen);
+  syncStatusBarThemeColor();
 }
 
 function openModal(id) {
