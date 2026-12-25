@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, PersonaAutoMemoryConfig, S3Config, SyncReport, ThemeSettings } from "../../types.js";
 import { decodePairingCode } from "../../storage/config.js";
+import { isValidPersonaId } from "../../storage/paths.js";
 import { VaultStore } from "../../storage/vault-store.js";
 import { S3ObjectStorage } from "../../sync/object-storage.js";
 import {
@@ -51,6 +53,105 @@ const UI_TOKEN = (
 
 const store = new VaultStore();
 const MAX_BODY_BYTES = 35 * 1024 * 1024; // 35 MB for base64 file uploads
+
+const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const ALLOWED_ORIGINS = new Set([
+  `http://127.0.0.1:${PORT}`,
+  `http://localhost:${PORT}`
+]);
+const INERT_RASTER_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/heic",
+  "image/heif"
+]);
+
+function parseAllowedHostHeader(raw: string | undefined): string | null {
+  const value = (raw || "").trim().toLowerCase();
+  if (!value) return null;
+  const match = value.match(/^(\[[0-9a-f:]+\]|[^:]+)(?::(\d{1,5}))?$/i);
+  if (!match) return null;
+  if (!ALLOWED_HOSTNAMES.has(match[1])) return null;
+  if (match[2] !== undefined) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  }
+  return match[1];
+}
+
+function isAllowedHostHeader(header: string | string[] | undefined): boolean {
+  const raw = Array.isArray(header) ? header[0] : header;
+  return parseAllowedHostHeader(raw) !== null;
+}
+
+function isAllowedOrigin(origin: string | string[] | undefined): boolean {
+  if (origin === undefined) return true;
+  const raw = Array.isArray(origin) ? origin[0] : origin;
+  return ALLOWED_ORIGINS.has(String(raw || "").trim().toLowerCase());
+}
+
+function hasRequestBody(req: http.IncomingMessage): boolean {
+  const rawLength = req.headers["content-length"];
+  const length = Number(Array.isArray(rawLength) ? rawLength[0] : rawLength);
+  if (Number.isFinite(length) && length > 0) return true;
+  const transferEncoding = req.headers["transfer-encoding"];
+  return Boolean(transferEncoding && String(transferEncoding).trim());
+}
+
+function hasJsonContentType(req: http.IncomingMessage): boolean {
+  const raw = req.headers["content-type"];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  return typeof value === "string" && value.trim().toLowerCase().startsWith("application/json");
+}
+
+function safeInertRasterMime(value: string | undefined | null): string {
+  const clean = String(value || "").split(";")[0].trim().toLowerCase();
+  return INERT_RASTER_MIMES.has(clean) ? clean : "application/octet-stream";
+}
+
+function safeHeaderFilename(filename: string): string {
+  const cleaned = String(filename || "download")
+    .replace(/[\u0000-\u001f\u007f"\\]/g, "_")
+    .trim()
+    .slice(0, 180) || "download";
+  return encodeURIComponent(cleaned);
+}
+
+function decodePathSegment(raw: string, label = "path"): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new PwaConfigError(`Invalid URL encoding in ${label}.`, 400);
+  }
+}
+
+function requireValidPersonaId(value: string, label = "personaId"): string {
+  if (!isValidPersonaId(value)) {
+    throw new PwaConfigError(`Invalid ${label}.`, 400);
+  }
+  return value;
+}
+
+function validateOptionalPersonaId(value: unknown, label = "personaId"): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string" || !isValidPersonaId(value)) {
+    throw new PwaConfigError(`Invalid ${label}.`, 400);
+  }
+  return value;
+}
+
+function normalizedOrigin(value: string | undefined | null): string | null {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
 
 let syncInFlight: Promise<SyncReport> | null = null;
 let autoSyncTimer: ReturnType<typeof setInterval> | null = null;
@@ -102,7 +203,9 @@ function scheduleBackgroundAutoSync(): void {
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer"
   });
   res.end(JSON.stringify(data));
 }
@@ -143,7 +246,13 @@ function isAuthorized(req: http.IncomingMessage, url: URL): boolean {
     .replace(/^Bearer\s+/i, "")
     .trim();
   const queryToken = url.searchParams.get("token") || "";
-  return headerToken === UI_TOKEN || queryToken === UI_TOKEN;
+  const safeEqual = (a: string, b: string): boolean => {
+    const aBuf = Buffer.from(a, "utf8");
+    const bBuf = Buffer.from(b, "utf8");
+    if (aBuf.length !== bBuf.length) return false;
+    return crypto.timingSafeEqual(aBuf, bBuf);
+  };
+  return safeEqual(headerToken, UI_TOKEN) || safeEqual(queryToken, UI_TOKEN);
 }
 
 function getRedactedStatus() {
@@ -408,9 +517,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (!body.workspacePath?.trim()) {
       return sendError(res, 400, "workspacePath is required.");
     }
+    const personaId = validateOptionalPersonaId(body.personaId);
     const cfg = body.unbind
       ? store.unbindWorkspacePersona(body.workspacePath.trim())
-      : store.bindWorkspacePersona(body.workspacePath.trim(), body.personaId ?? null);
+      : store.bindWorkspacePersona(body.workspacePath.trim(), personaId ?? null);
     return sendJson(res, 200, { ok: true, workspaceBindings: cfg.workspaceBindings });
   }
 
@@ -469,27 +579,38 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (!body.name || !body.systemPrompt) {
       return sendError(res, 400, "name and systemPrompt are required.");
     }
+    if (body.id !== undefined && body.id !== null && body.id !== "") {
+      if (typeof body.id !== "string") {
+        return sendError(res, 400, "Invalid id.");
+      }
+      if (body.id.trim() !== "") requireValidPersonaId(body.id, "id");
+    }
     const persona = store.savePersona(body);
     return sendJson(res, 200, { ok: true, persona });
   }
 
   if (method === "POST" && pathname === "/api/personas/active") {
     const body = await readJsonBody<{ personaId: string | null }>(req);
-    const cfg = store.setActivePersona(body.personaId ?? null);
+    const personaId = body.personaId === null || body.personaId === undefined
+      ? null
+      : requireValidPersonaId(String(body.personaId));
+    const cfg = store.setActivePersona(personaId);
     return sendJson(res, 200, { ok: true, activePersonaId: cfg.activePersonaId });
   }
 
   const personaAvatarMatch = pathname.match(/^\/api\/personas\/([^/]+)\/avatar$/);
   if (method === "POST" && personaAvatarMatch) {
-    const id = decodeURIComponent(personaAvatarMatch[1]);
-    const body = await readJsonBody<{ avatarAssetId?: string }>(req);
-    const persona = store.setPersonaAvatar(id, body.avatarAssetId || undefined);
+    const id = requireValidPersonaId(decodePathSegment(personaAvatarMatch[1], "personaId"));
+    const body = await readJsonBody<{ avatarAssetId?: string | null }>(req);
+    const avatarAssetId =
+      body.avatarAssetId === null ? null : (body.avatarAssetId || undefined);
+    const persona = store.setPersonaAvatar(id, avatarAssetId);
     return sendJson(res, 200, { ok: true, persona });
   }
 
   const personaRelMatch = pathname.match(/^\/api\/personas\/([^/]+)\/relationship$/);
   if (method === "POST" && personaRelMatch) {
-    const id = decodeURIComponent(personaRelMatch[1]);
+    const id = requireValidPersonaId(decodePathSegment(personaRelMatch[1], "personaId"));
     const body = await readJsonBody<{
       intimacy?: number;
       intimacyDelta?: number;
@@ -505,7 +626,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const personaLocalMatch = pathname.match(/^\/api\/personas\/([^/]+)\/local-setting$/);
   if (method === "POST" && personaLocalMatch) {
-    const id = decodeURIComponent(personaLocalMatch[1]);
+    const id = requireValidPersonaId(decodePathSegment(personaLocalMatch[1], "personaId"));
     const body = await readJsonBody<{
       tonePreset: DeviceTonePreset;
       customTone?: string;
@@ -521,8 +642,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const personaSnapDetailMatch = pathname.match(/^\/api\/personas\/([^/]+)\/snapshots\/([^/]+)$/);
   if (method === "GET" && personaSnapDetailMatch) {
-    const id = decodeURIComponent(personaSnapDetailMatch[1]);
-    const filename = decodeURIComponent(personaSnapDetailMatch[2]);
+    const id = requireValidPersonaId(decodePathSegment(personaSnapDetailMatch[1], "personaId"));
+    const filename = decodePathSegment(personaSnapDetailMatch[2], "snapshot filename");
     const snapshot = store.readPersonaSnapshot(id, filename);
     if (!snapshot) return sendError(res, 404, "Snapshot not found.");
     return sendJson(res, 200, { ok: true, filename, snapshot });
@@ -530,7 +651,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const personaSnapMatch = pathname.match(/^\/api\/personas\/([^/]+)\/snapshots$/);
   if (method === "GET" && personaSnapMatch) {
-    const id = decodeURIComponent(personaSnapMatch[1]);
+    const id = requireValidPersonaId(decodePathSegment(personaSnapMatch[1], "personaId"));
     const files = store.listPersonaSnapshots(id);
     const snapshots = files.map((file) => {
       const card = store.readPersonaSnapshot(id, file);
@@ -547,7 +668,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const personaRestoreMatch = pathname.match(/^\/api\/personas\/([^/]+)\/restore$/);
   if (method === "POST" && personaRestoreMatch) {
-    const id = decodeURIComponent(personaRestoreMatch[1]);
+    const id = requireValidPersonaId(decodePathSegment(personaRestoreMatch[1], "personaId"));
     const body = await readJsonBody<{ snapshot: string }>(req);
     const persona = store.restorePersonaSnapshot(id, body.snapshot);
     return sendJson(res, 200, { ok: true, persona });
@@ -555,14 +676,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const personaDelMatch = pathname.match(/^\/api\/personas\/([^/]+)$/);
   if (method === "DELETE" && personaDelMatch) {
-    const id = decodeURIComponent(personaDelMatch[1]);
+    const id = requireValidPersonaId(decodePathSegment(personaDelMatch[1], "personaId"));
     const deleted = store.deletePersona(id);
     return sendJson(res, 200, { ok: true, persona: deleted });
   }
 
   // ---- Memories ----
   if (method === "GET" && pathname === "/api/memories") {
-    const personaId = url.searchParams.get("personaId") || undefined;
+    const personaId = validateOptionalPersonaId(
+      url.searchParams.get("personaId") || undefined
+    );
     const layer = (url.searchParams.get("layer") || undefined) as MemoryLayer | undefined;
     const source = (url.searchParams.get("source") || undefined) as MemorySource | undefined;
     const includeArchived = url.searchParams.get("includeArchived") === "true";
@@ -590,16 +713,28 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       source?: MemorySource;
       mood?: string;
     }>(req);
-    const personaId = body.personaId || store.getConfig().activePersonaId;
+    const requestedPersonaId = validateOptionalPersonaId(body.personaId);
+    const personaId = requestedPersonaId || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
     if (!body.title || !body.content) return sendError(res, 400, "title and content are required.");
+    if (body.id) {
+      const existingMemory = store.getMemory(body.id);
+      if (existingMemory && existingMemory.personaId !== personaId) {
+        return sendError(
+          res,
+          409,
+          `Memory "${body.id}" belongs to a different persona and cannot be overwritten.`
+        );
+      }
+    }
     const memory = store.upsertMemory({ ...body, personaId });
     return sendJson(res, 200, { ok: true, memory });
   }
 
   const memArchiveMatch = pathname.match(/^\/api\/memories\/([^/]+)\/archive$/);
   if (method === "POST" && memArchiveMatch) {
-    const id = decodeURIComponent(memArchiveMatch[1]);
+    const id = decodePathSegment(memArchiveMatch[1], "memory id");
     const body = await readJsonBody<{ archived?: boolean }>(req);
     const memory = store.archiveMemory(id, body.archived ?? true);
     return sendJson(res, 200, { ok: true, memory });
@@ -607,8 +742,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   // ---- Handoffs ----
   if (method === "GET" && pathname === "/api/handoff") {
-    const personaId = url.searchParams.get("personaId") || store.getConfig().activePersonaId;
+    const personaId =
+      validateOptionalPersonaId(url.searchParams.get("personaId") || undefined) ||
+      store.getConfig().activePersonaId;
     if (!personaId) return sendJson(res, 200, { ok: true, handoff: null });
+    requireValidPersonaId(personaId);
     return sendJson(res, 200, { ok: true, handoff: store.getLatestHandoff(personaId) });
   }
 
@@ -622,8 +760,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       sourceSessionTitle?: string;
       status?: "active" | "completed";
     }>(req);
-    const personaId = body.personaId || store.getConfig().activePersonaId;
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
     if (!body.summary?.trim()) return sendError(res, 400, "summary is required.");
     const handoff = store.saveHandoff({
       personaId,
@@ -646,8 +786,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (body.status !== "completed" && body.status !== "active") {
       return sendError(res, 400, "status must be \"completed\" or \"active\".");
     }
-    const personaId = body.personaId || store.getConfig().activePersonaId;
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
     const handoff = store.updateHandoffStatus(personaId, body.status, {
       sessionId: body.sessionId
     });
@@ -656,7 +798,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   // ---- Assets & Thumbnails ----
   if (method === "GET" && pathname === "/api/assets") {
-    const personaId = url.searchParams.get("personaId") || undefined;
+    const personaId = validateOptionalPersonaId(
+      url.searchParams.get("personaId") || undefined
+    );
     const includeArchived = url.searchParams.get("includeArchived") === "true";
     const q = (url.searchParams.get("q") || "").trim();
     const list = q
@@ -681,8 +825,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       tags?: string[];
       linkedMemoryIds?: string[];
     }>(req);
-    const personaId = body.personaId || store.getConfig().activePersonaId;
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
     if (!body.filename || !body.contentBase64 || !body.summary) {
       return sendError(res, 400, "filename, contentBase64, and summary are required.");
     }
@@ -706,7 +852,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const assetThumbMatch = pathname.match(/^\/api\/assets\/([^/]+)\/thumb$/);
   if (assetThumbMatch) {
-    const id = decodeURIComponent(assetThumbMatch[1]);
+    const id = decodePathSegment(assetThumbMatch[1], "asset id");
     const asset = store.getAsset(id);
     if (!asset) return sendError(res, 404, "Asset not found.");
 
@@ -718,10 +864,17 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (method === "GET") {
+      const imageHeaders = (contentType: string, cacheControl: string): Record<string, string> => ({
+        "Content-Type": safeInertRasterMime(contentType),
+        "Cache-Control": cacheControl,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+        "Content-Disposition": "inline"
+      });
       // 1. Local thumbnail cache
       if (store.isThumbCached(asset.sha256, asset.personaId)) {
         const buf = fs.readFileSync(store.getThumbPath(asset.sha256, asset.personaId));
-        res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "private, max-age=86400" });
+        res.writeHead(200, imageHeaders("image/webp", "private, max-age=86400"));
         res.end(buf);
         return;
       }
@@ -731,7 +884,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           const fetched = await CloudSyncEngine.fromStore(store).fetchAssetThumb(id);
           if (fetched && fs.existsSync(fetched.localPath)) {
             const buf = fs.readFileSync(fetched.localPath);
-            res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "private, max-age=86400" });
+            res.writeHead(200, imageHeaders("image/webp", "private, max-age=86400"));
             res.end(buf);
             return;
           }
@@ -742,14 +895,18 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       // 3. Fallback to local original blob ONLY if already cached on disk
       if (store.isBlobCached(asset.sha256, asset.personaId)) {
         const buf = fs.readFileSync(store.getBlobPath(asset.sha256, asset.personaId));
-        res.writeHead(200, {
-          "Content-Type": asset.mimeType || "application/octet-stream",
-          "Cache-Control": "private, max-age=3600"
-        });
+        res.writeHead(
+          200,
+          imageHeaders(safeInertRasterMime(asset.mimeType), "private, max-age=3600")
+        );
         res.end(buf);
         return;
       }
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.writeHead(404, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Security-Policy": "sandbox",
+        "X-Content-Type-Options": "nosniff"
+      });
       res.end("Thumbnail not available yet");
       return;
     }
@@ -757,7 +914,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const assetUpdateMatch = pathname.match(/^\/api\/assets\/([^/]+)\/update$/);
   if (method === "POST" && assetUpdateMatch) {
-    const id = decodeURIComponent(assetUpdateMatch[1]);
+    const id = decodePathSegment(assetUpdateMatch[1], "asset id");
     const body = await readJsonBody<{ summary?: string; tags?: string[]; linkedMemoryIds?: string[] }>(req);
     const asset = store.updateAsset(id, body);
     return sendJson(res, 200, {
@@ -772,7 +929,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const assetFetchMatch = pathname.match(/^\/api\/assets\/([^/]+)\/fetch$/);
   if (method === "POST" && assetFetchMatch) {
-    const id = decodeURIComponent(assetFetchMatch[1]);
+    const id = decodePathSegment(assetFetchMatch[1], "asset id");
     const asset = store.getAsset(id);
     if (!asset) return sendError(res, 404, "Asset not found.");
     let downloaded = false;
@@ -786,7 +943,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const assetDownloadMatch = pathname.match(/^\/api\/assets\/([^/]+)\/download$/);
   if (method === "GET" && assetDownloadMatch) {
-    const id = decodeURIComponent(assetDownloadMatch[1]);
+    const id = decodePathSegment(assetDownloadMatch[1], "asset id");
     const asset = store.getAsset(id);
     if (!asset) return sendError(res, 404, "Asset not found.");
     if (!store.isBlobCached(asset.sha256, asset.personaId)) {
@@ -795,8 +952,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const blobPath = store.getBlobPath(asset.sha256, asset.personaId);
     const buf = fs.readFileSync(blobPath);
     res.writeHead(200, {
-      "Content-Type": asset.mimeType || "application/octet-stream",
-      "Content-Disposition": `inline; filename="${encodeURIComponent(asset.filename)}"`,
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename="${safeHeaderFilename(asset.filename)}"`,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
       "Cache-Control": "private, max-age=86400"
     });
     res.end(buf);
@@ -805,7 +964,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const assetArchiveMatch = pathname.match(/^\/api\/assets\/([^/]+)\/archive$/);
   if (method === "POST" && assetArchiveMatch) {
-    const id = decodeURIComponent(assetArchiveMatch[1]);
+    const id = decodePathSegment(assetArchiveMatch[1], "asset id");
     const body = await readJsonBody<{ archived?: boolean }>(req);
     const asset = store.archiveAsset(id, body.archived ?? true);
     return sendJson(res, 200, { ok: true, asset });
@@ -981,7 +1140,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   const pwaApprovalResolveMatch = pathname.match(/^\/api\/pwa\/approvals\/([^/]+)\/resolve$/);
   if (method === "POST" && pwaApprovalResolveMatch) {
-    const requestId = decodeURIComponent(pwaApprovalResolveMatch[1]);
+    const requestId = decodePathSegment(pwaApprovalResolveMatch[1], "approval request id");
     const body = await readJsonBody<{ decision?: string; note?: string }>(req);
     if (body.decision !== "approved" && body.decision !== "rejected") {
       return sendError(res, 400, "decision must be approved or rejected.");
@@ -1030,12 +1189,24 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       if (!baseUrl) {
         return sendError(res, 400, "Endpoint baseUrl is required for the connection test.");
       }
+      const suppliedApiKey =
+        typeof supplied.apiKey === "string" ? supplied.apiKey.trim() : "";
+      let apiKey = suppliedApiKey;
+      if (!apiKey && savedEndpoint) {
+        const nextOrigin = normalizedOrigin(baseUrl);
+        const savedOrigin = normalizedOrigin(savedEndpoint.baseUrl);
+        if (!nextOrigin || !savedOrigin || nextOrigin !== savedOrigin) {
+          return sendError(
+            res,
+            400,
+            "Base URL changed; please re-enter the API key for the new host"
+          );
+        }
+        apiKey = savedEndpoint.apiKey || "";
+      }
       target = {
         baseUrl,
-        apiKey:
-          (typeof supplied.apiKey === "string" ? supplied.apiKey.trim() : "") ||
-          savedEndpoint?.apiKey ||
-          "",
+        apiKey,
         model:
           typeof supplied.model === "string" ? supplied.model.trim() : savedEndpoint?.model || ""
       };
@@ -1094,7 +1265,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   if (method === "POST" && pathname === "/api/s3/test") {
     const result = await CloudSyncEngine.fromStore(store).testConnection();
-    return sendJson(res, 200, { ok: result.ok, result });
+    if (!result.ok) {
+      return sendJson(res, 502, {
+        ok: false,
+        error: result.message || "S3 connection test failed.",
+        result
+      });
+    }
+    return sendJson(res, 200, { ok: true, result });
   }
 
   if (method === "POST" && pathname === "/api/sync") {
@@ -1127,7 +1305,39 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+  // Security headers on every response. Framing stays allowed because Antigravity
+  // embeds this Console in its Sidebar iframe.
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+
+  if (!isAllowedHostHeader(req.headers.host)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: "Host header is not allowed." }));
+    return;
+  }
+
+  const method = (req.method || "GET").toUpperCase();
+  let url: URL;
+  try {
+    url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
+  } catch {
+    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Invalid request URL");
+    return;
+  }
+
+  if (url.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+    if (!isAllowedOrigin(req.headers.origin)) {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "Origin is not allowed." }));
+      return;
+    }
+    if (hasRequestBody(req) && !hasJsonContentType(req)) {
+      res.writeHead(415, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "Content-Type must be application/json." }));
+      return;
+    }
+  }
 
   if (url.pathname.startsWith("/api/")) {
     handleApi(req, res, url).catch((err) =>
@@ -1162,6 +1372,14 @@ const server = http.createServer((req, res) => {
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("Not found");
+});
+
+server.on("error", (err: NodeJS.ErrnoException) => {
+  const code = err.code ? ` (${err.code})` : "";
+  console.error(
+    `[cloud-soul] Sidecar console failed to listen on 127.0.0.1:${PORT}: ${err.message}${code}`
+  );
+  process.exitCode = 1;
 });
 
 scheduleBackgroundAutoSync();

@@ -521,14 +521,37 @@ function normalizeEndpoint(
   const keepExistingKey = source.keepExistingKey === true;
   const preserved = existing ?? (keepExistingKey ? keepFallback : undefined);
   const suppliedKey = cleanString(source.apiKey);
+  const baseUrl = cleanString(source.baseUrl, existing?.baseUrl || "").replace(/\/+$/, "");
+  let apiKey = suppliedKey;
+  if (!apiKey && preserved?.apiKey) {
+    const nextOrigin = normalizedUrlOrigin(baseUrl);
+    const savedOrigin = normalizedUrlOrigin(preserved.baseUrl);
+    if (!nextOrigin || !savedOrigin || nextOrigin !== savedOrigin) {
+      throw new PwaConfigError(
+        "Base URL changed; please re-enter the API key for the new host",
+        400
+      );
+    }
+    apiKey = preserved.apiKey;
+  }
   return {
     id,
     name: cleanString(source.name, existing?.name || id),
-    baseUrl: cleanString(source.baseUrl, existing?.baseUrl || "").replace(/\/+$/, ""),
-    apiKey: suppliedKey || preserved?.apiKey || "",
+    baseUrl,
+    apiKey,
     model: cleanString(source.model, existing?.model || ""),
     enabled: typeof source.enabled === "boolean" ? source.enabled : (existing?.enabled ?? true)
   };
+}
+
+function normalizedUrlOrigin(value: string | undefined | null): string | null {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 export function buildUpdatedPwaRuntimeConfig(
@@ -923,7 +946,10 @@ function personaUpdateFields(
   };
 
   if (hasOwn(input, "avatarAssetId")) {
-    next.avatarAssetId = optionalText(input.avatarAssetId, 300);
+    next.avatarAssetId =
+      input.avatarAssetId === null || input.avatarAssetId === ""
+        ? null
+        : optionalText(input.avatarAssetId, 300);
   }
   if (Array.isArray(input.tags)) {
     next.tags = Array.from(
@@ -990,6 +1016,7 @@ export function applyPwaApprovalAction(
   request: PwaApprovalRequest,
   now = new Date().toISOString()
 ): void {
+  assertPersonaApprovalTarget(request);
   switch (request.action) {
     case "memory.archive": {
       const memory: MemoryItem | null = store.getMemory(request.targetId);
@@ -1029,20 +1056,39 @@ export function applyPwaApprovalAction(
   }
 }
 
-const approvalQueues = new WeakMap<object, Promise<void>>();
+function assertPersonaApprovalTarget(request: PwaApprovalRequest): void {
+  if (
+    (request.action === "persona.update" || request.action === "persona.delete") &&
+    request.targetId !== request.personaId
+  ) {
+    throw new PwaConfigError(
+      "Persona approval request targetId must match personaId.",
+      400
+    );
+  }
+}
 
-async function withApprovalLock<T>(storage: ObjectStorageAdapter, task: () => Promise<T>): Promise<T> {
-  const previous = approvalQueues.get(storage) ?? Promise.resolve();
+function normalizeApprovalLockKey(requestId: string): string {
+  const trimmed = requestId.trim();
+  const bare = trimmed.startsWith("req-") ? trimmed.slice(4) : trimmed;
+  return bare.toUpperCase();
+}
+
+const approvalLocks = new Map<string, Promise<unknown>>();
+
+async function withApprovalLock<T>(requestId: string, task: () => Promise<T>): Promise<T> {
+  const key = normalizeApprovalLockKey(requestId);
+  const previous = approvalLocks.get(key) ?? Promise.resolve();
   const result = previous.catch(() => undefined).then(task);
   const marker = result.then(
     () => undefined,
     () => undefined
   );
-  approvalQueues.set(storage, marker);
+  approvalLocks.set(key, marker);
   try {
     return await result;
   } finally {
-    if (approvalQueues.get(storage) === marker) approvalQueues.delete(storage);
+    if (approvalLocks.get(key) === marker) approvalLocks.delete(key);
   }
 }
 
@@ -1066,7 +1112,7 @@ export async function resolvePwaApprovalRequest(
   const deviceId = options.deviceId.trim();
   if (!deviceId) throw new PwaConfigError("Resolved-by device id is required.", 400);
 
-  return withApprovalLock(options.storage, async () => {
+  return withApprovalLock(options.requestId, async () => {
     const request = await readPwaApproval(options.storage, options.requestId);
     if (request.status !== "pending") {
       throw new PwaConfigError(
@@ -1074,6 +1120,7 @@ export async function resolvePwaApprovalRequest(
         409
       );
     }
+    assertPersonaApprovalTarget(request);
     if (options.decision === "approved") {
       applyPwaApprovalAction(options.store, request, options.now);
       await options.sync();
@@ -1267,6 +1314,51 @@ function emptyPwaDeploymentHealth(
   };
 }
 
+function isBlockedHealthHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host) return true;
+  if (
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata"
+  ) {
+    return true;
+  }
+
+  // IPv4 literal (WHATWG URL parsing normalizes integer/hex forms to dotted-quad).
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split(".").map((part) => Number(part));
+    if (parts.some((part) => part < 0 || part > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0 / "this" network
+    if (a === 10) return true; // RFC1918
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
+    // Loopback (127.0.0.0/8) stays allowed for local PWA dev servers.
+    return false;
+  }
+
+  if (host.includes(":")) {
+    const mapped = host.match(/::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+    if (mapped) return isBlockedHealthHost(mapped[1]);
+    // Strip zone identifier (fe80::1%25eth0) before hextet checks.
+    const bare = host.split("%")[0];
+    const first = bare.split(":")[0] || "0";
+    const firstValue = parseInt(first, 16);
+    if (Number.isFinite(firstValue)) {
+      if ((firstValue & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((firstValue & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+      if ((firstValue & 0xff00) === 0xff00) return true; // multicast
+    }
+    if (bare === "::" || bare === "0:0:0:0:0:0:0:0") return true; // unspecified
+    return false;
+  }
+  return false;
+}
+
 /**
  * Checks a deployed PWA Worker through its public, secret-free `/api/health` endpoint.
  * Only whitelisted health fields are copied into the result; response bodies and headers
@@ -1290,6 +1382,13 @@ export async function checkPwaDeploymentHealth(
   }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
     return emptyPwaDeploymentHealth("", Date.now() - startedAt, "PWA URL must be a valid http(s) URL.");
+  }
+  if (isBlockedHealthHost(url.hostname)) {
+    return emptyPwaDeploymentHealth(
+      "",
+      Date.now() - startedAt,
+      "PWA URL points to a private, link-local, or metadata host and is not allowed."
+    );
   }
 
   const checkedUrl = `${url.origin}/api/health`;
@@ -1357,6 +1456,15 @@ export async function checkPwaDeploymentHealth(
         : null;
     const configSource =
       parsed.configSource === "r2" || parsed.configSource === "env" ? parsed.configSource : "unknown";
+    const rawEndpointCount = parsed.endpointCount;
+    const endpointCount =
+      typeof rawEndpointCount === "number" &&
+      Number.isFinite(rawEndpointCount) &&
+      rawEndpointCount >= 0
+        ? Math.min(Math.floor(rawEndpointCount), 1000)
+        : Array.isArray(parsed.endpoints)
+          ? Math.min(parsed.endpoints.length, 1000)
+          : 0;
     const result: PwaDeploymentHealth = {
       ok: parsed.ok === true,
       httpStatus: response.status,
@@ -1373,9 +1481,7 @@ export async function checkPwaDeploymentHealth(
       configError,
       authEnabled: parsed.authEnabled === true,
       llmConfigured: parsed.llmConfigured === true,
-      endpointCount: Array.isArray(parsed.endpoints)
-        ? Math.min(parsed.endpoints.length, 1000)
-        : 0
+      endpointCount
     };
     if (!result.ok) result.error = "Health endpoint reported an unhealthy status.";
     return result;

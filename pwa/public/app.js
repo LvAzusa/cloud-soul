@@ -36,10 +36,36 @@ const APPROVAL_STATUS = {
 
 const MAX_CHAT_ATTACHMENTS = 4;
 
+const memoryStorageFallback = new Map();
+function storageGet(key) {
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return memoryStorageFallback.get(key) ?? null;
+    const value = storage.getItem(key);
+    if (value !== null) memoryStorageFallback.set(key, value);
+    return value !== null ? value : (memoryStorageFallback.get(key) ?? null);
+  } catch {
+    return memoryStorageFallback.get(key) ?? null;
+  }
+}
+
+function storageSet(key, value) {
+  const normalized = String(value);
+  memoryStorageFallback.set(key, normalized);
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return false;
+    storage.setItem(key, normalized);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const state = {
   health: null,
   personas: [],
-  activePersonaId: localStorage.getItem("cs_active_persona") || "",
+  activePersonaId: storageGet("cs_active_persona") || "",
   vault: null,
 
   // Journal
@@ -68,7 +94,7 @@ const state = {
   pendingAttachments: [],
   endpointChoice: "",
   summarizing: false,
-  autoHandoffNewChat: localStorage.getItem("cs_auto_handoff_new_chat") !== "false",
+  autoHandoffNewChat: storageGet("cs_auto_handoff_new_chat") !== "false",
   handoffNoticeComplete: true,
   handoffNoticeCheckedFor: "",
 
@@ -79,6 +105,8 @@ const state = {
 };
 
 const modalCloseTimers = new Map();
+const proposalSaveInFlight = new Set();
+let memorySubmitInFlight = false;
 
 function svgIcon(name, extraClass = "") {
   return `<svg class="icon${extraClass ? ` ${extraClass}` : ""}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -285,13 +313,31 @@ async function errorText(res, fallback) {
   }
 }
 
+const ASSET_SHA256_RE = /^[a-f0-9]{64}$/i;
+
+function validAssetSha256(asset) {
+  const sha = typeof asset?.sha256 === "string" ? asset.sha256 : "";
+  return ASSET_SHA256_RE.test(sha) ? sha.toLowerCase() : "";
+}
+
 function thumbUrl(asset) {
-  return `/api/assets/${encodeURIComponent(asset.personaId)}/${asset.sha256}/thumb`;
+  const sha = validAssetSha256(asset);
+  if (!sha || !asset?.personaId) return "";
+  return `/api/assets/${encodeURIComponent(asset.personaId)}/${encodeURIComponent(sha)}/thumb`;
 }
 
 function blobUrl(asset) {
-  const q = asset.mimeType ? `?mime=${encodeURIComponent(asset.mimeType)}` : "";
-  return `/api/assets/${encodeURIComponent(asset.personaId)}/${asset.sha256}/blob${q}`;
+  const sha = validAssetSha256(asset);
+  if (!sha || !asset?.personaId) return "";
+  return `/api/assets/${encodeURIComponent(asset.personaId)}/${encodeURIComponent(sha)}/blob`;
+}
+
+function isImageFile(file) {
+  if (!file) return false;
+  const type = String(file.type || "").trim().toLowerCase();
+  if (type.startsWith("image/")) return true;
+  const name = String(file.name || "");
+  return !type && /\.(heic|heif)$/i.test(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -497,7 +543,7 @@ function loadSessions(personaId) {
   state.sessionsPersonaId = personaId;
   let parsed = null;
   try {
-    parsed = JSON.parse(localStorage.getItem(sessionsKey(personaId)) || "null");
+    parsed = JSON.parse(storageGet(sessionsKey(personaId)) || "null");
   } catch {
     parsed = null;
   }
@@ -513,7 +559,7 @@ function loadSessions(personaId) {
   // Migrate the old single-history storage (`cs_chat_history_<personaId>`).
   let legacy = [];
   try {
-    legacy = JSON.parse(localStorage.getItem(`cs_chat_history_${personaId || "default"}`) || "[]");
+    legacy = JSON.parse(storageGet(`cs_chat_history_${personaId || "default"}`) || "[]");
   } catch {
     legacy = [];
   }
@@ -535,27 +581,24 @@ function loadSessions(personaId) {
 
 function saveSessions() {
   if (!state.sessionsPersonaId) return;
+  const key = sessionsKey(state.sessionsPersonaId);
+  if (storageSet(key, JSON.stringify({ activeId: state.activeSessionId, sessions: state.sessions }))) {
+    return;
+  }
+  // localStorage quota: drop images from all but the last two messages per session.
   try {
-    localStorage.setItem(
-      sessionsKey(state.sessionsPersonaId),
-      JSON.stringify({ activeId: state.activeSessionId, sessions: state.sessions })
-    );
+    const slim = {
+      activeId: state.activeSessionId,
+      sessions: state.sessions.map((s) => ({
+        ...s,
+        messages: s.messages.map((m, index, arr) =>
+          index < arr.length - 2 && m.images ? { ...m, images: undefined } : m
+        )
+      }))
+    };
+    storageSet(key, JSON.stringify(slim));
   } catch {
-    // localStorage quota: drop images from all but the last two messages per session.
-    try {
-      const slim = {
-        activeId: state.activeSessionId,
-        sessions: state.sessions.map((s) => ({
-          ...s,
-          messages: s.messages.map((m, index, arr) =>
-            index < arr.length - 2 && m.images ? { ...m, images: undefined } : m
-          )
-        }))
-      };
-      localStorage.setItem(sessionsKey(state.sessionsPersonaId), JSON.stringify(slim));
-    } catch {
-      // give up quietly; runtime state still works
-    }
+    // give up quietly; runtime state still works
   }
 }
 
@@ -1255,6 +1298,8 @@ async function quickSaveProposal(messageId) {
   const msg = session?.messages.find((m) => m.id === messageId);
   const holder = msg?.memoryProposal;
   if (!msg || !holder) return;
+  if (holder.state !== "pending" || proposalSaveInFlight.has(messageId)) return;
+  proposalSaveInFlight.add(messageId);
   const p = holder.proposal;
   try {
     const res = await api("/api/memories", {
@@ -1281,6 +1326,8 @@ async function quickSaveProposal(messageId) {
     showToast("已存入手记");
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) showToast(`存入手记失败：${err.message}`);
+  } finally {
+    proposalSaveInFlight.delete(messageId);
   }
 }
 
@@ -1366,7 +1413,7 @@ function getActiveHandoff() {
 
 function setAutoHandoffNewChat(enabled) {
   state.autoHandoffNewChat = Boolean(enabled);
-  localStorage.setItem("cs_auto_handoff_new_chat", String(state.autoHandoffNewChat));
+  storageSet("cs_auto_handoff_new_chat", String(state.autoHandoffNewChat));
   const statusToggle = document.getElementById("chkAutoHandoffNewChat");
   const modalToggle = document.getElementById("chkHandoffAutoNewChat");
   if (statusToggle) statusToggle.checked = state.autoHandoffNewChat;
@@ -1889,7 +1936,7 @@ async function handleChatImageFiles(files) {
       showToast(`每条消息最多附带 ${MAX_CHAT_ATTACHMENTS} 张图片`);
       break;
     }
-    if (!file.type.startsWith("image/")) {
+    if (!isImageFile(file)) {
       showToast("请选择图片文件");
       continue;
     }
@@ -1951,7 +1998,7 @@ function openAssetPicker() {
     ? assets
         .map(
           (a) => `<button type="button" class="asset-pick" data-pick-gallery-asset="${escapeHtml(a.id)}" title="${escapeHtml(a.filename)}">
-            <img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" />
+            <img src="${escapeHtml(thumbUrl(a))}" alt="${escapeHtml(a.filename)}" loading="lazy" />
           </button>`
         )
         .join("")
@@ -2049,7 +2096,7 @@ function memoryCardHtml(m, assetsById, opts = {}) {
     ? `<div class="linked-thumbs">${linkedAssets
         .map(
           (a) =>
-            `<button class="linked-thumb-btn" data-memory-linked-asset="${escapeHtml(a.id)}" type="button" title="${escapeHtml(a.filename)}"><img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" /></button>`
+            `<button class="linked-thumb-btn" data-memory-linked-asset="${escapeHtml(a.id)}" type="button" title="${escapeHtml(a.filename)}"><img src="${escapeHtml(thumbUrl(a))}" alt="${escapeHtml(a.filename)}" loading="lazy" /></button>`
         )
         .join("")}</div>`
     : "";
@@ -2179,7 +2226,7 @@ function renderMemoryAssetPicker() {
   picker.innerHTML = assets
     .map(
       (a) => `<button type="button" class="asset-pick ${state.memoryAssetSelection.has(a.id) ? "selected" : ""}" data-pick-asset="${escapeHtml(a.id)}" title="${escapeHtml(a.filename)}">
-        <img src="${thumbUrl(a)}" alt="${escapeHtml(a.filename)}" loading="lazy" />
+        <img src="${escapeHtml(thumbUrl(a))}" alt="${escapeHtml(a.filename)}" loading="lazy" />
         <span class="pick-check" aria-hidden="true">${svgIcon("check")}</span>
       </button>`
     )
@@ -2252,7 +2299,7 @@ function assetCardHtml(asset) {
     "未添加标签";
   return `<button class="asset-card" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-thumb-wrap">
-      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
+      <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
       ${pending ? `<span class="thumb-flag">待桌面确认</span>` : asset.archived ? `<span class="thumb-flag archived">已归档</span>` : ""}
     </div>
     <div class="asset-scrim">
@@ -2268,7 +2315,7 @@ function assetRowHtml(asset) {
     hasPendingApproval("asset.set_avatar", asset.id);
   return `<button class="asset-row" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-row-thumb">
-      <img src="${thumbUrl(asset)}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
+      <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
     </div>
     <div class="asset-row-info">
       <strong>${escapeHtml(asset.filename)} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
@@ -2398,7 +2445,7 @@ async function handleUploadFile(file) {
   const errorEl = document.getElementById("uploadError");
   errorEl.hidden = true;
   if (!file) return;
-  if (!file.type.startsWith("image/")) {
+  if (!isImageFile(file)) {
     errorEl.textContent = "请选择图片文件";
     errorEl.hidden = false;
     return;
@@ -2409,15 +2456,17 @@ async function handleUploadFile(file) {
     return;
   }
   if (state.uploadDraft.previewUrl) URL.revokeObjectURL(state.uploadDraft.previewUrl);
-  state.uploadDraft = { file, previewUrl: URL.createObjectURL(file), thumbBlob: null };
-  document.getElementById("uploadPreview").src = state.uploadDraft.previewUrl;
+  const draft = { file, previewUrl: URL.createObjectURL(file), thumbBlob: null };
+  state.uploadDraft = draft;
+  document.getElementById("uploadPreview").src = draft.previewUrl;
   document.getElementById("uploadPreviewWrap").hidden = false;
   document.getElementById("uploadFilename").value = file.name;
   document.getElementById("uploadFileMeta").textContent = `${file.name} · ${formatBytes(file.size)}`;
   try {
-    state.uploadDraft.thumbBlob = await generateThumbBlob(file, 360);
+    const thumb = await generateThumbBlob(file, 360);
+    if (state.uploadDraft === draft) draft.thumbBlob = thumb;
   } catch {
-    state.uploadDraft.thumbBlob = null;
+    if (state.uploadDraft === draft) draft.thumbBlob = null;
   }
 }
 
@@ -2818,7 +2867,7 @@ function switchTab(tabId) {
 function renderAvatar(el, asset) {
   if (!el) return;
   if (asset) {
-    el.innerHTML = `<img src="${thumbUrl(asset)}" alt="avatar" />`;
+    el.innerHTML = `<img src="${escapeHtml(thumbUrl(asset))}" alt="avatar" />`;
   } else {
     el.innerHTML = svgIcon("sparkles", "avatar-fallback");
   }
@@ -2977,7 +3026,7 @@ async function loadVaultData() {
     const listRes = await api("/api/personas");
     if (!listRes.ok) {
       document.getElementById("pageSubtitle").textContent = "R2 尚未连接";
-      return;
+      return false;
     }
     const listData = await listRes.json();
     state.personas = listData.personas || [];
@@ -2989,21 +3038,21 @@ async function loadVaultData() {
       renderAll();
       document.getElementById("pageSubtitle").textContent =
         "当前 R2 Bucket 为空（本地模拟模式正常；用 dev:remote 可连真实云端）";
-      return;
+      return true;
     }
 
     const previousPersona = state.activePersonaId;
     if (!state.activePersonaId || !state.personas.some((p) => p.id === state.activePersonaId)) {
       state.activePersonaId = state.personas[0].id;
     }
-    localStorage.setItem("cs_active_persona", state.activePersonaId);
+    storageSet("cs_active_persona", state.activePersonaId);
 
     const vaultRes = await api(
       `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=1`
     );
-    if (!vaultRes.ok) return;
+    if (!vaultRes.ok) return false;
     const vaultData = await vaultRes.json();
-    if (!vaultData.vault) return;
+    if (!vaultData.vault) return false;
     state.vault = vaultData.vault;
 
     if (state.sessionsPersonaId !== state.activePersonaId || previousPersona !== state.activePersonaId) {
@@ -3013,11 +3062,13 @@ async function loadVaultData() {
     }
     maybeSeedEmptySessionWithHandoff();
     renderAll();
+    return true;
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) {
       console.error(err);
       document.getElementById("pageSubtitle").textContent = "加载金库失败";
     }
+    return false;
   }
 }
 
@@ -3029,7 +3080,7 @@ async function switchPersona(personaId) {
     return;
   }
   state.activePersonaId = personaId;
-  localStorage.setItem("cs_active_persona", personaId);
+  storageSet("cs_active_persona", personaId);
   state.endpointChoice = "";
   state.pendingAttachments = [];
   hideChatStatus();
@@ -3047,13 +3098,14 @@ async function checkHealthAndBoot() {
 
     if (data.authEnabled && !data.authenticated) {
       showLogin();
-      return;
+      return false;
     }
     closeModal("loginModal");
-    await loadVaultData();
+    return await loadVaultData();
   } catch (err) {
     document.getElementById("healthText").textContent = "连接失败";
     document.getElementById("healthDetails").innerHTML = `<div><dt>错误</dt><dd>${escapeHtml(String(err))}</dd></div>`;
+    return false;
   }
 }
 
@@ -3366,8 +3418,8 @@ function setupEvents() {
   });
 
   document.getElementById("btnRefreshVault").addEventListener("click", async () => {
-    await checkHealthAndBoot();
-    showToast("金库已刷新");
+    const refreshed = await checkHealthAndBoot();
+    if (refreshed) showToast("金库已刷新");
   });
 
   document.getElementById("btnRefreshConfig").addEventListener("click", async () => {
@@ -3678,6 +3730,8 @@ function setupEvents() {
       errEl.hidden = false;
       return;
     }
+    if (memorySubmitInFlight) return;
+    memorySubmitInFlight = true;
     const submitBtn = document.getElementById("btnSubmitMemory");
     submitBtn.disabled = true;
     const originalLabel = submitBtn.textContent;
@@ -3724,6 +3778,7 @@ function setupEvents() {
       errEl.textContent = `网络错误：${err.message}`;
       errEl.hidden = false;
     } finally {
+      memorySubmitInFlight = false;
       submitBtn.disabled = false;
       submitBtn.textContent = originalLabel;
     }

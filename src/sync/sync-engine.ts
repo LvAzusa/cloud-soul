@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PersonaCard, SessionHandoff, SyncReport, SyncState } from "../types.js";
 import { sha256Buffer } from "../utils/id.js";
-import { personaEventsDir } from "../storage/paths.js";
+import { isValidPersonaId, personaEventsDir } from "../storage/paths.js";
 import type { VaultStore } from "../storage/vault-store.js";
 import { S3ObjectStorage, type ObjectStorageAdapter, type RemoteObjectSummary } from "./object-storage.js";
 
@@ -70,6 +70,8 @@ export class CloudSyncEngine {
       const remoteThumbKeys = new Set<string>();
 
       for (const obj of remotePersonaTree) {
+        const personaKeyMatch = obj.key.match(/^personas\/([^/]+)\//);
+        if (!personaKeyMatch || !isValidPersonaId(personaKeyMatch[1])) continue;
         if (/^personas\/[^/]+\/profile\.json$/.test(obj.key)) {
           remoteProfiles.push(obj);
         } else if (/^personas\/[^/]+\/events\/[^/]+\/[^/]+\.jsonl$/.test(obj.key)) {
@@ -204,7 +206,7 @@ export class CloudSyncEngine {
     const remoteMetaById = new Map<string, RemoteObjectSummary>();
     for (const obj of remoteProfileObjs) {
       const m = obj.key.match(/^personas\/([^/]+)\/profile\.json$/);
-      if (m) remoteMetaById.set(m[1], obj);
+      if (m && isValidPersonaId(m[1])) remoteMetaById.set(m[1], obj);
     }
 
     const localMap = new Map<string, PersonaCard>();
@@ -235,6 +237,7 @@ export class CloudSyncEngine {
       const data = await this.storage.getObject(remoteObj.key);
       if (!data) continue;
       const remote = JSON.parse(data.body.toString("utf8")) as PersonaCard;
+      if (!remote || remote.id !== id || !isValidPersonaId(remote.id)) continue;
       const actualRemoteEtag = data.etag || remoteObj.etag;
 
       if (!local) {
@@ -349,7 +352,10 @@ export class CloudSyncEngine {
       const m = obj.key.match(/^personas\/([^/]+)\/events\/([^/]+)\/([^/]+\.jsonl)$/);
       if (!m) continue;
       const [, personaId, deviceId, filename] = m;
-      const localPath = path.join(personaEventsDir(this.store.paths, personaId), deviceId, filename);
+      if (!isValidPersonaId(personaId)) continue;
+      const eventRoot = personaEventsDir(this.store.paths, personaId);
+      const localPath = path.resolve(eventRoot, deviceId, filename);
+      if (!localPath.startsWith(path.resolve(eventRoot) + path.sep)) continue;
 
       if (deviceId === myDeviceId && fs.existsSync(localPath)) {
         continue;
@@ -379,7 +385,7 @@ export class CloudSyncEngine {
     const remoteMeta = new Map<string, RemoteObjectSummary>();
     for (const obj of remoteHandoffObjs) {
       const m = obj.key.match(/^personas\/([^/]+)\/handoff\.json$/);
-      if (m) remoteMeta.set(m[1], obj);
+      if (m && isValidPersonaId(m[1])) remoteMeta.set(m[1], obj);
     }
 
     const personaIds = new Set<string>([
@@ -414,6 +420,9 @@ export class CloudSyncEngine {
       const data = await this.storage.getObject(remoteObj.key);
       if (!data) continue;
       const remote = JSON.parse(data.body.toString("utf8")) as SessionHandoff;
+      if (!remote || remote.personaId !== personaId || !isValidPersonaId(remote.personaId)) {
+        continue;
+      }
       if (local && local.updatedAt > remote.updatedAt) {
         const res = await this.storage.putObject(
           `personas/${personaId}/handoff.json`,
@@ -436,6 +445,7 @@ export class CloudSyncEngine {
     const assets = this.store.listAssets({ includeArchived: true });
     const seen = new Set<string>();
     for (const asset of assets) {
+      if (!isValidPersonaId(asset.personaId)) continue;
       const composite = `${asset.personaId}:${asset.sha256}`;
       if (seen.has(composite)) continue;
       seen.add(composite);
@@ -458,6 +468,7 @@ export class CloudSyncEngine {
     const seen = new Set<string>();
 
     for (const asset of assets) {
+      if (!isValidPersonaId(asset.personaId)) continue;
       const composite = `${asset.personaId}:${asset.sha256}`;
       if (seen.has(composite)) continue;
       seen.add(composite);

@@ -3122,7 +3122,7 @@ function openAssetLightbox(index) {
           ${isImageAsset(asset) && state.activePersonaId ? `<button id="lbSetAvatar" class="btn-secondary btn-sm">设为人设头像</button>` : ""}
           ${isImageAsset(asset) ? `<button id="lbSetWallpaper" class="btn-secondary btn-sm">设为背景壁纸</button>` : ""}
           <button id="lbExport" class="btn-secondary btn-sm">导出到本地</button>
-          <a href="${dlUrl}" target="_blank" style="text-decoration:none"><button type="button" class="btn-ghost btn-sm">原图打开</button></a>
+          <a href="${dlUrl}" target="_blank" rel="noopener noreferrer" style="text-decoration:none"><button type="button" class="btn-ghost btn-sm">原图打开</button></a>
           <button id="lbArchive" class="btn-danger btn-sm">归档</button>
         </div>
         <button id="lbSaveMeta" class="btn-primary btn-sm">保存摘要/标签</button>
@@ -5087,6 +5087,9 @@ $("btnSaveS3").addEventListener("click", async () => {
 $("btnTestS3").addEventListener("click", async () => {
   try {
     const { result } = await api("/api/s3/test", { method: "POST", body: "{}" });
+    if (!result || result.ok === false) {
+      throw new Error((result && result.message) || "连接失败");
+    }
     $("syncFeedback").textContent = `${result.message} (${result.latencyMs}ms)`;
     toast(`连接成功 (${result.latencyMs}ms)`, "ok");
   } catch (e) {

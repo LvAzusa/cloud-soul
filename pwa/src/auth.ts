@@ -12,7 +12,6 @@ const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
 const SESSION_SCOPE = "cloud-soul-pwa-session-v1";
 const SESSION_TOKEN_PREFIX = "cs1";
 const PWA_PASSWORD_HASH_PREFIX = "cloud-soul-pwa-pw-v1:";
-const FALLBACK_SESSION_SECRET = "cloud-soul-pwa-insecure-session-secret";
 
 const encoder = new TextEncoder();
 
@@ -98,12 +97,9 @@ function parseCookies(cookieHeader: string | null): Record<string, string> {
   return out;
 }
 
-function sessionSecret(env: AuthEnv): string {
-  return (
-    (env.PWA_CONFIG_KEY || "").trim() ||
-    (env.APP_PASSWORD || "").trim() ||
-    FALLBACK_SESSION_SECRET
-  );
+function sessionSecret(env: AuthEnv): string | null {
+  const secret = (env.PWA_CONFIG_KEY || "").trim() || (env.APP_PASSWORD || "").trim();
+  return secret || null;
 }
 
 function normalizeAuthVersion(config: PwaRuntimeConfig): number {
@@ -150,7 +146,7 @@ export async function isAuthEnabled(env: AuthEnv): Promise<boolean> {
 }
 
 /**
- * Verify a login password (or Bearer token). R2 configs use the salted hash contract;
+ * Verify a login password. R2 configs use the salted hash contract;
  * the legacy `.dev.vars` APP_PASSWORD keeps working unchanged when no R2 hash exists.
  */
 export async function verifyPassword(
@@ -181,13 +177,17 @@ export async function createSessionCookie(
   env: AuthEnv,
   preloaded?: ResolvedRuntimeConfig
 ): Promise<string> {
+  const secret = sessionSecret(env);
+  if (!secret) {
+    throw new Error("Session secret is not configured (set PWA_CONFIG_KEY or APP_PASSWORD).");
+  }
   const resolved = preloaded ?? (await loadRuntimeConfig(env));
   const authVersion = normalizeAuthVersion(resolved.config);
   const exp = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SECONDS;
   const payloadJson = JSON.stringify({ v: authVersion, exp });
   const payloadB64 = toBase64Url(encoder.encode(payloadJson));
   const signedPart = `${SESSION_TOKEN_PREFIX}.${payloadB64}`;
-  const sig = await hmacSign(sessionSecret(env), signedPart);
+  const sig = await hmacSign(secret, signedPart);
   const token = `${signedPart}.${toBase64Url(sig)}`;
   const isHttps = new URL(request.url).protocol === "https:";
 
@@ -240,7 +240,11 @@ export async function verifySessionToken(
     return { ok: false, reason: "malformed" };
   }
 
-  const expectedSig = await hmacSign(sessionSecret(env), `${parts[0]}.${parts[1]}`);
+  const secret = sessionSecret(env);
+  if (!secret) {
+    return { ok: false, reason: "bad_signature" };
+  }
+  const expectedSig = await hmacSign(secret, `${parts[0]}.${parts[1]}`);
   if (!timingSafeEqual(providedSig, expectedSig)) {
     return { ok: false, reason: "bad_signature" };
   }
@@ -276,16 +280,8 @@ export async function isRequestAuthenticated(request: Request, env: AuthEnv): Pr
   let resolved = await loadRuntimeConfig(env);
   if (resolved.config.auth.enabled !== true) return true;
 
-  // 1. Optional Bearer token support for scripts / shortcuts
-  const authHeader = request.headers.get("authorization");
-  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
-    const candidate = authHeader.slice(7).trim();
-    if (await verifyPassword(candidate, env, resolved)) {
-      return true;
-    }
-  }
-
-  // 2. Signed HttpOnly session cookie
+  // Signed HttpOnly session cookie only: raw-password Bearer auth would bypass
+  // authVersion revocation (password changes / "force logout all devices").
   const cookies = parseCookies(request.headers.get("cookie"));
   const token = cookies[SESSION_COOKIE];
   if (!token) return false;

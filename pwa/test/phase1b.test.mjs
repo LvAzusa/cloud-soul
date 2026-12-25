@@ -19,7 +19,8 @@ import {
   hashPwaPassword,
   isRequestAuthenticated,
   verifyPassword,
-  verifyPwaPasswordHash
+  verifyPwaPasswordHash,
+  verifySessionToken
 } from "../src/auth.ts";
 import {
   buildHandoffFallback,
@@ -31,7 +32,7 @@ import {
   summarizeHandoffFromChat,
   summarizeMemory
 } from "../src/chat.ts";
-import { readHandoff } from "../src/vault.ts";
+import { loadPersonaVault, readHandoff, sniffRasterImageMime } from "../src/vault.ts";
 import worker from "../src/worker.ts";
 
 // ---------------------------------------------------------------------------
@@ -886,9 +887,17 @@ test("worker: vault, memory edit, asset upload/dedupe, handoff, approvals, and s
   assert.equal(mem.createdAt, mem.updatedAt);
 
   // --- mobile asset upload (multipart) with dedupe ---
-  const bytes = Buffer.from([1, 2, 3, 4, 5, 250, 251, 252, 253, 254, 255]);
+  // Real JPEG (SOI + APP0/JFIF) header bytes so magic-byte sniffing recognizes image/jpeg.
+  const bytes = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+    0x00, 0x01, 0x00, 0x01, 0x00, 0x00
+  ]);
   const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
-  const thumbBytes = Buffer.from("RIFF-fake-webp-thumb");
+  // Real RIFF/WEBP header bytes for the generated thumbnail.
+  const thumbBytes = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+    0x38, 0x20, 0x00, 0x00, 0x00, 0x00
+  ]);
   const form = new FormData();
   form.append("file", new File([bytes], "beach.jpg", { type: "image/jpeg" }));
   form.append("thumb", new File([thumbBytes], "beach-thumb.webp", { type: "image/webp" }));
@@ -1460,4 +1469,346 @@ test("chat handoffContext is appended to the system prompt so seeded sessions co
     }
   );
   resetLlmRouterState();
+});
+
+// ---------------------------------------------------------------------------
+// 5. v0.2.1 hardening regressions
+// ---------------------------------------------------------------------------
+
+test("PWA media hardening: magic-byte sniffing, XSS rejection, safe headers, and thumb fallback cache", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+  ]);
+  const webpThumb = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00,
+    0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20
+  ]);
+  const isoBmff = (brand) =>
+    Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftyp", "ascii"), Buffer.from(brand, "ascii"), Buffer.alloc(8)]);
+  assert.equal(sniffRasterImageMime(pngBytes), "image/png");
+  assert.equal(sniffRasterImageMime(webpThumb), "image/webp");
+  assert.equal(sniffRasterImageMime(isoBmff("avif")), "image/avif");
+  assert.equal(sniffRasterImageMime(isoBmff("heic")), "image/heic");
+  assert.equal(sniffRasterImageMime(isoBmff("mif1")), "image/heif");
+  assert.equal(sniffRasterImageMime(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')), null);
+  assert.equal(sniffRasterImageMime(Buffer.from("<html><script>alert(1)</script></html>")), null);
+
+  // Declared image/jpeg + .jpg filename, but real PNG bytes -> canonical sniffed image/png.
+  const form = new FormData();
+  form.append("file", new File([pngBytes], "x.jpg", { type: "image/jpeg" }));
+  form.append("thumb", new File([webpThumb], "thumb.webp", { type: "image/webp" }));
+  form.append("personaId", "luna");
+  form.append("summary", "嗅探测试");
+  form.append("filename", "x.jpg");
+  const upload = await callWorker(env, "/api/assets", { method: "POST", body: form });
+  assert.equal(upload.res.status, 201, upload.text);
+  assert.equal(upload.body.asset.mimeType, "image/png");
+  const sha = upload.body.asset.sha256;
+
+  const svgForm = new FormData();
+  svgForm.append(
+    "file",
+    new File([Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')], "evil.svg", {
+      type: "image/svg+xml"
+    })
+  );
+  svgForm.append("personaId", "luna");
+  svgForm.append("summary", "svg xss");
+  const svgUpload = await callWorker(env, "/api/assets", { method: "POST", body: svgForm });
+  assert.equal(svgUpload.res.status, 400);
+  assert.equal(svgUpload.body.code, "INVALID_ASSET_TYPE");
+
+  const disguisedForm = new FormData();
+  disguisedForm.append(
+    "file",
+    new File([Buffer.from("<html><script>alert(1)</script></html>")], "fake.png", { type: "image/png" })
+  );
+  disguisedForm.append("personaId", "luna");
+  disguisedForm.append("summary", "not a png");
+  const disguised = await callWorker(env, "/api/assets", { method: "POST", body: disguisedForm });
+  assert.equal(disguised.res.status, 400);
+  assert.equal(disguised.body.code, "INVALID_ASSET_TYPE");
+
+  // Arbitrary ?mime= override is ignored; media gets strict headers.
+  const blobRes = await worker.fetch(
+    new Request(`https://pwa.test/api/assets/luna/${sha}/blob?mime=image/svg+xml`),
+    env
+  );
+  assert.equal(blobRes.status, 200);
+  assert.equal(blobRes.headers.get("content-type"), "image/png");
+  assert.equal(blobRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(blobRes.headers.get("content-security-policy"), "sandbox");
+  assert.equal(blobRes.headers.get("content-disposition"), "inline");
+  assert.equal(blobRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(blobRes.headers.get("referrer-policy"), "no-referrer");
+  assert.deepEqual(Buffer.from(await blobRes.arrayBuffer()), pngBytes);
+
+  const thumbKey = `cloud-soul/personas/luna/thumbs/${sha.slice(0, 2)}/${sha}.webp`;
+  const thumbRes = await worker.fetch(
+    new Request(`https://pwa.test/api/assets/luna/${sha}/thumb`),
+    env
+  );
+  assert.equal(thumbRes.status, 200);
+  assert.equal(thumbRes.headers.get("content-type"), "image/webp");
+  assert.equal(thumbRes.headers.get("cache-control"), "private, max-age=31536000, immutable");
+  assert.equal(thumbRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(thumbRes.headers.get("content-security-policy"), "sandbox");
+  assert.equal(thumbRes.headers.get("content-disposition"), "inline");
+
+  // Missing thumb falls back to the full blob with a short cache TTL.
+  await bucket.delete(thumbKey);
+  const fallbackRes = await worker.fetch(
+    new Request(`https://pwa.test/api/assets/luna/${sha}/thumb`),
+    env
+  );
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(fallbackRes.headers.get("content-type"), "image/png");
+  assert.equal(fallbackRes.headers.get("cache-control"), "private, max-age=300");
+  assert.equal(fallbackRes.headers.get("content-security-policy"), "sandbox");
+  assert.equal(fallbackRes.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(Buffer.from(await fallbackRes.arrayBuffer()), pngBytes);
+
+  // Legacy/unsafe blob metadata is downgraded to an inert octet-stream.
+  const blobKey = `cloud-soul/personas/luna/blobs/${sha.slice(0, 2)}/${sha}`;
+  bucket.objects.get(blobKey).contentType = "image/svg+xml";
+  const downgraded = await worker.fetch(
+    new Request(`https://pwa.test/api/assets/luna/${sha}/blob`),
+    env
+  );
+  assert.equal(downgraded.headers.get("content-type"), "application/octet-stream");
+  assert.equal(downgraded.headers.get("x-content-type-options"), "nosniff");
+
+  // A malicious event payload with an invalid sha256 is ignored by loadPersonaVault.
+  const month = new Date().toISOString().slice(0, 7);
+  bucket.seed(
+    `cloud-soul/personas/luna/events/mobile-pwa/${month}.jsonl`,
+    `${JSON.stringify({
+      id: "01HZZZZZZZZZZZZZZZZZZZZZZZ",
+      ts: new Date().toISOString(),
+      deviceId: "mobile-pwa",
+      personaId: "luna",
+      op: "asset.register",
+      payload: {
+        id: "ast-evil",
+        personaId: "luna",
+        sha256: "../../../../etc/passwd",
+        filename: "evil.png",
+        mimeType: "image/png",
+        size: 1,
+        summary: "bad",
+        tags: [],
+        linkedMemoryIds: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        deviceId: "mobile-pwa",
+        archived: false
+      }
+    })}\n`
+  );
+  const vault = await loadPersonaVault(bucket, "cloud-soul", "luna", { includeArchived: true });
+  assert.equal(vault.assets.some((asset) => asset.id === "ast-evil"), false);
+});
+
+test("PWA auth hardening: fail-closed session secret, no Bearer password bypass, narrowed health", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig();
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  const healthUnauth = await callWorker(env, "/api/health");
+  assert.equal(healthUnauth.res.status, 200);
+  assert.equal(healthUnauth.body.version, "0.2.0");
+  assert.equal(healthUnauth.body.endpointCount, 2);
+  for (const key of [
+    "ok",
+    "service",
+    "version",
+    "r2Bound",
+    "authEnabled",
+    "authenticated",
+    "llmConfigured",
+    "configSource",
+    "configError",
+    "endpointCount",
+    "timestamp"
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(healthUnauth.body, key), `health missing ${key}`);
+  }
+  for (const key of [
+    "endpoints",
+    "authVersion",
+    "configUpdatedAt",
+    "configUpdatedByDevice",
+    "allowClientModelSwitch",
+    "features",
+    "vaultPrefix",
+    "deviceId"
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(healthUnauth.body, key),
+      false,
+      `unauthenticated health must not expose ${key}`
+    );
+  }
+  assert.equal(healthUnauth.text.includes("PRIMARY-SECRET-KEY-123"), false);
+  assert.equal(healthUnauth.text.includes("primary.test"), false);
+
+  const login = await callWorker(
+    env,
+    "/api/auth/login",
+    jsonInit("POST", { password: "phase1b-password" })
+  );
+  assert.equal(login.res.status, 200, login.text);
+  const token = cookieTokenFromSetCookie(login.res.headers.get("set-cookie"));
+  const healthAuthRes = await worker.fetch(
+    new Request("https://pwa.test/api/health", {
+      headers: { cookie: `cs_session=${encodeURIComponent(token)}` }
+    }),
+    env
+  );
+  const healthAuth = await healthAuthRes.json();
+  assert.equal(healthAuth.endpoints.length, 2);
+  assert.equal(healthAuth.authVersion, 7);
+  assert.equal(healthAuth.configUpdatedByDevice, "desktop-test");
+  assert.equal(healthAuth.allowClientModelSwitch, true);
+  assert.equal(healthAuth.vaultPrefix, "cloud-soul");
+  assert.equal(healthAuth.deviceId, "mobile-pwa");
+  assert.ok(healthAuth.features.allowImageUpload);
+
+  // Raw-password Bearer auth no longer bypasses authVersion/session revocation.
+  const bearerReq = new Request("https://pwa.test/api/vault?personaId=luna", {
+    headers: { authorization: "Bearer phase1b-password" }
+  });
+  assert.equal(await isRequestAuthenticated(bearerReq, env), false);
+  const bearerRes = await worker.fetch(bearerReq, env);
+  assert.equal(bearerRes.status, 401);
+
+  // Missing PWA_CONFIG_KEY and APP_PASSWORD -> session signing/verification fails closed.
+  const noSecretEnv = {
+    VAULT_BUCKET: bucket,
+    VAULT_PREFIX: "cloud-soul",
+    PWA_CONFIG_KEY: "",
+    APP_PASSWORD: ""
+  };
+  const resolved = await loadRuntimeConfig(env);
+  await assert.rejects(
+    () => createSessionCookie(new Request("https://pwa.test/"), noSecretEnv, resolved),
+    /Session secret is not configured/
+  );
+  const verified = await verifySessionToken(token, noSecretEnv, resolved);
+  assert.equal(verified.ok, false);
+});
+
+test("PWA request hardening: same-origin CSRF, invalid percent escapes, and body size guards", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  const badOrigin = await callWorker(env, "/api/auth/logout", {
+    method: "POST",
+    headers: { origin: "https://evil.test" }
+  });
+  assert.equal(badOrigin.res.status, 403);
+
+  const goodOrigin = await callWorker(env, "/api/auth/logout", {
+    method: "POST",
+    headers: { origin: "https://pwa.test" }
+  });
+  assert.equal(goodOrigin.res.status, 200);
+
+  const crossSite = await callWorker(env, "/api/auth/logout", {
+    method: "POST",
+    headers: { "sec-fetch-site": "cross-site" }
+  });
+  assert.equal(crossSite.res.status, 403);
+
+  const sameSite = await callWorker(env, "/api/auth/logout", {
+    method: "POST",
+    headers: { "sec-fetch-site": "same-site" }
+  });
+  assert.equal(sameSite.res.status, 200);
+
+  const getWithEvilOrigin = await callWorker(env, "/api/health", {
+    headers: { origin: "https://evil.test" }
+  });
+  assert.equal(getWithEvilOrigin.res.status, 200);
+
+  // Invalid percent-encoding in path segments returns 400 instead of 500.
+  const badMediaPath = await worker.fetch(
+    new Request(`https://pwa.test/api/assets/%E0%A4%A/${"a".repeat(64)}/thumb`),
+    env
+  );
+  assert.equal(badMediaPath.status, 400);
+  const badApprovalPath = await worker.fetch(
+    new Request("https://pwa.test/api/approvals/%E0%A4%A", { method: "DELETE" }),
+    env
+  );
+  assert.equal(badApprovalPath.status, 400);
+  const badAssetPatchPath = await worker.fetch(
+    new Request("https://pwa.test/api/assets/%E0%A4%A?personaId=luna", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: "{}"
+    }),
+    env
+  );
+  assert.equal(badAssetPatchPath.status, 400);
+
+  // Content-Length guards: login <= 4 KB, JSON <= 16 MB, multipart <= 20 MB.
+  const bigLogin = await callWorker(env, "/api/auth/login", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(4 * 1024 + 1)
+    },
+    body: "{}"
+  });
+  assert.equal(bigLogin.res.status, 413);
+
+  const bigJson = await callWorker(env, "/api/memories", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(16 * 1024 * 1024 + 1)
+    },
+    body: "{}"
+  });
+  assert.equal(bigJson.res.status, 413);
+
+  const bigMultipart = await callWorker(env, "/api/assets", {
+    method: "POST",
+    headers: {
+      "content-type": "multipart/form-data; boundary=test",
+      "content-length": String(20 * 1024 * 1024 + 1)
+    },
+    body: "{}"
+  });
+  assert.equal(bigMultipart.res.status, 413);
+
+  // Just-under-threshold login body is not rejected by the size guard (wrong password -> 401).
+  const smallLoginHeaders = {
+    "content-type": "application/json",
+    "content-length": String(4 * 1024)
+  };
+  const smallLogin = await callWorker(env, "/api/auth/login", {
+    method: "POST",
+    headers: smallLoginHeaders,
+    body: "{}"
+  });
+  assert.equal(smallLogin.res.status, 200); // auth disabled config returns early
 });

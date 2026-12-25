@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+interface HttpResult {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+function request(
+  port: number,
+  options: {
+    method?: string;
+    path: string;
+    headers?: Record<string, string>;
+    body?: string;
+  }
+): Promise<HttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        method: options.method || "GET",
+        path: options.path,
+        headers: options.headers || {}
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          })
+        );
+      }
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("Could not allocate a test port.")));
+        return;
+      }
+      const port = address.port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function startSidecar(
+  port: number,
+  dataDir: string,
+  token: string
+): Promise<{ child: ChildProcess; stderr: () => string }> {
+  const serverPath = path.resolve(process.cwd(), "dist/sidecars/console/server.js");
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      CLOUD_SOUL_DATA_DIR: dataDir,
+      ANTIGRAVITY_SIDECAR_WEB_PORT: String(port),
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: token
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Sidecar did not start in time.\nstdout: ${stdout}\nstderr: ${stderr}`));
+    }, 8000);
+    const check = () => {
+      if (stdout.includes("Sidecar console running")) {
+        clearTimeout(timer);
+        resolve({ child, stderr: () => stderr });
+      }
+    };
+    child.stdout?.on("data", check);
+    child.once("exit", (code) => {
+      if (!stdout.includes("Sidecar console running")) {
+        clearTimeout(timer);
+        reject(new Error(`Sidecar exited early (${code}).\nstdout: ${stdout}\nstderr: ${stderr}`));
+      }
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function stopSidecar(child: ChildProcess | null): Promise<void> {
+  if (!child || child.exitCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve();
+    }, 2000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      child.kill();
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
+test(
+  "sidecar enforces Host/Origin/Content-Type/auth/personaId guards and safe media headers",
+  { timeout: 20000 },
+  async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-sidecar-"));
+    const port = await freePort();
+    const token = "sidecar-test-token-123";
+    let child: ChildProcess | null = null;
+    try {
+      const started = await startSidecar(port, dir, token);
+      child = started.child;
+      const auth = { "x-sidecar-token": token };
+      const origin = `http://127.0.0.1:${port}`;
+      const jsonHeaders = { ...auth, "content-type": "application/json", origin };
+
+      // Host allowlist blocks DNS rebinding on all routes.
+      const badHost = await request(port, { path: "/", headers: { Host: "evil.example" } });
+      assert.equal(badHost.status, 403);
+
+      // Console HTML keeps iframe embedding (no X-Frame-Options / frame-ancestors) and has headers.
+      const html = await request(port, { path: "/" });
+      assert.equal(html.status, 200);
+      assert.equal(html.headers["x-content-type-options"], "nosniff");
+      assert.equal(html.headers["referrer-policy"], "no-referrer");
+      assert.equal(html.headers["x-frame-options"], undefined);
+      assert.equal(
+        String(html.headers["content-security-policy"] || "").includes("frame-ancestors"),
+        false
+      );
+
+      // Token auth still works through timing-safe comparison.
+      const noToken = await request(port, { path: "/api/status" });
+      assert.equal(noToken.status, 401);
+      const wrongToken = await request(port, {
+        path: "/api/status",
+        headers: { "x-sidecar-token": "wrong" }
+      });
+      assert.equal(wrongToken.status, 401);
+      const headerToken = await request(port, { path: "/api/status", headers: auth });
+      assert.equal(headerToken.status, 200);
+      const queryToken = await request(port, {
+        path: `/api/status?token=${encodeURIComponent(token)}`
+      });
+      assert.equal(queryToken.status, 200);
+
+      // Non-GET /api/*: Origin must match the local console origin; body must be JSON.
+      const badOrigin = await request(port, {
+        method: "POST",
+        path: "/api/settings",
+        headers: { ...jsonHeaders, origin: "http://evil.example" },
+        body: "{}"
+      });
+      assert.equal(badOrigin.status, 403);
+
+      const badContentType = await request(port, {
+        method: "POST",
+        path: "/api/settings",
+        headers: { ...jsonHeaders, "content-type": "text/plain" },
+        body: "{}"
+      });
+      assert.equal(badContentType.status, 415);
+
+      const bodylessPost = await request(port, {
+        method: "POST",
+        path: "/api/settings",
+        headers: { ...auth, origin, "content-length": "0" }
+      });
+      assert.equal(bodylessPost.status, 200);
+
+      const goodOrigin = await request(port, {
+        method: "POST",
+        path: "/api/settings",
+        headers: { ...jsonHeaders, origin: `http://localhost:${port}`, "content-type": "application/json; charset=utf-8" },
+        body: "{}"
+      });
+      assert.equal(goodOrigin.status, 200);
+
+      // Invalid personaId / percent-encoding returns 400.
+      const badQuery = await request(port, {
+        path: "/api/memories?personaId=..%2Fevil",
+        headers: auth
+      });
+      assert.equal(badQuery.status, 400);
+
+      const badBind = await request(port, {
+        method: "POST",
+        path: "/api/workspaces/bind",
+        headers: jsonHeaders,
+        body: JSON.stringify({ workspacePath: dir, personaId: "../evil" })
+      });
+      assert.equal(badBind.status, 400);
+
+      const badEscape = await request(port, {
+        method: "POST",
+        path: "/api/personas/%E0%A4%A/avatar",
+        headers: jsonHeaders,
+        body: "{}"
+      });
+      assert.equal(badEscape.status, 400);
+
+      // Download/thumbnail media headers are inert and sandboxed.
+      const createPersona = await request(port, {
+        method: "POST",
+        path: "/api/personas",
+        headers: jsonHeaders,
+        body: JSON.stringify({ id: "luna", name: "Luna", systemPrompt: "sys" })
+      });
+      assert.equal(createPersona.status, 200, createPersona.body);
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>';
+      const upload = await request(port, {
+        method: "POST",
+        path: "/api/assets/upload",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna",
+          filename: "evil.svg",
+          mimeType: "image/svg+xml",
+          contentBase64: Buffer.from(svg, "utf8").toString("base64"),
+          summary: "xss asset"
+        })
+      });
+      assert.equal(upload.status, 200, upload.body);
+      const asset = (JSON.parse(upload.body) as { asset: { id: string } }).asset;
+
+      const download = await request(port, {
+        path: `/api/assets/${encodeURIComponent(asset.id)}/download`,
+        headers: auth
+      });
+      assert.equal(download.status, 200);
+      assert.equal(download.headers["content-type"], "application/octet-stream");
+      assert.match(
+        String(download.headers["content-disposition"] || ""),
+        /^attachment; filename="[^"]+"$/
+      );
+      assert.equal(download.headers["x-content-type-options"], "nosniff");
+      assert.equal(download.headers["content-security-policy"], "sandbox");
+      assert.equal(download.body, svg);
+
+      const thumb = await request(port, {
+        path: `/api/assets/${encodeURIComponent(asset.id)}/thumb`,
+        headers: auth
+      });
+      assert.equal(thumb.status, 200);
+      assert.equal(thumb.headers["content-type"], "application/octet-stream");
+      assert.equal(thumb.headers["x-content-type-options"], "nosniff");
+      assert.equal(thumb.headers["content-security-policy"], "sandbox");
+
+      // S3 test failure surfaces the real error string with a non-2xx status (not "HTTP 200").
+      const saveS3 = await request(port, {
+        method: "POST",
+        path: "/api/s3/config",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          endpoint: "http://127.0.0.1:1",
+          region: "us-east-1",
+          bucket: "test-bucket",
+          prefix: "cloud-soul",
+          accessKeyId: "test-access",
+          secretAccessKey: "test-secret",
+          forcePathStyle: true
+        })
+      });
+      assert.equal(saveS3.status, 200, saveS3.body);
+      const s3Test = await request(port, {
+        method: "POST",
+        path: "/api/s3/test",
+        headers: jsonHeaders,
+        body: "{}"
+      });
+      assert.equal(s3Test.status, 502, s3Test.body);
+      const s3Body = JSON.parse(s3Test.body) as {
+        ok: boolean;
+        error?: string;
+        result?: { ok?: boolean; message?: string };
+      };
+      assert.equal(s3Body.ok, false);
+      assert.equal(s3Body.result?.ok, false);
+      assert.ok(s3Body.error && s3Body.error.length > 0);
+      assert.notEqual(s3Body.error, "HTTP 200");
+      assert.equal(s3Body.error, s3Body.result?.message);
+    } finally {
+      await stopSidecar(child);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+);

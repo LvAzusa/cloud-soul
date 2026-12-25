@@ -140,6 +140,17 @@ const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 export const MAX_ASSET_BYTES = 15 * 1024 * 1024;
 export const MAX_THUMB_BYTES = 2 * 1024 * 1024;
+export const RASTER_IMAGE_MIME_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/heic",
+  "image/heif"
+] as const;
+
+const RASTER_MIME_SET = new Set<string>(RASTER_IMAGE_MIME_TYPES);
 
 export function isValidId(id: string): boolean {
   return typeof id === "string" && SAFE_ID_RE.test(id) && !id.includes("..") && id.length <= 200;
@@ -147,6 +158,52 @@ export function isValidId(id: string): boolean {
 
 export function isValidSha256(hash: string): boolean {
   return SHA256_RE.test(hash);
+}
+
+/** Normalize a MIME type only when it is an inert raster image type. */
+export function safeRasterImageMime(value: string | undefined | null): string | null {
+  if (typeof value !== "string") return null;
+  const clean = value.split(";")[0].trim().toLowerCase();
+  return RASTER_MIME_SET.has(clean) ? clean : null;
+}
+
+function startsWithBytes(bytes: Uint8Array, signature: number[], offset = 0): boolean {
+  if (bytes.byteLength < offset + signature.length) return false;
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[offset + i] !== signature[i]) return false;
+  }
+  return true;
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, text: string): boolean {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i += 1) out.push(text.charCodeAt(i));
+  return startsWithBytes(bytes, out, offset);
+}
+
+/**
+ * Sniff canonical raster image types from magic bytes. SVG, HTML, and arbitrary bytes
+ * disguised with an image/* Content-Type are rejected (returns null).
+ */
+export function sniffRasterImageMime(bytes: Uint8Array): string | null {
+  if (!bytes || bytes.byteLength < 3) return null;
+  if (startsWithBytes(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWithBytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (asciiAt(bytes, 0, "GIF87a") || asciiAt(bytes, 0, "GIF89a")) return "image/gif";
+  if (asciiAt(bytes, 0, "RIFF") && asciiAt(bytes, 8, "WEBP")) return "image/webp";
+
+  // ISO Base Media File Format (AVIF / HEIC / HEIF): size(4) + "ftyp" + major brand.
+  if (bytes.byteLength >= 12 && asciiAt(bytes, 4, "ftyp")) {
+    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    if (brand === "heic" || brand === "heix" || brand === "hevc" || brand === "hevx") {
+      return "image/heic";
+    }
+    if (brand === "mif1" || brand === "msf1" || brand === "heif" || brand === "heim" || brand === "heis") {
+      return "image/heif";
+    }
+  }
+  return null;
 }
 
 export function joinKey(prefix: string, ...parts: string[]): string {
@@ -323,9 +380,11 @@ function normalizeMemoryItem(item: MemoryItem): MemoryItem {
   };
 }
 
-function normalizeAssetRecord(record: AssetRecord): AssetRecord {
+function normalizeAssetRecord(record: AssetRecord): AssetRecord | null {
+  if (!isValidSha256(record.sha256)) return null;
   return {
     ...record,
+    sha256: record.sha256.toLowerCase(),
     tags: Array.isArray(record.tags) ? record.tags.filter((t) => typeof t === "string") : [],
     linkedMemoryIds: Array.isArray(record.linkedMemoryIds)
       ? record.linkedMemoryIds.filter((id) => typeof id === "string")
@@ -402,7 +461,10 @@ export async function loadPersonaVault(
       }
       case "asset.register": {
         const raw = ev.payload as AssetRecord;
-        if (raw && raw.id) assetsMap.set(raw.id, normalizeAssetRecord(raw));
+        if (raw && raw.id) {
+          const normalized = normalizeAssetRecord(raw);
+          if (normalized) assetsMap.set(raw.id, normalized);
+        }
         break;
       }
       case "asset.update": {
@@ -660,7 +722,7 @@ export async function fetchAssetMedia(
   personaId: string,
   sha256: string,
   kind: "thumb" | "blob"
-): Promise<{ object: R2ObjectBody; contentType: string } | null> {
+): Promise<{ object: R2ObjectBody; contentType: string; fallbackToBlob?: boolean } | null> {
   if (!isValidId(personaId) || !isValidSha256(sha256)) return null;
   const hash = sha256.toLowerCase();
   const prefix = normalizePrefix(rawPrefix);
@@ -678,8 +740,9 @@ export async function fetchAssetMedia(
   const blobObj = await bucket.get(blobKey);
   if (!blobObj) return null;
 
-  const contentType = blobObj.httpMetadata?.contentType || "application/octet-stream";
-  return { object: blobObj, contentType };
+  const contentType =
+    safeRasterImageMime(blobObj.httpMetadata?.contentType) ?? "application/octet-stream";
+  return { object: blobObj, contentType, ...(kind === "thumb" ? { fallbackToBlob: true } : {}) };
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -724,12 +787,21 @@ export async function uploadAsset(
   if (input.bytes.byteLength > MAX_ASSET_BYTES) {
     throw new VaultError("图片超过 15MB 上限", 413, "ASSET_TOO_LARGE");
   }
-  if (!/^image\//i.test(input.mimeType)) {
-    throw new VaultError("只能上传图片文件", 400, "INVALID_ASSET_TYPE");
+  const sniffedMime = sniffRasterImageMime(input.bytes);
+  if (!sniffedMime) {
+    throw new VaultError(
+      "只能上传支持的图片文件（JPEG/PNG/WebP/GIF/AVIF/HEIC）",
+      400,
+      "INVALID_ASSET_TYPE"
+    );
   }
   if (input.thumbBytes && input.thumbBytes.byteLength > MAX_THUMB_BYTES) {
     throw new VaultError("缩略图过大", 413, "THUMB_TOO_LARGE");
   }
+  if (input.thumbBytes && input.thumbBytes.byteLength > 0 && sniffRasterImageMime(input.thumbBytes) !== "image/webp") {
+    throw new VaultError("缩略图格式无效（仅支持 WebP）", 400, "INVALID_THUMB_TYPE");
+  }
+  const canonicalMimeType = sniffedMime;
 
   const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
   if (!vault) throw new VaultError("R2 金库中尚未找到该人设", 404);
@@ -748,7 +820,7 @@ export async function uploadAsset(
   const existing = vault.assets.find((a) => !a.archived && a.sha256.toLowerCase() === sha256);
   if (existing) {
     if (!blobExists) {
-      await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: input.mimeType } });
+      await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: canonicalMimeType } });
     }
     if (input.thumbBytes && input.thumbBytes.byteLength > 0 && !thumbExists) {
       await bucket.put(thumbKey, input.thumbBytes, { httpMetadata: { contentType: "image/webp" } });
@@ -757,7 +829,7 @@ export async function uploadAsset(
   }
 
   if (!blobExists) {
-    await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: input.mimeType } });
+    await bucket.put(blobKey, input.bytes, { httpMetadata: { contentType: canonicalMimeType } });
   }
   if (input.thumbBytes && input.thumbBytes.byteLength > 0 && !thumbExists) {
     await bucket.put(thumbKey, input.thumbBytes, { httpMetadata: { contentType: "image/webp" } });
@@ -770,7 +842,7 @@ export async function uploadAsset(
     personaId: input.personaId,
     sha256,
     filename: basenameFilename(input.filename),
-    mimeType: input.mimeType,
+    mimeType: canonicalMimeType,
     size: input.bytes.byteLength,
     summary: input.summary.trim().slice(0, 2000),
     tags: cleanStringList(input.tags, 16),

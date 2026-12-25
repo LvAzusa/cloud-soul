@@ -16,6 +16,7 @@ export class LocalSearchIndex {
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.initSchema();
   }
 

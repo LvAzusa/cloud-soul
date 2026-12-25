@@ -13,6 +13,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
     "test": "node --test dist/test/*.test.js",
     "start:mcp": "node dist/mcp-server.js",
     "start:sidecar": "node dist/sidecars/console/server.js"

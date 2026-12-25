@@ -2,6 +2,29 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+const PERSONA_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function isValidPersonaId(id: unknown): boolean {
+  return typeof id === "string" && PERSONA_ID_RE.test(id);
+}
+
+export function assertValidPersonaId(id: string): string {
+  if (!isValidPersonaId(id)) {
+    throw new Error(`Invalid personaId: ${JSON.stringify(id)}`);
+  }
+  return id;
+}
+
+/** Resolve a path strictly beneath `root` (rejecting traversal / absolute segments). */
+function resolveWithin(root: string, ...segments: string[]): string {
+  const resolvedRoot = path.resolve(root);
+  const resolved = path.resolve(resolvedRoot, ...segments);
+  if (!resolved.startsWith(resolvedRoot + path.sep)) {
+    throw new Error("Resolved path escapes its root directory.");
+  }
+  return resolved;
+}
+
 export interface VaultPaths {
   rootDir: string;
   configPath: string;
@@ -51,29 +74,36 @@ export function getVaultPaths(overrideDir?: string): VaultPaths {
 }
 
 export function personaRootDir(paths: VaultPaths, personaId: string): string {
-  return path.join(paths.personasDir, personaId);
+  assertValidPersonaId(personaId);
+  return resolveWithin(paths.personasDir, personaId);
 }
 
 export function personaEventsDir(paths: VaultPaths, personaId: string): string {
-  return path.join(paths.personasDir, personaId, "events");
+  const root = personaRootDir(paths, personaId);
+  return resolveWithin(root, "events");
 }
 
 export function personaHandoffPath(paths: VaultPaths, personaId: string): string {
-  return path.join(paths.personasDir, personaId, "handoff.json");
+  const root = personaRootDir(paths, personaId);
+  return resolveWithin(root, "handoff.json");
 }
 
 export function blobLocalPath(paths: VaultPaths, personaId: string, sha256: string): string {
+  assertValidPersonaId(personaId);
   const shard = sha256.slice(0, 2);
-  const dir = path.join(paths.personasDir, personaId, "blobs", shard);
+  const root = personaRootDir(paths, personaId);
+  const dir = resolveWithin(root, "blobs", shard);
   fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, sha256);
+  return resolveWithin(dir, sha256);
 }
 
 export function thumbLocalPath(paths: VaultPaths, personaId: string, sha256: string): string {
+  assertValidPersonaId(personaId);
   const shard = sha256.slice(0, 2);
-  const dir = path.join(paths.personasDir, personaId, "thumbs", shard);
+  const root = personaRootDir(paths, personaId);
+  const dir = resolveWithin(root, "thumbs", shard);
   fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, `${sha256}.webp`);
+  return resolveWithin(dir, `${sha256}.webp`);
 }
 
 export function normalizeWorkspacePath(workspacePath: string): string {

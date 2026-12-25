@@ -31,8 +31,10 @@ import {
 } from "./config.js";
 import { LocalSearchIndex } from "./index-db.js";
 import {
+  assertValidPersonaId,
   blobLocalPath,
   getVaultPaths,
+  isValidPersonaId,
   normalizeWorkspacePath,
   personaEventsDir,
   personaHandoffPath,
@@ -88,7 +90,7 @@ export class VaultStore {
             if (!trimmed) continue;
             try {
               const ev = JSON.parse(trimmed) as VaultEvent;
-              if (!ev.personaId) continue;
+              if (!ev.personaId || !isValidPersonaId(ev.personaId)) continue;
               const arr = grouped.get(ev.personaId) ?? [];
               arr.push(trimmed);
               grouped.set(ev.personaId, arr);
@@ -141,6 +143,7 @@ export class VaultStore {
     if (fs.existsSync(this.paths.legacyHandoffsDir)) {
       for (const file of fs.readdirSync(this.paths.legacyHandoffsDir).filter((f) => f.endsWith(".json"))) {
         const personaId = file.slice(0, -5);
+        if (!isValidPersonaId(personaId)) continue;
         const src = path.join(this.paths.legacyHandoffsDir, file);
         const dst = personaHandoffPath(this.paths, personaId);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -167,7 +170,12 @@ export class VaultStore {
           if (!line.trim()) continue;
           try {
             const ev = JSON.parse(line) as VaultEvent<AssetRecord>;
-            if (ev.op === "asset.register" && ev.payload?.sha256 && ev.personaId) {
+            if (
+              ev.op === "asset.register" &&
+              ev.payload?.sha256 &&
+              ev.personaId &&
+              isValidPersonaId(ev.personaId)
+            ) {
               const set = owners.get(ev.payload.sha256) ?? new Set<string>();
               set.add(ev.personaId);
               owners.set(ev.payload.sha256, set);
@@ -267,11 +275,14 @@ export class VaultStore {
 
   importPairingCode(code: string): LocalConfig {
     const bundle = decodePairingCode(code);
-    return this.updateConfig({
+    const patch: Partial<LocalConfig> = {
       vaultId: bundle.vaultId,
       activePersonaId: bundle.activePersonaId,
       s3: bundle.s3
-    });
+    };
+    if (bundle.pwaConfigKey !== undefined) patch.pwaConfigKey = bundle.pwaConfigKey;
+    if (bundle.pwaUrl !== undefined) patch.pwaUrl = bundle.pwaUrl;
+    return this.updateConfig(patch);
   }
 
   setActivePersona(personaId: string | null): LocalConfig {
@@ -419,16 +430,30 @@ export class VaultStore {
   // ---- Personas ----
 
   private personaProfilePath(personaId: string): string {
-    return path.join(this.paths.personasDir, personaId, "profile.json");
+    assertValidPersonaId(personaId);
+    const root = path.resolve(this.paths.personasDir);
+    const resolved = path.resolve(root, personaId, "profile.json");
+    if (!resolved.startsWith(root + path.sep)) {
+      throw new Error("Resolved persona path escapes personas directory.");
+    }
+    return resolved;
   }
 
   private personaSnapshotsDir(personaId: string): string {
-    return path.join(this.paths.personasDir, personaId, "snapshots");
+    assertValidPersonaId(personaId);
+    const root = path.resolve(this.paths.personasDir);
+    const resolved = path.resolve(root, personaId, "snapshots");
+    if (!resolved.startsWith(root + path.sep)) {
+      throw new Error("Resolved persona path escapes personas directory.");
+    }
+    return resolved;
   }
 
   listPersonas(includeDeleted = false): PersonaCard[] {
     if (!fs.existsSync(this.paths.personasDir)) return [];
-    const dirs = fs.readdirSync(this.paths.personasDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    const dirs = fs
+      .readdirSync(this.paths.personasDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && isValidPersonaId(d.name));
     const result: PersonaCard[] = [];
     for (const d of dirs) {
       const card = readJsonIfExists<PersonaCard>(this.personaProfilePath(d.name));
@@ -440,6 +465,7 @@ export class VaultStore {
   }
 
   getPersona(personaId: string): PersonaCard | null {
+    if (!isValidPersonaId(personaId)) return null;
     return readJsonIfExists<PersonaCard>(this.personaProfilePath(personaId));
   }
 
@@ -450,13 +476,22 @@ export class VaultStore {
     description?: string;
     systemPrompt: string;
     anchorSummary?: string;
-    avatarAssetId?: string;
+    avatarAssetId?: string | null;
     tags?: string[];
     autoMemory?: PersonaAutoMemoryConfig;
     relationship?: PersonaRelationship;
   }): PersonaCard {
     const cfg = this.getConfig();
-    const id = input.id ? slugifyId(input.id, "persona") : slugifyId(input.name, "persona");
+    let id = input.id ? slugifyId(input.id, "persona") : slugifyId(input.name, "persona");
+    if (!isValidPersonaId(id)) {
+      const ascii = id
+        .replace(/[^A-Za-z0-9_-]+/g, "-")
+        .replace(/^[^A-Za-z0-9]+/, "")
+        .replace(/-+/g, "-")
+        .replace(/-+$/g, "")
+        .slice(0, 64);
+      id = isValidPersonaId(ascii) ? ascii : `persona-${createUlid().slice(-8).toLowerCase()}`;
+    }
     const existing = this.getPersona(id);
     const now = new Date().toISOString();
 
@@ -484,6 +519,12 @@ export class VaultStore {
         }
       : (existing?.autoMemory ?? defaultAutoMemory);
 
+    const resolvedAvatar =
+      input.avatarAssetId === undefined
+        ? existing?.avatarAssetId
+        : input.avatarAssetId === null || input.avatarAssetId === ""
+          ? undefined
+          : input.avatarAssetId;
     const card: PersonaCard = {
       id,
       name: input.name.trim(),
@@ -491,7 +532,7 @@ export class VaultStore {
       description: (input.description || "").trim(),
       systemPrompt: input.systemPrompt,
       anchorSummary: resolvedAnchor,
-      avatarAssetId: input.avatarAssetId ?? existing?.avatarAssetId,
+      ...(resolvedAvatar ? { avatarAssetId: resolvedAvatar } : {}),
       tags: input.tags ?? existing?.tags ?? [],
       autoMemory: resolvedAutoMemory,
       relationship: input.relationship ?? existing?.relationship,
@@ -539,10 +580,12 @@ export class VaultStore {
   }
 
   writeRemotePersonaRaw(card: PersonaCard): void {
+    assertValidPersonaId(card.id);
     writeJsonAtomic(this.personaProfilePath(card.id), card);
   }
 
   listPersonaSnapshots(personaId: string): string[] {
+    if (!isValidPersonaId(personaId)) return [];
     const dir = this.personaSnapshotsDir(personaId);
     if (!fs.existsSync(dir)) return [];
     return fs
@@ -553,11 +596,12 @@ export class VaultStore {
   }
 
   readPersonaSnapshot(personaId: string, snapshotFilename: string): PersonaCard | null {
+    if (!isValidPersonaId(personaId)) return null;
     const snapPath = path.join(this.personaSnapshotsDir(personaId), path.basename(snapshotFilename));
     return readJsonIfExists<PersonaCard>(snapPath);
   }
 
-  setPersonaAvatar(personaId: string, avatarAssetId?: string): PersonaCard {
+  setPersonaAvatar(personaId: string, avatarAssetId?: string | null): PersonaCard {
     const existing = this.getPersona(personaId);
     if (!existing) {
       throw new Error(`Persona "${personaId}" does not exist.`);
@@ -717,7 +761,7 @@ export class VaultStore {
     }> = [];
     const personaDirs = fs
       .readdirSync(this.paths.personasDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory());
+      .filter((d) => d.isDirectory() && isValidPersonaId(d.name));
     for (const pDir of personaDirs) {
       const evRoot = personaEventsDir(this.paths, pDir.name);
       if (!fs.existsSync(evRoot)) continue;
@@ -740,28 +784,35 @@ export class VaultStore {
   }
 
   rebuildProjection(): void {
-    const events: VaultEvent[] = [];
-    for (const file of this.listLocalEventFiles()) {
-      const content = fs.readFileSync(file.fullPath, "utf8");
-      for (const line of content.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          events.push(JSON.parse(trimmed) as VaultEvent);
-        } catch {
-          // Skip truncated or corrupt trailing line safely
+    for (let attempt = 0; ; attempt += 1) {
+      // Capture the fingerprint BEFORE scanning, and re-check once if files changed mid-scan.
+      const before = this.computeEventsFingerprint();
+      this.eventsFingerprint = before;
+      const events: VaultEvent[] = [];
+      for (const file of this.listLocalEventFiles()) {
+        const content = fs.readFileSync(file.fullPath, "utf8");
+        for (const line of content.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            events.push(JSON.parse(trimmed) as VaultEvent);
+          } catch {
+            // Skip truncated or corrupt trailing line safely
+          }
         }
       }
-    }
 
-    events.sort((a, b) => a.id.localeCompare(b.id));
-    this.memoriesMap = new Map();
-    this.assetsMap = new Map();
-    for (const ev of events) {
-      this.applyEvent(ev, false);
+      events.sort((a, b) => a.id.localeCompare(b.id));
+      this.memoriesMap = new Map();
+      this.assetsMap = new Map();
+      for (const ev of events) {
+        this.applyEvent(ev, false);
+      }
+      this.index.rebuild(Array.from(this.memoriesMap.values()), Array.from(this.assetsMap.values()));
+      const after = this.computeEventsFingerprint();
+      this.eventsFingerprint = after;
+      if (after === before || attempt >= 1) return;
     }
-    this.index.rebuild(Array.from(this.memoriesMap.values()), Array.from(this.assetsMap.values()));
-    this.eventsFingerprint = this.computeEventsFingerprint();
   }
 
   private applyEvent(ev: VaultEvent, updateIndex = true): void {
@@ -830,11 +881,17 @@ export class VaultStore {
     importance?: number;
     source?: MemorySource;
     mood?: string;
+    archived?: boolean;
   }): MemoryItem {
     this.ensureFreshProjection();
     const cfg = this.getConfig();
     const now = new Date().toISOString();
     const existing = input.id ? this.memoriesMap.get(input.id) : undefined;
+    if (existing && existing.personaId !== input.personaId) {
+      throw new Error(
+        `Memory "${input.id}" belongs to persona "${existing.personaId}" and cannot be overwritten by "${input.personaId}".`
+      );
+    }
     const cleanTags = Array.from(
       new Set((input.tags ?? existing?.tags ?? []).map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))
     );
@@ -853,7 +910,7 @@ export class VaultStore {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       deviceId: cfg.deviceId,
-      archived: false
+      archived: input.archived !== undefined ? Boolean(input.archived) : (existing?.archived ?? false)
     };
     this.appendEvent(item.personaId, "memory.upsert", item);
     return item;
@@ -1113,7 +1170,8 @@ export class VaultStore {
     for (const a of this.assetsMap.values()) {
       if (a.sha256 === sha256) return a.personaId;
     }
-    return this.getConfig().activePersonaId || "_shared";
+    const active = this.getConfig().activePersonaId;
+    return active && isValidPersonaId(active) ? active : "shared";
   }
 
   getBlobPath(sha256: string, personaId?: string): string {
@@ -1221,6 +1279,7 @@ export class VaultStore {
   }
 
   getLatestHandoff(personaId: string): SessionHandoff | null {
+    if (!isValidPersonaId(personaId)) return null;
     return readJsonIfExists<SessionHandoff>(this.handoffPath(personaId));
   }
 
@@ -1270,6 +1329,7 @@ export class VaultStore {
   }
 
   writeRemoteHandoffRaw(handoff: SessionHandoff): void {
+    assertValidPersonaId(handoff.personaId);
     writeJsonAtomic(this.handoffPath(handoff.personaId), handoff);
   }
 

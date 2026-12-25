@@ -16,6 +16,7 @@ import {
 } from "./chat.ts";
 import {
   PWA_APPROVAL_ACTIONS,
+  enabledLlmEndpoints,
   isLlmConfigured,
   listEndpointSummaries,
   loadRuntimeConfig,
@@ -37,8 +38,10 @@ import {
   loadPersonaVault,
   parseTagsInput,
   readHandoff,
+  safeRasterImageMime,
   saveHandoff,
   saveMemory,
+  sniffRasterImageMime,
   updateAsset,
   updateHandoffStatus,
   uploadAsset
@@ -56,7 +59,10 @@ export interface Env extends RuntimeConfigEnv {
   PWA_CONFIG_KEY?: string;
 }
 
-const SERVICE_VERSION = "0.5.0";
+const SERVICE_VERSION = "0.2.0";
+const MAX_LOGIN_BODY_BYTES = 4 * 1024;
+const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024;
 
 function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   const headers = new Headers(extraHeaders);
@@ -85,7 +91,27 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-async function parseJsonObject(request: Request): Promise<Record<string, unknown> | null> {
+function contentLengthExceeds(request: Request, maxBytes: number): boolean {
+  const raw = request.headers.get("content-length");
+  if (!raw) return false;
+  const length = Number(raw);
+  return Number.isFinite(length) && length > maxBytes;
+}
+
+function payloadTooLarge(): Response {
+  return json(
+    { ok: false, code: "PAYLOAD_TOO_LARGE", error: "请求体过大" },
+    413
+  );
+}
+
+async function parseJsonObject(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown> | null> {
+  if (contentLengthExceeds(request, maxBytes)) {
+    throw new VaultError("请求体过大", 413, "PAYLOAD_TOO_LARGE");
+  }
   try {
     const parsed = (await request.json()) as unknown;
     return isRecord(parsed) ? parsed : null;
@@ -98,29 +124,37 @@ function stringField(body: Record<string, unknown>, key: string): string | undef
   return typeof body[key] === "string" ? (body[key] as string) : undefined;
 }
 
-function guessImageMime(filename: string, provided: string | undefined): string {
-  const clean = (provided || "").trim().toLowerCase();
-  if (clean.startsWith("image/")) return clean.split(";")[0];
-  const ext = filename.toLowerCase().split(".").pop() || "";
-  switch (ext) {
-    case "png":
-      return "image/png";
-    case "jpg":
-    case "jpeg":
-      return "image/jpeg";
-    case "webp":
-      return "image/webp";
-    case "gif":
-      return "image/gif";
-    case "heic":
-      return "image/heic";
-    case "heif":
-      return "image/heif";
-    case "avif":
-      return "image/avif";
-    default:
-      return clean || "application/octet-stream";
+function decodePathSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
   }
+}
+
+function isSameOriginMutation(request: Request, url: URL): boolean {
+  const origin = request.headers.get("origin");
+  if (origin !== null) {
+    return origin === url.origin;
+  }
+  const secFetchSite = request.headers.get("sec-fetch-site");
+  if (secFetchSite !== null && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return false;
+  }
+  return true;
+}
+
+function applyApiSecurityHeaders(pathname: string, response: Response): Response {
+  if (!pathname.startsWith("/api/")) return response;
+  const headers = new Headers(response.headers);
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("referrer-policy", "no-referrer");
+  headers.set("x-frame-options", "DENY");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
 }
 
 async function resolvePersonaId(
@@ -183,19 +217,25 @@ function sanitizePersonaPayload(raw: Record<string, unknown>): Record<string, un
   return payload;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
+async function handleRequest(request: Request, env: Env, url: URL): Promise<Response> {
+  const { pathname } = url;
 
-    try {
+  // Same-origin CSRF guard for every state-changing /api/* request.
+  if (
+    pathname.startsWith("/api/") &&
+    !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase()) &&
+    !isSameOriginMutation(request, url)
+  ) {
+    return json({ ok: false, code: "CROSS_ORIGIN_BLOCKED", error: "禁止跨站请求" }, 403);
+  }
+
       // 1. Public health check & auth status
       if (pathname === "/api/health" && request.method === "GET") {
         const resolved = await loadRuntimeConfig(env);
         const config = resolved.config;
         const authEnabled = await isAuthEnabled(env);
         const authenticated = await isRequestAuthenticated(request, env);
-        return json({
+        const publicHealth = {
           ok: true,
           service: "cloud-soul-pwa",
           version: SERVICE_VERSION,
@@ -205,24 +245,34 @@ export default {
           llmConfigured: isLlmConfigured(config),
           configSource: resolved.source,
           configError: resolved.configError ?? null,
-          configUpdatedAt: config.updatedAt,
-          configUpdatedByDevice: config.updatedByDevice,
-          authVersion: config.auth.authVersion,
-          allowClientModelSwitch: config.llm.allowClientModelSwitch,
-          features: config.features,
-          endpoints: listEndpointSummaries(config),
-          vaultPrefix: env.VAULT_PREFIX || "cloud-soul",
-          deviceId: deviceIdOf(env),
+          endpointCount: enabledLlmEndpoints(config).length,
           timestamp: new Date().toISOString()
-        });
+        };
+        if (authenticated || !authEnabled) {
+          return json({
+            ...publicHealth,
+            configUpdatedAt: config.updatedAt,
+            configUpdatedByDevice: config.updatedByDevice,
+            authVersion: config.auth.authVersion,
+            allowClientModelSwitch: config.llm.allowClientModelSwitch,
+            features: config.features,
+            endpoints: listEndpointSummaries(config),
+            vaultPrefix: env.VAULT_PREFIX || "cloud-soul",
+            deviceId: deviceIdOf(env)
+          });
+        }
+        return json(publicHealth);
       }
 
       // 2. Auth login / logout
       if (pathname === "/api/auth/login" && request.method === "POST") {
+        if (contentLengthExceeds(request, MAX_LOGIN_BODY_BYTES)) {
+          return payloadTooLarge();
+        }
         if (!(await isAuthEnabled(env))) {
           return json({ ok: true, authEnabled: false });
         }
-        const body = await parseJsonObject(request);
+        const body = await parseJsonObject(request, MAX_LOGIN_BODY_BYTES);
         if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
         const password = typeof body.password === "string" ? body.password : "";
         const ok = await verifyPassword(password, env);
@@ -436,6 +486,9 @@ export default {
           if (!contentType.toLowerCase().includes("multipart/form-data")) {
             return json({ ok: false, error: "请使用 multipart/form-data 上传图片" }, 400);
           }
+          if (contentLengthExceeds(request, MAX_MULTIPART_BODY_BYTES)) {
+            return payloadTooLarge();
+          }
           const resolved = await loadRuntimeConfig(env);
           if (!resolved.config.features.allowImageUpload) {
             return json(
@@ -471,10 +524,6 @@ export default {
             (typeof form.get("filename") === "string" ? String(form.get("filename")).trim() : "") ||
             fileBlob.name ||
             "image.jpg";
-          const mimeType = guessImageMime(filename, fileBlob.type);
-          if (!mimeType.startsWith("image/")) {
-            return json({ ok: false, code: "INVALID_ASSET_TYPE", error: "只能上传图片文件" }, 400);
-          }
 
           let thumbBytes: Uint8Array | null = null;
           const thumbValue = form.get("thumb");
@@ -492,6 +541,17 @@ export default {
 
           try {
             const bytes = new Uint8Array(await fileBlob.arrayBuffer());
+            const mimeType = sniffRasterImageMime(bytes);
+            if (!mimeType) {
+              return json(
+                {
+                  ok: false,
+                  code: "INVALID_ASSET_TYPE",
+                  error: "只能上传支持的图片文件（JPEG/PNG/WebP/GIF/AVIF/HEIC）"
+                },
+                400
+              );
+            }
             const result = await uploadAsset(bucket, prefix, {
               personaId: persona.id,
               deviceId,
@@ -522,10 +582,14 @@ export default {
         const mediaMatch = pathname.match(/^\/api\/assets\/([^/]+)\/([a-f0-9]{64})\/(thumb|blob)$/i);
         if (mediaMatch && request.method === "GET") {
           const [, personaId, sha256, kind] = mediaMatch;
+          const decodedPersonaId = decodePathSegment(personaId);
+          if (decodedPersonaId === null) {
+            return json({ ok: false, error: "无效的路径编码" }, 400);
+          }
           const result = await fetchAssetMedia(
             bucket,
             prefix,
-            decodeURIComponent(personaId),
+            decodedPersonaId,
             sha256,
             kind as "thumb" | "blob"
           );
@@ -533,17 +597,22 @@ export default {
             return json({ ok: false, error: "Asset media not found" }, 404);
           }
 
-          const mimeOverride = url.searchParams.get("mime");
+          // Never honor ?mime= overrides: only safe inert raster types or octet-stream.
           const contentType =
-            kind === "blob" && mimeOverride && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(mimeOverride)
-              ? mimeOverride
-              : result.contentType;
+            safeRasterImageMime(result.contentType) ?? "application/octet-stream";
+          const cacheControl =
+            kind === "thumb" && result.fallbackToBlob
+              ? "private, max-age=300"
+              : "private, max-age=31536000, immutable";
 
           return new Response(result.object.body, {
             status: 200,
             headers: {
               "content-type": contentType,
-              "cache-control": "private, max-age=31536000, immutable",
+              "cache-control": cacheControl,
+              "x-content-type-options": "nosniff",
+              "content-security-policy": "sandbox",
+              "content-disposition": "inline",
               etag: result.object.httpEtag
             }
           });
@@ -552,7 +621,10 @@ export default {
         // PATCH /api/assets/:id — edit summary / tags / linkedMemoryIds (never archive)
         const assetPatchMatch = pathname.match(/^\/api\/assets\/([^/]+)$/);
         if (assetPatchMatch && request.method === "PATCH") {
-          const assetId = decodeURIComponent(assetPatchMatch[1]);
+          const assetId = decodePathSegment(assetPatchMatch[1]);
+          if (assetId === null) {
+            return json({ ok: false, error: "无效的路径编码" }, 400);
+          }
           const body = await parseJsonObject(request);
           if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
           if (body.archived !== undefined || body.deleted !== undefined) {
@@ -811,11 +883,15 @@ export default {
         // DELETE /api/approvals/:id — withdraw (cancel) own pending request only
         const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)$/);
         if (approvalMatch && request.method === "DELETE") {
+          const approvalId = decodePathSegment(approvalMatch[1]);
+          if (approvalId === null) {
+            return json({ ok: false, error: "无效的路径编码" }, 400);
+          }
           try {
             const approval = await cancelApproval(
               bucket,
               prefix,
-              decodeURIComponent(approvalMatch[1]),
+              approvalId,
               deviceId
             );
             return json({ ok: true, approval });
@@ -829,8 +905,16 @@ export default {
 
       // 4. Static PWA frontend assets
       return env.ASSETS.fetch(request);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      const response = await handleRequest(request, env, url);
+      return applyApiSecurityHeaders(url.pathname, response);
     } catch (err) {
-      return errorResponse(err);
+      return applyApiSecurityHeaders(url.pathname, errorResponse(err));
     }
   }
 } satisfies ExportedHandler<Env>;
