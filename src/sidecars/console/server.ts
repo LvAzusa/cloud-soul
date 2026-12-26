@@ -30,6 +30,7 @@ import {
   type PwaRuntimeConfigUpdate
 } from "../../sync/pwa-config.js";
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
+import { classifyDesktopAssets, type DesktopClassifyItemInput } from "./gallery-classifier.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONSOLE_DIR = path.resolve(__dirname, "../../../sidecars/console");
@@ -796,6 +797,83 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, handoff });
   }
 
+  // ---- Gallery Categories & AI Auto-Classification ----
+  if (method === "GET" && pathname === "/api/gallery/config") {
+    const personaId =
+      validateOptionalPersonaId(url.searchParams.get("personaId") || undefined) ||
+      store.getConfig().activePersonaId;
+    if (!personaId) {
+      return sendJson(res, 200, {
+        ok: true,
+        galleryConfig: store.getGalleryConfig("default")
+      });
+    }
+    requireValidPersonaId(personaId);
+    return sendJson(res, 200, {
+      ok: true,
+      galleryConfig: store.getGalleryConfig(personaId)
+    });
+  }
+
+  if ((method === "PUT" || method === "POST") && pathname === "/api/gallery/config") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      categories?: unknown;
+      stickerMoods?: unknown;
+    }>(req);
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
+    if (body.categories !== undefined && !Array.isArray(body.categories)) {
+      return sendError(res, 400, "categories must be an array.");
+    }
+    if (body.stickerMoods !== undefined && !Array.isArray(body.stickerMoods)) {
+      return sendError(res, 400, "stickerMoods must be an array.");
+    }
+    const galleryConfig = store.saveGalleryConfig(personaId, {
+      categories: body.categories,
+      stickerMoods: body.stickerMoods
+    });
+    return sendJson(res, 200, { ok: true, galleryConfig });
+  }
+
+  if (method === "POST" && pathname === "/api/assets/classify") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      mode?: "stickers" | "auto";
+      items?: DesktopClassifyItemInput[];
+    }>(req);
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
+    const persona = store.getPersona(personaId);
+    const galleryConfig = store.getGalleryConfig(personaId);
+    let runtimeConfig: PwaRuntimeConfig | null = null;
+    const cfg = store.getConfig();
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        const loaded = await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey);
+        if (loaded) runtimeConfig = loaded.config;
+      } catch {
+        runtimeConfig = null;
+      }
+    }
+    try {
+      const result = await classifyDesktopAssets({
+        persona,
+        galleryConfig,
+        runtimeConfig,
+        mode: body.mode === "auto" ? "auto" : "stickers",
+        items: Array.isArray(body.items) ? body.items : []
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    } catch (err) {
+      return sendError(res, 400, err);
+    }
+  }
+
   // ---- Assets & Thumbnails ----
   if (method === "GET" && pathname === "/api/assets") {
     const personaId = validateOptionalPersonaId(
@@ -821,17 +899,22 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       mimeType?: string;
       contentBase64: string;
       thumbBase64?: string;
-      summary: string;
+      summary?: string;
       tags?: string[];
+      category?: string;
       linkedMemoryIds?: string[];
     }>(req);
     const personaId =
       validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
     requireValidPersonaId(personaId);
-    if (!body.filename || !body.contentBase64 || !body.summary) {
-      return sendError(res, 400, "filename, contentBase64, and summary are required.");
+    if (!body.filename || !body.contentBase64) {
+      return sendError(res, 400, "filename and contentBase64 are required.");
     }
+    const summaryText =
+      (typeof body.summary === "string" && body.summary.trim()) ||
+      body.filename.replace(/\.[^.]+$/, "").trim() ||
+      body.filename;
     const buffer = Buffer.from(body.contentBase64, "base64");
     const thumbBuffer = body.thumbBase64 ? Buffer.from(body.thumbBase64, "base64") : undefined;
     const asset = store.saveAssetFromBuffer({
@@ -840,8 +923,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       mimeType: body.mimeType,
       buffer,
       thumbBuffer,
-      summary: body.summary,
+      summary: summaryText,
       tags: body.tags,
+      category: typeof body.category === "string" ? body.category : undefined,
       linkedMemoryIds: body.linkedMemoryIds
     });
     return sendJson(res, 200, {
@@ -915,7 +999,12 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   const assetUpdateMatch = pathname.match(/^\/api\/assets\/([^/]+)\/update$/);
   if (method === "POST" && assetUpdateMatch) {
     const id = decodePathSegment(assetUpdateMatch[1], "asset id");
-    const body = await readJsonBody<{ summary?: string; tags?: string[]; linkedMemoryIds?: string[] }>(req);
+    const body = await readJsonBody<{
+      summary?: string;
+      tags?: string[];
+      category?: string;
+      linkedMemoryIds?: string[];
+    }>(req);
     const asset = store.updateAsset(id, body);
     return sendJson(res, 200, {
       ok: true,

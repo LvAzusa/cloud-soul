@@ -8,12 +8,14 @@ import type {
   ContextInjectMode,
   DevicePersonaSetting,
   DeviceTonePreset,
+  GalleryCategory,
   LocalConfig,
   MemoryItem,
   MemoryLayer,
   MemorySource,
   PersonaAutoMemoryConfig,
   PersonaCard,
+  PersonaGalleryConfig,
   PersonaRelationship,
   SessionHandoff,
   SyncState,
@@ -37,10 +39,127 @@ import {
   isValidPersonaId,
   normalizeWorkspacePath,
   personaEventsDir,
+  personaGalleryConfigPath,
   personaHandoffPath,
   thumbLocalPath,
   type VaultPaths
 } from "./paths.js";
+
+export const DEFAULT_STICKER_MOODS = [
+  "开心",
+  "傲娇",
+  "贴贴",
+  "晚安",
+  "吃醋",
+  "害羞",
+  "生气",
+  "委屈"
+] as const;
+
+const BUILTIN_GALLERY_CATS = new Set(["all", "wardrobe", "stickers"]);
+const SAFE_CATEGORY_ID_RE = /^[a-zA-Z0-9._-]+$/;
+const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
+
+export function cleanAssetCategory(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "all") return undefined;
+  if (trimmed === "wardrobe" || trimmed === "stickers") return trimmed;
+  if (SAFE_CATEGORY_ID_RE.test(trimmed) && !trimmed.includes("..") && trimmed.length <= 80) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function cleanGalleryStrings(values: unknown, maxItems = 40, maxLen = 24): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const val = raw.trim().replace(/^#+/, "").trim().slice(0, maxLen);
+    if (val && !out.includes(val)) out.push(val);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function createDefaultGalleryConfig(personaId: string): PersonaGalleryConfig {
+  return {
+    schemaVersion: 1,
+    personaId,
+    categories: [],
+    stickerMoods: [...DEFAULT_STICKER_MOODS],
+    updatedAt: "",
+    updatedByDevice: ""
+  };
+}
+
+function normalizeGalleryCategories(raw: unknown, nowIso: string): GalleryCategory[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GalleryCategory[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name.trim().slice(0, 32) : "";
+    if (!name) continue;
+    const lowerName = name.toLowerCase();
+    if (seenNames.has(lowerName)) continue;
+
+    let id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (
+      !id ||
+      BUILTIN_GALLERY_CATS.has(id.toLowerCase()) ||
+      !SAFE_CATEGORY_ID_RE.test(id) ||
+      id.includes("..") ||
+      id.length > 80
+    ) {
+      id = `cat-${createUlid().toLowerCase()}`;
+    }
+    if (seenIds.has(id)) continue;
+
+    const icon = typeof rec.icon === "string" ? rec.icon.trim().slice(0, 24) : "";
+    const description =
+      typeof rec.description === "string" ? rec.description.trim().slice(0, 120) : "";
+    const createdAt =
+      typeof rec.createdAt === "string" && rec.createdAt.trim() ? rec.createdAt.trim() : nowIso;
+    const updatedAt =
+      typeof rec.updatedAt === "string" && rec.updatedAt.trim() ? rec.updatedAt.trim() : nowIso;
+
+    seenIds.add(id);
+    seenNames.add(lowerName);
+    out.push({
+      id,
+      name,
+      ...(icon ? { icon } : {}),
+      ...(description ? { description } : {}),
+      createdAt,
+      updatedAt
+    });
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+function normalizeGalleryConfig(personaId: string, raw: unknown): PersonaGalleryConfig {
+  const fallback = createDefaultGalleryConfig(personaId);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+  const rec = raw as Record<string, unknown>;
+  const nowIso = new Date().toISOString();
+  const categories = normalizeGalleryCategories(rec.categories, nowIso);
+  const moods = Array.isArray(rec.stickerMoods)
+    ? cleanGalleryStrings(rec.stickerMoods, 40, 24)
+    : [...DEFAULT_STICKER_MOODS];
+  return {
+    schemaVersion: 1,
+    personaId,
+    categories,
+    stickerMoods: moods.length > 0 ? moods : [...DEFAULT_STICKER_MOODS],
+    updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+    updatedByDevice: typeof rec.updatedByDevice === "string" ? rec.updatedByDevice : ""
+  };
+}
 
 function readJsonIfExists<T>(filePath: string): T | null {
   if (!fs.existsSync(filePath)) return null;
@@ -834,7 +953,13 @@ export class VaultStore {
         break;
       }
       case "asset.register": {
-        const record = ev.payload as AssetRecord;
+        const raw = ev.payload as AssetRecord;
+        const cleanedCat = cleanAssetCategory(raw.category);
+        const { category: _rawCat, ...rest } = raw;
+        const record: AssetRecord = {
+          ...rest,
+          ...(cleanedCat ? { category: cleanedCat } : {})
+        };
         this.assetsMap.set(record.id, record);
         if (updateIndex) this.index.upsertAsset(record);
         break;
@@ -843,12 +968,18 @@ export class VaultStore {
         const patch = ev.payload as Partial<AssetRecord> & { id: string };
         const existing = this.assetsMap.get(patch.id);
         if (existing) {
+          const { category: rawCat, ...safePatch } = patch;
           const next: AssetRecord = {
             ...existing,
-            ...patch,
+            ...safePatch,
             updatedAt: ev.ts,
             deviceId: ev.deviceId
           };
+          if (rawCat !== undefined) {
+            const cleaned = cleanAssetCategory(rawCat);
+            if (cleaned) next.category = cleaned;
+            else delete next.category;
+          }
           this.assetsMap.set(patch.id, next);
           if (updateIndex) this.index.upsertAsset(next);
         }
@@ -1055,6 +1186,7 @@ export class VaultStore {
     mimeType?: string;
     summary: string;
     tags?: string[];
+    category?: string;
     linkedMemoryIds?: string[];
     thumbBuffer?: Buffer;
   }): AssetRecord {
@@ -1069,6 +1201,16 @@ export class VaultStore {
     }
 
     const now = new Date().toISOString();
+    const cleanedCategory = cleanAssetCategory(input.category);
+    const cleanedTags = Array.from(
+      new Set((input.tags ?? []).map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))
+    );
+    if (
+      cleanedCategory === "stickers" &&
+      !cleanedTags.some((t) => STICKER_TAG_RE.test(t))
+    ) {
+      cleanedTags.unshift("sticker");
+    }
     const record: AssetRecord = {
       id: `ast-${createUlid().toLowerCase()}`,
       personaId: input.personaId,
@@ -1077,7 +1219,8 @@ export class VaultStore {
       mimeType: input.mimeType || guessMimeType(input.filename),
       size: input.buffer.byteLength,
       summary: input.summary.trim(),
-      tags: input.tags ?? [],
+      tags: cleanedTags.slice(0, 16),
+      ...(cleanedCategory ? { category: cleanedCategory } : {}),
       linkedMemoryIds: input.linkedMemoryIds ?? [],
       createdAt: now,
       updatedAt: now,
@@ -1094,6 +1237,7 @@ export class VaultStore {
     filePath: string;
     summary: string;
     tags?: string[];
+    category?: string;
     linkedMemoryIds?: string[];
     filename?: string;
   }): AssetRecord {
@@ -1108,16 +1252,102 @@ export class VaultStore {
       buffer,
       summary: input.summary,
       tags: input.tags,
+      category: input.category,
       linkedMemoryIds: input.linkedMemoryIds
     });
   }
 
-  updateAsset(id: string, patch: { summary?: string; tags?: string[]; linkedMemoryIds?: string[] }): AssetRecord {
+  updateAsset(
+    id: string,
+    patch: { summary?: string; tags?: string[]; category?: string; linkedMemoryIds?: string[] }
+  ): AssetRecord {
     this.ensureFreshProjection();
     const existing = this.assetsMap.get(id);
     if (!existing) throw new Error(`Asset "${id}" not found.`);
-    this.appendEvent(existing.personaId, "asset.update", { id, ...patch });
+    const cleanPatch: Partial<AssetRecord> & { id: string } = { id };
+    if (patch.summary !== undefined) cleanPatch.summary = patch.summary.trim();
+    if (patch.tags !== undefined) {
+      cleanPatch.tags = Array.from(
+        new Set(patch.tags.map((t) => t.trim().replace(/^#+/, "")).filter(Boolean))
+      ).slice(0, 16);
+    }
+    if (patch.category !== undefined) {
+      const trimmed = patch.category.trim();
+      if (!trimmed || trimmed === "all") {
+        cleanPatch.category = "";
+      } else {
+        const cleaned = cleanAssetCategory(trimmed);
+        if (!cleaned) throw new Error(`Invalid asset category: ${patch.category}`);
+        cleanPatch.category = cleaned;
+      }
+      if (cleanPatch.category === "stickers") {
+        const baseTags = cleanPatch.tags !== undefined ? [...cleanPatch.tags] : [...existing.tags];
+        if (!baseTags.some((t) => STICKER_TAG_RE.test(t))) {
+          baseTags.unshift("sticker");
+        }
+        cleanPatch.tags = baseTags.slice(0, 16);
+      }
+    }
+    if (patch.linkedMemoryIds !== undefined) cleanPatch.linkedMemoryIds = patch.linkedMemoryIds;
+    this.appendEvent(existing.personaId, "asset.update", cleanPatch);
     return this.assetsMap.get(id)!;
+  }
+
+  // ---- Gallery Categories & Sticker Moods ----
+
+  hasLocalGalleryConfig(personaId: string): boolean {
+    if (!isValidPersonaId(personaId)) return false;
+    return fs.existsSync(personaGalleryConfigPath(this.paths, personaId));
+  }
+
+  getGalleryConfig(personaId: string): PersonaGalleryConfig {
+    if (!isValidPersonaId(personaId)) return createDefaultGalleryConfig(personaId || "default");
+    const raw = readJsonIfExists<unknown>(personaGalleryConfigPath(this.paths, personaId));
+    return raw ? normalizeGalleryConfig(personaId, raw) : createDefaultGalleryConfig(personaId);
+  }
+
+  saveGalleryConfig(
+    personaId: string,
+    patch: { categories?: unknown; stickerMoods?: unknown }
+  ): PersonaGalleryConfig {
+    assertValidPersonaId(personaId);
+    const cfg = this.getConfig();
+    const current = this.getGalleryConfig(personaId);
+    const prevMs = Date.parse(current.updatedAt || "");
+    const nowMs = Date.now();
+    const nowIso = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs
+    ).toISOString();
+
+    const nextCategories =
+      patch.categories !== undefined
+        ? normalizeGalleryCategories(patch.categories, nowIso).map((cat) => {
+            const prev = current.categories.find((c) => c.id === cat.id);
+            return prev ? { ...cat, createdAt: prev.createdAt, updatedAt: nowIso } : { ...cat, updatedAt: nowIso };
+          })
+        : current.categories;
+
+    const nextMoods =
+      patch.stickerMoods !== undefined
+        ? cleanGalleryStrings(patch.stickerMoods, 40, 24)
+        : current.stickerMoods;
+
+    const next: PersonaGalleryConfig = {
+      schemaVersion: 1,
+      personaId,
+      categories: nextCategories,
+      stickerMoods: nextMoods.length > 0 ? nextMoods : [...DEFAULT_STICKER_MOODS],
+      updatedAt: nowIso,
+      updatedByDevice: cfg.deviceId
+    };
+    writeJsonAtomic(personaGalleryConfigPath(this.paths, personaId), next);
+    return next;
+  }
+
+  writeRemoteGalleryConfigRaw(config: PersonaGalleryConfig): void {
+    assertValidPersonaId(config.personaId);
+    const normalized = normalizeGalleryConfig(config.personaId, config);
+    writeJsonAtomic(personaGalleryConfigPath(this.paths, config.personaId), normalized);
   }
 
   archiveAsset(id: string, archived = true): AssetRecord {

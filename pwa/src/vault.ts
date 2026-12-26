@@ -63,6 +63,8 @@ export interface AssetRecord {
   size: number;
   summary: string;
   tags: string[];
+  /** Optional top-level gallery category: "wardrobe", "stickers", or a custom category ID ("cat-..."). */
+  category?: string;
   linkedMemoryIds: string[];
   createdAt: string;
   updatedAt: string;
@@ -449,10 +451,13 @@ function normalizeMemoryItem(item: MemoryItem): MemoryItem {
 
 function normalizeAssetRecord(record: AssetRecord): AssetRecord | null {
   if (!isValidSha256(record.sha256)) return null;
+  const category = cleanAssetCategory(record.category);
+  const { category: _rawCategory, ...rest } = record;
   return {
-    ...record,
+    ...rest,
     sha256: record.sha256.toLowerCase(),
     tags: Array.isArray(record.tags) ? record.tags.filter((t) => typeof t === "string") : [],
+    ...(category ? { category } : {}),
     linkedMemoryIds: Array.isArray(record.linkedMemoryIds)
       ? record.linkedMemoryIds.filter((id) => typeof id === "string")
       : [],
@@ -537,13 +542,19 @@ export async function loadPersonaVault(
         if (!patch.id) break;
         const existing = assetsMap.get(patch.id);
         if (existing) {
-          const { archived: _ignoredArchived, ...safePatch } = patch;
-          assetsMap.set(patch.id, {
+          const { archived: _ignoredArchived, category: rawCategory, ...safePatch } = patch;
+          const next: AssetRecord = {
             ...existing,
             ...safePatch,
             updatedAt: ev.ts,
             deviceId: ev.deviceId
-          });
+          };
+          if (rawCategory !== undefined) {
+            const cleaned = cleanAssetCategory(rawCategory);
+            if (cleaned) next.category = cleaned;
+            else delete next.category;
+          }
+          assetsMap.set(patch.id, next);
         }
         break;
       }
@@ -827,6 +838,7 @@ export interface UploadAssetInput {
   bytes: Uint8Array;
   summary: string;
   tags: string[];
+  category?: string;
   thumbBytes?: Uint8Array | null;
 }
 
@@ -905,6 +917,14 @@ export async function uploadAsset(
 
   const now = new Date();
   const nowIso = now.toISOString();
+  const cleanedCategory = cleanAssetCategory(input.category);
+  const cleanedTags = cleanStringList(input.tags, 16);
+  if (
+    cleanedCategory === "stickers" &&
+    !cleanedTags.some((t) => /^(?:sticker|表情包|贴纸)$/i.test(t))
+  ) {
+    cleanedTags.unshift("sticker");
+  }
   const record: AssetRecord = {
     id: `ast-${createUlid(now.getTime() + 1).toLowerCase()}`,
     personaId: input.personaId,
@@ -913,7 +933,8 @@ export async function uploadAsset(
     mimeType: canonicalMimeType,
     size: input.bytes.byteLength,
     summary: input.summary.trim().slice(0, 2000),
-    tags: cleanStringList(input.tags, 16),
+    tags: cleanedTags.slice(0, 16),
+    ...(cleanedCategory ? { category: cleanedCategory } : {}),
     linkedMemoryIds: [],
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -937,6 +958,8 @@ export interface UpdateAssetInput {
   assetId: string;
   summary?: string;
   tags?: string[];
+  /** Pass "" to clear custom category back to default, or "wardrobe" / "stickers" / custom ID. */
+  category?: string;
   linkedMemoryIds?: string[];
 }
 
@@ -960,6 +983,23 @@ export async function updateAsset(
   const patch: Partial<AssetRecord> & { id: string } = { id: existing.id };
   if (input.summary !== undefined) patch.summary = input.summary.trim().slice(0, 2000);
   if (input.tags !== undefined) patch.tags = cleanStringList(input.tags, 16);
+  if (input.category !== undefined) {
+    const trimmed = input.category.trim();
+    if (!trimmed || trimmed === "all") {
+      patch.category = "";
+    } else {
+      const cleaned = cleanAssetCategory(trimmed);
+      if (!cleaned) throw new VaultError("无效的资源分类 ID", 400);
+      patch.category = cleaned;
+    }
+    if (patch.category === "stickers") {
+      const baseTags = patch.tags !== undefined ? [...patch.tags] : [...existing.tags];
+      if (!baseTags.some((t) => /^(?:sticker|表情包|贴纸)$/i.test(t))) {
+        baseTags.unshift("sticker");
+      }
+      patch.tags = cleanStringList(baseTags, 16);
+    }
+  }
   if (input.linkedMemoryIds !== undefined) {
     patch.linkedMemoryIds = cleanStringList(input.linkedMemoryIds, 100, 200);
   }
@@ -974,12 +1014,17 @@ export async function updateAsset(
     payload: patch
   });
 
+  const { category: patchCategory, ...otherPatch } = patch;
   const asset: AssetRecord = {
     ...existing,
-    ...patch,
+    ...otherPatch,
     updatedAt: event.ts,
     deviceId: input.deviceId
   };
+  if (patchCategory !== undefined) {
+    if (patchCategory) asset.category = patchCategory;
+    else delete asset.category;
+  }
   return { asset, eventKey };
 }
 
@@ -2394,4 +2439,201 @@ export async function saveDailyStatus(
     { httpMetadata: { contentType: "application/json; charset=utf-8" } }
   );
   return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// Gallery Categories & Sticker Moods (<prefix>/personas/<personaId>/gallery-categories.json)
+// ---------------------------------------------------------------------------
+
+export const BUILTIN_GALLERY_CATEGORY_IDS = ["all", "wardrobe", "stickers"] as const;
+const BUILTIN_GALLERY_CATEGORY_SET = new Set<string>(BUILTIN_GALLERY_CATEGORY_IDS);
+export const MAX_CUSTOM_GALLERY_CATEGORIES = 30;
+export const MAX_STICKER_MOODS = 40;
+export const DEFAULT_STICKER_MOODS = [
+  "开心",
+  "傲娇",
+  "贴贴",
+  "晚安",
+  "吃醋",
+  "害羞",
+  "生气",
+  "委屈"
+] as const;
+
+export interface GalleryCategory {
+  id: string;
+  name: string;
+  icon?: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PersonaGalleryConfig {
+  schemaVersion: 1;
+  personaId: string;
+  categories: GalleryCategory[];
+  stickerMoods: string[];
+  updatedAt: string;
+  updatedByDevice: string;
+}
+
+export interface SaveGalleryConfigInput {
+  personaId: string;
+  deviceId: string;
+  categories?: unknown;
+  stickerMoods?: unknown;
+}
+
+export function cleanAssetCategory(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "all") return undefined;
+  if (trimmed === "wardrobe" || trimmed === "stickers") return trimmed;
+  if (isValidId(trimmed) && trimmed.length <= 80) return trimmed;
+  return undefined;
+}
+
+function galleryConfigKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), "personas", personaId, "gallery-categories.json");
+}
+
+function createDefaultGalleryConfig(personaId: string): PersonaGalleryConfig {
+  return {
+    schemaVersion: 1,
+    personaId,
+    categories: [],
+    stickerMoods: [...DEFAULT_STICKER_MOODS],
+    updatedAt: "",
+    updatedByDevice: ""
+  };
+}
+
+function normalizeGalleryCategories(raw: unknown, nowIso: string): GalleryCategory[] {
+  if (!Array.isArray(raw)) return [];
+  const out: GalleryCategory[] = [];
+  const seenIds = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 32) : "";
+    if (!name) continue;
+    const lowerName = name.toLowerCase();
+    if (seenNames.has(lowerName)) continue;
+
+    let id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || BUILTIN_GALLERY_CATEGORY_SET.has(id.toLowerCase()) || !isValidId(id) || id.length > 80) {
+      id = `cat-${createUlid().toLowerCase()}`;
+    }
+    if (seenIds.has(id)) continue;
+
+    const icon = typeof item.icon === "string" ? item.icon.trim().slice(0, 12) : "";
+    const description =
+      typeof item.description === "string" ? item.description.trim().slice(0, 120) : "";
+    const createdAt =
+      typeof item.createdAt === "string" && item.createdAt.trim() ? item.createdAt.trim() : nowIso;
+    const updatedAt =
+      typeof item.updatedAt === "string" && item.updatedAt.trim() ? item.updatedAt.trim() : nowIso;
+
+    seenIds.add(id);
+    seenNames.add(lowerName);
+    out.push({
+      id,
+      name,
+      ...(icon ? { icon } : {}),
+      ...(description ? { description } : {}),
+      createdAt,
+      updatedAt
+    });
+    if (out.length >= MAX_CUSTOM_GALLERY_CATEGORIES) break;
+  }
+  return out;
+}
+
+function normalizeGalleryConfig(personaId: string, raw: unknown): PersonaGalleryConfig {
+  const fallback = createDefaultGalleryConfig(personaId);
+  if (!isRecord(raw)) return fallback;
+  const nowIso = new Date().toISOString();
+  const categories = normalizeGalleryCategories(raw.categories, nowIso);
+  const rawMoods = Array.isArray(raw.stickerMoods)
+    ? cleanStringList(raw.stickerMoods, MAX_STICKER_MOODS, 24)
+    : [...DEFAULT_STICKER_MOODS];
+  return {
+    schemaVersion: 1,
+    personaId,
+    categories,
+    stickerMoods: rawMoods.length > 0 ? rawMoods : [...DEFAULT_STICKER_MOODS],
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+    updatedByDevice: typeof raw.updatedByDevice === "string" ? raw.updatedByDevice : ""
+  };
+}
+
+export async function readGalleryConfig(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<PersonaGalleryConfig> {
+  if (!isValidId(personaId)) return createDefaultGalleryConfig(personaId || "default");
+  const obj = await bucket.get(galleryConfigKey(rawPrefix, personaId));
+  if (!obj) return createDefaultGalleryConfig(personaId);
+  try {
+    return normalizeGalleryConfig(personaId, await obj.json());
+  } catch {
+    return createDefaultGalleryConfig(personaId);
+  }
+}
+
+export async function saveGalleryConfig(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: SaveGalleryConfigInput
+): Promise<PersonaGalleryConfig> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, input.personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const key = galleryConfigKey(rawPrefix, input.personaId);
+  return casWriteObject(
+    bucket,
+    key,
+    (currentText) => {
+      const nowIso = new Date().toISOString();
+      let current = createDefaultGalleryConfig(input.personaId);
+      if (currentText) {
+        try {
+          current = normalizeGalleryConfig(input.personaId, JSON.parse(currentText));
+        } catch {
+          current = createDefaultGalleryConfig(input.personaId);
+        }
+      }
+
+      const nextCategories =
+        input.categories !== undefined
+          ? normalizeGalleryCategories(input.categories, nowIso).map((cat) => {
+              const prev = current.categories.find((c) => c.id === cat.id);
+              return prev ? { ...cat, createdAt: prev.createdAt, updatedAt: nowIso } : { ...cat, updatedAt: nowIso };
+            })
+          : current.categories;
+
+      const nextMoods =
+        input.stickerMoods !== undefined
+          ? cleanStringList(input.stickerMoods, MAX_STICKER_MOODS, 24)
+          : current.stickerMoods;
+
+      const next: PersonaGalleryConfig = {
+        schemaVersion: 1,
+        personaId: input.personaId,
+        categories: nextCategories,
+        stickerMoods: nextMoods.length > 0 ? nextMoods : [...DEFAULT_STICKER_MOODS],
+        updatedAt: nowIso,
+        updatedByDevice: input.deviceId
+      };
+      return {
+        body: JSON.stringify(next, null, 2) + "\n",
+        result: next
+      };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  );
 }

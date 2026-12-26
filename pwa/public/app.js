@@ -37,6 +37,8 @@ const APPROVAL_STATUS = {
 const MAX_CHAT_ATTACHMENTS = 4;
 const RECENT_IMAGE_USER_TURNS = 3;
 const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
+const DEFAULT_STICKER_MOODS = ["开心", "傲娇", "贴贴", "晚安", "吃醋", "害羞", "生气", "委屈"];
+const CLASSIFY_BATCH_SIZE = 6;
 const DAILY_SLOT_ORDER = ["morning", "afternoon", "evening", "night"];
 const DAILY_SLOT_LABELS = {
   morning: "上午",
@@ -90,10 +92,26 @@ const state = {
 
   // Gallery
   galleryView: "grid",
+  galleryCategory: "all", // "all" | "wardrobe" | "stickers" | custom category id
+  galleryShelfExpanded: storageGet("cs_gallery_shelf_expanded") !== "false",
+  stickerMoodFilter: "全部情绪",
+  stickerTrayMood: "全部",
   galleryQuery: "",
   galleryTag: "全部",
   galleryShowArchived: false,
   uploadDraft: { file: null, previewUrl: "", thumbBlob: null },
+  batchUpload: {
+    kind: "upload", // "upload" | "retag"
+    mode: "stickers", // "stickers" | "auto" | "wardrobe" | custom id
+    items: [], // { clientId, file?, assetId?, filename, previewUrl, classifyDataUrl, selected, category, moods, tags, summary, status }
+    classifying: false,
+    committing: false,
+    statusText: "",
+    warning: ""
+  },
+  quickMoodAssetId: null,
+  quickMoodSelection: new Set(),
+  editingCategoryId: null,
 
   // Chat
   sessions: [],
@@ -1281,7 +1299,85 @@ function findAsset(id) {
 
 function isStickerAssetClient(asset) {
   if (!asset || asset.archived) return false;
+  if (asset.category === "stickers") return true;
   return Array.isArray(asset.tags) && asset.tags.some((t) => STICKER_TAG_RE.test(String(t || "").trim()));
+}
+
+function getGalleryConfig() {
+  const raw = state.vault?.galleryConfig;
+  const categories = Array.isArray(raw?.categories) ? raw.categories : [];
+  const stickerMoods =
+    Array.isArray(raw?.stickerMoods) && raw.stickerMoods.length > 0
+      ? raw.stickerMoods
+      : [...DEFAULT_STICKER_MOODS];
+  return { categories, stickerMoods };
+}
+
+function resolveAssetCategory(asset) {
+  if (!asset) return "wardrobe";
+  if (
+    asset.category === "stickers" ||
+    (Array.isArray(asset.tags) && asset.tags.some((t) => STICKER_TAG_RE.test(String(t || "").trim())))
+  ) {
+    return "stickers";
+  }
+  const { categories } = getGalleryConfig();
+  if (asset.category && categories.some((c) => c.id === asset.category)) {
+    return asset.category;
+  }
+  return "wardrobe";
+}
+
+function getAssetMoodTags(asset) {
+  if (!asset || !Array.isArray(asset.tags)) return [];
+  return asset.tags
+    .map((t) => String(t || "").trim())
+    .filter((t) => t && !STICKER_TAG_RE.test(t));
+}
+
+const CATEGORY_ICON_IDS = new Set([
+  "folder",
+  "camera",
+  "palette",
+  "sparkles",
+  "heart",
+  "moon",
+  "star",
+  "image",
+  "tag",
+  "bookmark",
+  "hanger",
+  "smile",
+  "grid"
+]);
+
+const LEGACY_EMOJI_TO_ICON = {
+  "📷": "camera",
+  "🎨": "palette",
+  "✨": "sparkles",
+  "🎀": "heart",
+  "🌙": "moon",
+  "💌": "bookmark",
+  "🐾": "smile",
+  "👗": "hanger",
+  "🗂️": "folder",
+  "🗂": "folder"
+};
+
+function normalizeCategoryIcon(raw, fallback = "folder") {
+  const key = String(raw || "").trim();
+  if (CATEGORY_ICON_IDS.has(key)) return key;
+  if (LEGACY_EMOJI_TO_ICON[key]) return LEGACY_EMOJI_TO_ICON[key];
+  return fallback;
+}
+
+function getCategoryMeta(categoryId) {
+  if (categoryId === "all") return { id: "all", name: "全部", icon: "grid", builtin: true };
+  if (categoryId === "wardrobe") return { id: "wardrobe", name: "衣橱立绘", icon: "hanger", builtin: true };
+  if (categoryId === "stickers") return { id: "stickers", name: "表情包", icon: "smile", builtin: true };
+  const found = getGalleryConfig().categories.find((c) => c.id === categoryId);
+  if (found) return { ...found, icon: normalizeCategoryIcon(found.icon, "folder"), builtin: false };
+  return { id: "wardrobe", name: "衣橱立绘", icon: "hanger", builtin: true };
 }
 
 function getStickerAssets() {
@@ -1572,15 +1668,46 @@ function renderDailyStatusCard() {
 
 function renderStickerTray() {
   const grid = document.getElementById("stickerTrayGrid");
+  const moodsEl = document.getElementById("stickerTrayMoods");
   if (!grid) return;
   const stickers = getStickerAssets();
+  if (moodsEl) {
+    if (stickers.length === 0) {
+      moodsEl.hidden = true;
+      moodsEl.innerHTML = "";
+    } else {
+      const moodCounts = new Map();
+      for (const s of stickers) {
+        for (const mood of getAssetMoodTags(s)) {
+          moodCounts.set(mood, (moodCounts.get(mood) || 0) + 1);
+        }
+      }
+      const moodList = ["全部", ...Array.from(moodCounts.entries()).sort((a, b) => b[1] - a[1]).map(([m]) => m)];
+      if (!moodList.includes(state.stickerTrayMood)) state.stickerTrayMood = "全部";
+      moodsEl.hidden = moodList.length <= 1;
+      moodsEl.innerHTML = moodList
+        .map(
+          (m) =>
+            `<button type="button" class="chip chip-xs ${m === state.stickerTrayMood ? "active" : ""}" data-tray-mood="${escapeHtml(m)}">${escapeHtml(m)}</button>`
+        )
+        .join("");
+    }
+  }
   if (stickers.length === 0) {
     grid.innerHTML = `<div class="sticker-tray-empty">
-      <p>还没有表情包贴纸。上传图片时勾选「存为表情包」，就能在这里一键发送，TA 也会在合适语境里发给你哦~</p>
+      <p>还没有表情包贴纸。点右上角「+ 批量导入」一次上传整套表情包并自动分类情绪，就能在这里一键发送啦~</p>
     </div>`;
     return;
   }
-  grid.innerHTML = stickers
+  const filtered =
+    state.stickerTrayMood === "全部"
+      ? stickers
+      : stickers.filter((a) => getAssetMoodTags(a).includes(state.stickerTrayMood));
+  if (filtered.length === 0) {
+    grid.innerHTML = `<div class="sticker-tray-empty"><p>「${escapeHtml(state.stickerTrayMood)}」下暂时没有表情包。</p></div>`;
+    return;
+  }
+  grid.innerHTML = filtered
     .map(
       (a) => `<button type="button" class="sticker-tile" data-send-sticker="${escapeHtml(a.id)}" title="${escapeHtml(getStickerLabel(a))}">
         <img src="${escapeHtml(thumbUrl(a))}" alt="${escapeHtml(getStickerLabel(a))}" loading="lazy" />
@@ -1828,6 +1955,35 @@ function messageStickersHtml(msg) {
   return items ? `<div class="msg-stickers">${items}</div>` : "";
 }
 
+function extractLegacyInlineStickers(msg) {
+  const raw = typeof msg?.content === "string" ? msg.content : "";
+  const existingStickers = Array.isArray(msg?.stickers) ? [...msg.stickers] : [];
+  if (!raw || (!raw.includes("<") && !raw.includes("[sticker:"))) {
+    return { text: raw, stickers: existingStickers };
+  }
+  const seen = new Set(existingStickers.map((s) => s.assetId));
+  const cleaned = raw.replace(
+    /(?:<sticker:\s*([a-zA-Z0-9._-]+)\s*>|\[sticker:\s*([a-zA-Z0-9._-]+)\s*\]|<(ast-[a-zA-Z0-9._-]+)>)/gi,
+    (match, id1, id2, id3) => {
+      const id = (id1 || id2 || id3 || "").trim();
+      const asset = id ? findAsset(id) : null;
+      if (asset && isStickerAssetClient(asset)) {
+        if (!seen.has(asset.id) && existingStickers.length < 2) {
+          seen.add(asset.id);
+          existingStickers.push({
+            assetId: asset.id,
+            sha256: asset.sha256,
+            label: getStickerLabel(asset)
+          });
+        }
+        return "";
+      }
+      return match;
+    }
+  );
+  return { text: cleaned.trim(), stickers: existingStickers };
+}
+
 function messageHtml(msg) {
   if (msg.role === "user") {
     const images = (msg.images || []).map(messageImageHtml).join("");
@@ -1852,9 +2008,12 @@ function messageHtml(msg) {
 
   const isStreaming = state.streaming && state.streaming.sessionId === state.activeSessionId &&
     state.streaming.messageId === msg.id;
+  const resolvedMsg = isStreaming
+    ? { text: msg.content || "", stickers: Array.isArray(msg.stickers) ? msg.stickers : [] }
+    : extractLegacyInlineStickers(msg);
   const body =
-    msg.content && msg.content.length > 0
-      ? renderMarkdown(msg.content)
+    resolvedMsg.text && resolvedMsg.text.length > 0
+      ? renderMarkdown(resolvedMsg.text)
       : isStreaming
         ? `<span class="thinking-dots">思考中…</span>`
         : "";
@@ -1874,7 +2033,7 @@ function messageHtml(msg) {
     : "";
   const errorHtml =
     msg.error && !msg.partial ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : "";
-  const stickersHtml = messageStickersHtml(msg);
+  const stickersHtml = messageStickersHtml({ ...msg, stickers: resolvedMsg.stickers });
   return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
     ${reasoningHtml}
     ${
@@ -3516,8 +3675,40 @@ async function requestArchiveMemory(id) {
 }
 
 // ---------------------------------------------------------------------------
-// Gallery
+// Gallery (A+B Hybrid Categories, Sticker Studio & Batch AI Auto-Classify)
 // ---------------------------------------------------------------------------
+
+function populateCategorySelect(selectEl, selectedId = "wardrobe", opts = {}) {
+  if (!selectEl) return;
+  const { categories } = getGalleryConfig();
+  const options = [];
+  if (opts.includeAuto) {
+    options.push({ value: "stickers", label: "表情包（AI 自动标注情绪词）" });
+    options.push({ value: "auto", label: "AI 自动判断大类（混传推荐）" });
+    options.push({ value: "wardrobe", label: "衣橱立绘" });
+  } else {
+    options.push({ value: "wardrobe", label: "衣橱立绘" });
+    options.push({ value: "stickers", label: "表情包" });
+  }
+  for (const cat of categories) {
+    options.push({ value: cat.id, label: cat.name });
+  }
+  selectEl.innerHTML = options
+    .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+    .join("");
+  const validValues = new Set(options.map((o) => o.value));
+  selectEl.value = validValues.has(selectedId) ? selectedId : options[0].value;
+}
+
+function assetCategoryBadgeHtml(asset) {
+  const catId = resolveAssetCategory(asset);
+  if (catId === "stickers") return `<span class="thumb-flag sticker-flag">表情包</span>`;
+  if (catId !== "wardrobe") {
+    const meta = getCategoryMeta(catId);
+    return `<span class="thumb-flag custom-cat-flag">${svgIcon(meta.icon)}<span>${escapeHtml(meta.name)}</span></span>`;
+  }
+  return "";
+}
 
 function assetCardHtml(asset) {
   const pending =
@@ -3525,8 +3716,9 @@ function assetCardHtml(asset) {
     hasPendingApproval("asset.set_avatar", asset.id);
   const isWearing = state.vault?.outfit?.outfitAssetId === asset.id;
   const isSticker = isStickerAssetClient(asset);
+  const displayTags = (asset.tags || []).filter((t) => !(isSticker && STICKER_TAG_RE.test(t)));
   const tagLine =
-    (asset.tags || [])
+    displayTags
       .slice(0, 3)
       .map((tag) => `#${tag}`)
       .join(" · ") ||
@@ -3538,9 +3730,7 @@ function assetCardHtml(asset) {
       ? `<span class="thumb-flag">待桌面确认</span>`
       : asset.archived
         ? `<span class="thumb-flag archived">已归档</span>`
-        : isSticker
-          ? `<span class="thumb-flag sticker-flag">表情包</span>`
-          : "";
+        : assetCategoryBadgeHtml(asset);
   return `<button class="asset-card ${isWearing ? "is-wearing" : ""}" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-thumb-wrap">
       <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
@@ -3553,18 +3743,40 @@ function assetCardHtml(asset) {
   </button>`;
 }
 
+function stickerWallCardHtml(asset) {
+  const moods = getAssetMoodTags(asset);
+  const label = moods.length > 0 ? moods.slice(0, 2).join(" · ") : truncate(asset.summary || asset.filename.replace(/\.[^.]+$/, ""), 14);
+  return `<div class="sticker-wall-card" data-asset-id="${escapeHtml(asset.id)}" role="button" tabindex="0">
+    <div class="asset-thumb-wrap sticker-wall-thumb">
+      <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(label)}" loading="lazy" decoding="async" />
+      ${asset.archived ? `<span class="thumb-flag archived">已归档</span>` : ""}
+      ${!asset.archived ? `<button type="button" class="sticker-quick-edit-btn" data-quick-mood-asset="${escapeHtml(asset.id)}" title="调整情绪词" aria-label="调整情绪词">${svgIcon("edit")}</button>` : ""}
+    </div>
+    <div class="sticker-wall-caption">
+      <span class="sticker-wall-label">${escapeHtml(label || "未标注情绪")}</span>
+    </div>
+  </div>`;
+}
+
 function assetRowHtml(asset) {
   const pending =
     hasPendingApproval("asset.archive", asset.id) ||
     hasPendingApproval("asset.set_avatar", asset.id);
   const isWearing = state.vault?.outfit?.outfitAssetId === asset.id;
-  const isSticker = isStickerAssetClient(asset);
+  const catId = resolveAssetCategory(asset);
+  const catMeta = getCategoryMeta(catId);
+  const catBadge =
+    catId === "stickers"
+      ? `<span class="badge sticker-pill">表情包</span>`
+      : catId !== "wardrobe"
+        ? `<span class="badge custom-cat-pill">${svgIcon(catMeta.icon)}<span>${escapeHtml(catMeta.name)}</span></span>`
+        : "";
   return `<button class="asset-row ${isWearing ? "is-wearing" : ""}" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-row-thumb">
       <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
     </div>
     <div class="asset-row-info">
-      <strong>${escapeHtml(asset.filename)} ${isWearing ? '<span class="badge wearing-pill">当前穿着</span>' : ""} ${isSticker ? '<span class="badge sticker-pill">表情包</span>' : ""} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
+      <strong>${escapeHtml(asset.filename)} ${isWearing ? '<span class="badge wearing-pill">当前穿着</span>' : ""} ${catBadge} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
       <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
       <div class="tag-row">${(asset.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
     </div>
@@ -3578,9 +3790,9 @@ function assetRowHtml(asset) {
 function wireThumbLoading(root) {
   if (!root) return;
   root
-    .querySelectorAll(".asset-thumb-wrap img, .asset-row-thumb img")
+    .querySelectorAll(".asset-thumb-wrap img, .asset-row-thumb img, .shelf-card-thumb img")
     .forEach((img) => {
-      const wrap = img.closest(".asset-thumb-wrap, .asset-row-thumb");
+      const wrap = img.closest(".asset-thumb-wrap, .asset-row-thumb, .shelf-card-thumb");
       if (!wrap) return;
       const loaded = () => wrap.classList.add("is-loaded");
       const failed = () => wrap.classList.add("is-loaded", "is-error");
@@ -3594,13 +3806,28 @@ function wireThumbLoading(root) {
     });
 }
 
+function assetsInCategory(scoped, categoryId) {
+  if (categoryId === "all") return scoped;
+  return scoped.filter((a) => resolveAssetCategory(a) === categoryId);
+}
+
 function visibleGalleryAssets() {
   const allAssets = state.vault?.assets || [];
   const scoped = allAssets.filter((a) => state.galleryShowArchived || !a.archived);
+  const byCategory = assetsInCategory(scoped, state.galleryCategory);
   const q = state.galleryQuery.trim().toLowerCase();
-  let filtered = scoped.filter(
-    (a) => state.galleryTag === "全部" || (a.tags || []).includes(state.galleryTag)
-  );
+
+  let filtered = byCategory;
+  if (state.galleryCategory === "stickers") {
+    if (state.stickerMoodFilter === "__untagged__") {
+      filtered = filtered.filter((a) => getAssetMoodTags(a).length === 0);
+    } else if (state.stickerMoodFilter && state.stickerMoodFilter !== "全部情绪") {
+      filtered = filtered.filter((a) => getAssetMoodTags(a).includes(state.stickerMoodFilter));
+    }
+  } else if (state.galleryTag !== "全部") {
+    filtered = filtered.filter((a) => (a.tags || []).includes(state.galleryTag));
+  }
+
   if (q) {
     filtered = filtered.filter((a) =>
       `${a.filename}\n${a.summary || ""}\n${(a.tags || []).join(" ")}`.toLowerCase().includes(q)
@@ -3609,22 +3836,279 @@ function visibleGalleryAssets() {
   return filtered;
 }
 
+function renderGalleryCategoryBar(scoped) {
+  const bar = document.getElementById("galleryCategoryBar");
+  if (!bar) return;
+  const { categories } = getGalleryConfig();
+  const counts = new Map();
+  counts.set("all", scoped.length);
+  counts.set("wardrobe", 0);
+  counts.set("stickers", 0);
+  for (const cat of categories) counts.set(cat.id, 0);
+  for (const asset of scoped) {
+    const cid = resolveAssetCategory(asset);
+    counts.set(cid, (counts.get(cid) || 0) + 1);
+  }
+
+  const validIds = new Set(["all", "wardrobe", "stickers", ...categories.map((c) => c.id)]);
+  if (!validIds.has(state.galleryCategory)) state.galleryCategory = "all";
+
+  const tabs = [
+    { id: "all", icon: "grid", name: "全部", count: counts.get("all") || 0, custom: false },
+    { id: "wardrobe", icon: "hanger", name: "衣橱立绘", count: counts.get("wardrobe") || 0, custom: false },
+    { id: "stickers", icon: "smile", name: "表情包", count: counts.get("stickers") || 0, custom: false },
+    ...categories.map((c) => ({
+      id: c.id,
+      icon: normalizeCategoryIcon(c.icon, "folder"),
+      name: c.name,
+      count: counts.get(c.id) || 0,
+      custom: true
+    }))
+  ];
+
+  bar.innerHTML =
+    tabs
+      .map((t) => {
+        const active = t.id === state.galleryCategory;
+        return `<div class="cat-pill-wrap ${active ? "active" : ""}">
+          <button type="button" class="cat-pill ${active ? "active" : ""}" data-gallery-cat="${escapeHtml(t.id)}" role="tab" aria-selected="${active}">
+            <span class="cat-pill-icon" aria-hidden="true">${svgIcon(t.icon)}</span>
+            <span class="cat-pill-name">${escapeHtml(t.name)}</span>
+            <span class="cat-pill-count mono">${t.count}</span>
+          </button>
+          ${t.custom && active ? `<button type="button" class="cat-pill-edit" data-edit-cat="${escapeHtml(t.id)}" title="编辑大类" aria-label="编辑大类">${svgIcon("edit")}</button>` : ""}
+        </div>`;
+      })
+      .join("") +
+    `<button type="button" class="cat-pill cat-pill-add" data-new-cat="1">${svgIcon("plus")}<span>新建大类</span></button>`;
+
+  return counts;
+}
+
+function renderGalleryShelf(scoped, counts) {
+  const wrap = document.getElementById("galleryShelfWrap");
+  const grid = document.getElementById("galleryShelfGrid");
+  const toggleBtn = document.getElementById("btnToggleGalleryShelf");
+  const summaryEl = document.getElementById("galleryShelfSummary");
+  if (!wrap || !grid) return;
+
+  const shouldShow = state.galleryCategory === "all";
+  wrap.hidden = !shouldShow;
+  if (!shouldShow) return;
+
+  const { categories } = getGalleryConfig();
+  const totalGroups = 2 + categories.length;
+  if (summaryEl) summaryEl.textContent = `${totalGroups} 个大类`;
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", String(state.galleryShelfExpanded));
+    toggleBtn.classList.toggle("is-collapsed", !state.galleryShelfExpanded);
+  }
+  grid.hidden = !state.galleryShelfExpanded;
+  if (!state.galleryShelfExpanded) return;
+
+  const coverFor = (cid) => scoped.find((a) => resolveAssetCategory(a) === cid) || null;
+  const shelfItems = [
+    {
+      id: "wardrobe",
+      icon: "hanger",
+      name: "衣橱立绘",
+      sub: "换装穿搭与高清原图",
+      count: counts.get("wardrobe") || 0,
+      cover: coverFor("wardrobe"),
+      custom: false
+    },
+    {
+      id: "stickers",
+      icon: "smile",
+      name: "表情包",
+      sub: "按情绪管理 · 自动分类",
+      count: counts.get("stickers") || 0,
+      cover: coverFor("stickers"),
+      custom: false
+    },
+    ...categories.map((c) => ({
+      id: c.id,
+      icon: normalizeCategoryIcon(c.icon, "folder"),
+      name: c.name,
+      sub: c.description || "自定义大类",
+      count: counts.get(c.id) || 0,
+      cover: coverFor(c.id),
+      custom: true
+    }))
+  ];
+
+  grid.innerHTML =
+    shelfItems
+      .map(
+        (item) => `<div class="shelf-card" data-gallery-cat="${escapeHtml(item.id)}" role="button" tabindex="0">
+          <div class="shelf-card-thumb ${item.cover ? "" : "is-empty"}">
+            ${
+              item.cover
+                ? `<img src="${escapeHtml(thumbUrl(item.cover))}" alt="${escapeHtml(item.name)}" loading="lazy" />`
+                : `<span class="shelf-card-icon" aria-hidden="true">${svgIcon(item.icon)}</span>`
+            }
+          </div>
+          <div class="shelf-card-info">
+            <div class="shelf-card-title-row">
+              <strong>${escapeHtml(item.name)}</strong>
+              <span class="shelf-card-count mono">${item.count}</span>
+            </div>
+            <small>${escapeHtml(item.sub)}</small>
+          </div>
+          ${item.custom ? `<button type="button" class="shelf-card-edit" data-edit-cat="${escapeHtml(item.id)}" title="编辑大类" aria-label="编辑大类">${svgIcon("edit")}</button>` : ""}
+        </div>`
+      )
+      .join("") +
+    `<button type="button" class="shelf-card shelf-card-new" data-new-cat="1">
+      <span class="shelf-new-icon">${svgIcon("plus")}</span>
+      <div class="shelf-card-info">
+        <strong>新建自定义大类</strong>
+        <small>按主题收纳照片、设定图等</small>
+      </div>
+    </button>`;
+  wireThumbLoading(grid);
+}
+
+function renderStickerStudio(scoped) {
+  const studioBar = document.getElementById("stickerStudioBar");
+  const moodRow = document.getElementById("stickerMoodFilters");
+  const metaEl = document.getElementById("stickerStudioMeta");
+  const retagBtn = document.getElementById("btnAiTagUnclassifiedStickers");
+  const batchBtn = document.getElementById("btnBatchImportStickers");
+  if (!studioBar || !moodRow) return;
+
+  const isStickers = state.galleryCategory === "stickers";
+  studioBar.hidden = !isStickers;
+  if (!isStickers) return;
+
+  const stickers = assetsInCategory(scoped, "stickers");
+  const activeStickers = stickers.filter((a) => !a.archived);
+  const untagged = activeStickers.filter((a) => getAssetMoodTags(a).length === 0);
+  const { stickerMoods } = getGalleryConfig();
+
+  const moodCounts = new Map();
+  for (const m of stickerMoods) moodCounts.set(m, 0);
+  for (const s of stickers) {
+    for (const mood of getAssetMoodTags(s)) {
+      moodCounts.set(mood, (moodCounts.get(mood) || 0) + 1);
+    }
+  }
+
+  const orderedMoods = Array.from(moodCounts.entries()).sort((a, b) => {
+    const aConfigured = stickerMoods.includes(a[0]) ? 1 : 0;
+    const bConfigured = stickerMoods.includes(b[0]) ? 1 : 0;
+    if (b[1] !== a[1]) return b[1] - a[1];
+    return bConfigured - aConfigured;
+  });
+
+  const validMoodKeys = new Set(["全部情绪", "__untagged__", ...orderedMoods.map(([m]) => m)]);
+  if (!validMoodKeys.has(state.stickerMoodFilter)) state.stickerMoodFilter = "全部情绪";
+
+  if (metaEl) {
+    metaEl.textContent = `共 ${stickers.length} 张表情包${untagged.length > 0 ? ` · ${untagged.length} 张待标情绪` : " · 均已归类情绪"}`;
+  }
+  if (retagBtn) {
+    retagBtn.hidden = untagged.length === 0;
+    retagBtn.innerHTML = `${svgIcon("sparkles")}<span>AI 补标情绪 (${untagged.length})</span>`;
+  }
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  if (batchBtn) {
+    batchBtn.hidden = !allowUpload;
+    batchBtn.disabled = !allowUpload;
+  }
+
+  moodRow.innerHTML =
+    `<button type="button" class="chip ${state.stickerMoodFilter === "全部情绪" ? "active" : ""}" data-sticker-mood="全部情绪">全部情绪 (${stickers.length})</button>` +
+    orderedMoods
+      .map(
+        ([mood, count]) =>
+          `<button type="button" class="chip ${state.stickerMoodFilter === mood ? "active" : ""}" data-sticker-mood="${escapeHtml(mood)}">${escapeHtml(mood)}${count > 0 ? ` (${count})` : ""}</button>`
+      )
+      .join("") +
+    (untagged.length > 0
+      ? `<button type="button" class="chip ${state.stickerMoodFilter === "__untagged__" ? "active" : ""}" data-sticker-mood="__untagged__">待标注 (${untagged.length})</button>`
+      : "") +
+    `<button type="button" class="chip chip-add" data-add-sticker-mood="1">+ 新增情绪</button>`;
+}
+
+function renderStickerGroupedWall(grid, stickers) {
+  const { stickerMoods } = getGalleryConfig();
+  const groupMap = new Map();
+  const untagged = [];
+  for (const s of stickers) {
+    const moods = getAssetMoodTags(s);
+    if (moods.length === 0) {
+      untagged.push(s);
+      continue;
+    }
+    const primaryMood = moods.find((m) => stickerMoods.includes(m)) || moods[0];
+    if (!groupMap.has(primaryMood)) groupMap.set(primaryMood, []);
+    groupMap.get(primaryMood).push(s);
+  }
+
+  const orderedGroups = Array.from(groupMap.entries()).sort((a, b) => b[1].length - a[1].length);
+  let html = "";
+  for (const [mood, list] of orderedGroups) {
+    html += `<section class="sticker-mood-group">
+      <div class="sticker-mood-group-head">
+        <strong>${escapeHtml(mood)}</strong>
+        <span class="mono">${list.length} 张</span>
+      </div>
+      <div class="sticker-wall-grid">${list.map(stickerWallCardHtml).join("")}</div>
+    </section>`;
+  }
+  if (untagged.length > 0) {
+    html += `<section class="sticker-mood-group is-untagged">
+      <div class="sticker-mood-group-head">
+        <strong>待标注情绪</strong>
+        <span class="mono">${untagged.length} 张</span>
+      </div>
+      <div class="sticker-wall-grid">${untagged.map(stickerWallCardHtml).join("")}</div>
+    </section>`;
+  }
+  grid.innerHTML = html;
+}
+
 function renderGallery() {
   const grid = document.getElementById("galleryGrid");
   const filterRow = document.getElementById("galleryTagFilters");
+  const tagRowWrap = document.getElementById("galleryTagFilterRow");
   const countEl = document.getElementById("galleryCount");
   const allAssets = state.vault?.assets || [];
+
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  const uploadBtn = document.getElementById("btnUploadAsset");
+  const batchBtn = document.getElementById("btnBatchUploadAsset");
+  if (uploadBtn) {
+    uploadBtn.hidden = !allowUpload;
+    uploadBtn.disabled = !allowUpload;
+  }
+  if (batchBtn) {
+    batchBtn.hidden = !allowUpload;
+    batchBtn.disabled = !allowUpload;
+  }
+
+  const scoped = allAssets.filter((a) => state.galleryShowArchived || !a.archived);
+  const counts = renderGalleryCategoryBar(scoped);
+  renderGalleryShelf(scoped, counts || new Map());
+  renderStickerStudio(scoped);
+
+  const isStickers = state.galleryCategory === "stickers";
+  const isGroupedStickerWall =
+    isStickers &&
+    state.galleryView === "grid" &&
+    state.stickerMoodFilter === "全部情绪" &&
+    !state.galleryQuery.trim();
 
   document.getElementById("btnGalleryViewGrid").classList.toggle("active", state.galleryView === "grid");
   document.getElementById("btnGalleryViewList").classList.toggle("active", state.galleryView === "list");
   grid.classList.toggle("list-view", state.galleryView === "list");
+  grid.classList.toggle("sticker-grouped-mode", isGroupedStickerWall);
+  grid.classList.toggle("sticker-flat-mode", isStickers && state.galleryView === "grid" && !isGroupedStickerWall);
 
-  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
-  const uploadBtn = document.getElementById("btnUploadAsset");
-  uploadBtn.hidden = !allowUpload;
-  uploadBtn.disabled = !allowUpload;
-
-  const scoped = allAssets.filter((a) => state.galleryShowArchived || !a.archived);
+  if (tagRowWrap) {
+    filterRow.hidden = isStickers;
+  }
 
   if (allAssets.length === 0) {
     filterRow.innerHTML = "";
@@ -3632,37 +4116,656 @@ function renderGallery() {
     grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1">
       <div class="star-badge">${svgIcon("image")}</div>
       <h2>云端资源库暂无内容</h2>
-      <p>${allowUpload ? "点击右上角「上传」从手机相册添加第一张照片，或让电脑端同步资源。" : "桌面端已关闭手机端上传图片权限；可在电脑端同步资源，或开启上传权限后再试。"}</p>
+      <p>${allowUpload ? "点击右上角「批量」或「上传」添加照片与表情包，也可创建自定义大类整理素材。" : "桌面端已关闭手机端上传图片权限；可在电脑端同步资源，或开启上传权限后再试。"}</p>
     </div>`;
     return;
   }
 
-  const tagCounts = new Map();
-  for (const a of scoped) {
-    for (const tag of a.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
-  }
-  const tags = ["全部", ...Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1]).map(([t]) => t)];
-  if (!tags.includes(state.galleryTag)) state.galleryTag = "全部";
+  const categoryScoped = assetsInCategory(scoped, state.galleryCategory);
+  if (!isStickers) {
+    const tagCounts = new Map();
+    for (const a of categoryScoped) {
+      for (const tag of a.tags || []) tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+    }
+    const tags = ["全部", ...Array.from(tagCounts.entries()).sort((a, b) => b[1] - a[1]).map(([t]) => t)];
+    if (!tags.includes(state.galleryTag)) state.galleryTag = "全部";
 
-  filterRow.innerHTML = tags
-    .map(
-      (tag) =>
-        `<button class="chip ${tag === state.galleryTag ? "active" : ""}" data-gallery-tag="${escapeHtml(tag)}" type="button">${escapeHtml(tag)}</button>`
-    )
-    .join("");
+    filterRow.innerHTML = tags
+      .map(
+        (tag) =>
+          `<button class="chip ${tag === state.galleryTag ? "active" : ""}" data-gallery-tag="${escapeHtml(tag)}" type="button">${escapeHtml(tag)}</button>`
+      )
+      .join("");
+  }
 
   const filtered = visibleGalleryAssets();
-  countEl.textContent = `${filtered.length} / ${scoped.length} 项资源`;
+  const catMeta = getCategoryMeta(state.galleryCategory);
+  countEl.textContent =
+    state.galleryCategory === "all"
+      ? `${filtered.length} / ${scoped.length} 项资源`
+      : `${catMeta.name} · ${filtered.length} / ${categoryScoped.length} 项`;
 
   if (filtered.length === 0) {
-    grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1"><p>没有匹配当前搜索或标签筛选的资源。</p></div>`;
+    const emptyHint = isStickers
+      ? allowUpload
+        ? "这个分类下还没有表情包，点击上方「批量导入 · 自动分类」一次导入整套表情包吧~"
+        : "还没有符合条件的表情包。"
+      : "当前分类下还没有匹配的资源。";
+    grid.innerHTML = `<div class="empty-card" style="grid-column: 1 / -1"><p>${escapeHtml(emptyHint)}</p></div>`;
     return;
   }
 
-  grid.innerHTML = filtered
-    .map((asset) => (state.galleryView === "list" ? assetRowHtml(asset) : assetCardHtml(asset)))
-    .join("");
+  if (isGroupedStickerWall) {
+    renderStickerGroupedWall(grid, filtered);
+  } else if (isStickers && state.galleryView === "grid") {
+    grid.innerHTML = filtered.map(stickerWallCardHtml).join("");
+  } else {
+    grid.innerHTML = filtered
+      .map((asset) => (state.galleryView === "list" ? assetRowHtml(asset) : assetCardHtml(asset)))
+      .join("");
+  }
   wireThumbLoading(grid);
+}
+
+// ---------------------------------------------------------------------------
+// Custom Categories & Sticker Mood Persistence
+// ---------------------------------------------------------------------------
+
+async function persistGalleryConfig(patch) {
+  const current = getGalleryConfig();
+  const res = await api("/api/gallery/config", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      personaId: state.activePersonaId,
+      ...(patch.categories !== undefined ? { categories: patch.categories } : { categories: current.categories }),
+      ...(patch.stickerMoods !== undefined
+        ? { stickerMoods: patch.stickerMoods }
+        : { stickerMoods: current.stickerMoods })
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "保存分类配置失败");
+  if (state.vault && data.galleryConfig) {
+    state.vault.galleryConfig = data.galleryConfig;
+  }
+  return data.galleryConfig;
+}
+
+function setCategoryIconSelection(iconId) {
+  const normalized = normalizeCategoryIcon(iconId, "folder");
+  const input = document.getElementById("catIcon");
+  if (input) input.value = normalized;
+  document.querySelectorAll("#catIconPicks [data-cat-icon]").forEach((btn) => {
+    const active = btn.dataset.catIcon === normalized;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-checked", String(active));
+  });
+}
+
+function openCategoryModal(categoryId = null) {
+  const { categories } = getGalleryConfig();
+  const existing = categoryId ? categories.find((c) => c.id === categoryId) : null;
+  state.editingCategoryId = existing ? existing.id : null;
+  document.getElementById("catEditId").value = existing ? existing.id : "";
+  document.getElementById("categoryModalTitle").textContent = existing ? "编辑自定义大类" : "新建自定义大类";
+  document.getElementById("catName").value = existing ? existing.name : "";
+  setCategoryIconSelection(existing ? existing.icon : "folder");
+  document.getElementById("catDescription").value = existing ? existing.description || "" : "";
+  document.getElementById("btnDeleteCategory").hidden = !existing;
+  document.getElementById("categoryError").hidden = true;
+  openModal("categoryModal");
+  setTimeout(() => document.getElementById("catName")?.focus(), 40);
+}
+
+function closeCategoryModal() {
+  state.editingCategoryId = null;
+  closeModal("categoryModal");
+}
+
+async function addCustomStickerMoodPrompt() {
+  const raw = window.prompt("输入要新增的情绪关键词（例如：撒娇、摸鱼、炫耀）：");
+  if (!raw) return;
+  const mood = raw.trim().replace(/^#+/, "").slice(0, 24);
+  if (!mood) return;
+  const current = getGalleryConfig();
+  if (current.stickerMoods.includes(mood)) {
+    state.stickerMoodFilter = mood;
+    renderGallery();
+    showToast(`情绪词「${mood}」已存在`);
+    return;
+  }
+  try {
+    await persistGalleryConfig({ stickerMoods: [...current.stickerMoods, mood] });
+    state.stickerMoodFilter = mood;
+    renderGallery();
+    showToast(`已新增情绪关键词「${mood}」`);
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(err.message || "新增情绪词失败");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quick Sticker Mood Edit Modal
+// ---------------------------------------------------------------------------
+
+function renderQuickMoodChips() {
+  const wrap = document.getElementById("quickMoodChips");
+  if (!wrap) return;
+  const { stickerMoods } = getGalleryConfig();
+  const allMoods = Array.from(new Set([...stickerMoods, ...state.quickMoodSelection]));
+  wrap.innerHTML = allMoods
+    .map((m) => {
+      const active = state.quickMoodSelection.has(m);
+      return `<button type="button" class="chip ${active ? "active" : ""}" data-quick-mood-toggle="${escapeHtml(m)}">${escapeHtml(m)}</button>`;
+    })
+    .join("");
+}
+
+function openStickerMoodModal(asset) {
+  if (!asset) return;
+  state.quickMoodAssetId = asset.id;
+  state.quickMoodSelection = new Set(getAssetMoodTags(asset));
+  const preview = document.getElementById("quickMoodPreview");
+  if (preview) {
+    preview.innerHTML = `<img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" />
+      <div><strong>${escapeHtml(asset.filename)}</strong><small>${escapeHtml(asset.summary || "点击下方情绪词即可快速归类")}</small></div>`;
+  }
+  document.getElementById("quickMoodExtra").value = "";
+  document.getElementById("stickerMoodError").hidden = true;
+  renderQuickMoodChips();
+  openModal("stickerMoodModal");
+}
+
+function closeStickerMoodModal() {
+  state.quickMoodAssetId = null;
+  state.quickMoodSelection = new Set();
+  closeModal("stickerMoodModal");
+}
+
+// ---------------------------------------------------------------------------
+// Batch Upload & AI Auto-Classification Modal
+// ---------------------------------------------------------------------------
+
+async function createClassifyPreviewDataUrl(blob, maxDim = 384) {
+  const source = await loadImageSource(blob);
+  const w0 = source.width || source.naturalWidth || 0;
+  const h0 = source.height || source.naturalHeight || 0;
+  if (!w0 || !h0) throw new Error("图片尺寸无效");
+  const scale = Math.min(1, maxDim / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale));
+  const h = Math.max(1, Math.round(h0 * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(source, 0, 0, w, h);
+  if (typeof source.close === "function") source.close();
+  let out = await canvasToBlob(canvas, "image/webp", 0.72);
+  if (!out || out.type !== "image/webp") {
+    out = await canvasToBlob(canvas, "image/jpeg", 0.76);
+  }
+  if (!out) throw new Error("生成识别预览失败");
+  return blobToDataUrl(out);
+}
+
+function resetBatchUploadState(kind = "upload", mode = "stickers") {
+  for (const item of state.batchUpload.items || []) {
+    if (item.previewUrl && item.previewUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+  state.batchUpload = {
+    kind,
+    mode,
+    items: [],
+    classifying: false,
+    committing: false,
+    statusText: "",
+    warning: ""
+  };
+}
+
+function renderBatchUploadModal() {
+  const listEl = document.getElementById("batchUploadList");
+  const statusEl = document.getElementById("batchStatusBanner");
+  const runBtn = document.getElementById("btnRunBatchClassify");
+  const commitBtn = document.getElementById("btnCommitBatchUpload");
+  const pickBtn = document.getElementById("btnPickBatchFiles");
+  const modeSelect = document.getElementById("batchUploadMode");
+  const titleEl = document.getElementById("batchUploadTitle");
+  if (!listEl) return;
+
+  const batch = state.batchUpload;
+  const { categories, stickerMoods } = getGalleryConfig();
+  if (titleEl) {
+    titleEl.textContent = batch.kind === "retag" ? "AI 批量补标表情包情绪" : "批量导入 · AI 自动分类";
+  }
+  if (pickBtn) pickBtn.hidden = batch.kind === "retag";
+  if (modeSelect) modeSelect.disabled = batch.kind === "retag" || batch.classifying || batch.committing;
+
+  if (statusEl) {
+    const msg = batch.statusText || batch.warning;
+    statusEl.hidden = !msg;
+    statusEl.textContent = msg;
+    statusEl.className = `batch-status-banner${batch.classifying ? " is-working" : batch.warning && !batch.statusText ? " is-warn" : ""}`;
+  }
+
+  const selectedCount = batch.items.filter((i) => i.selected).length;
+  if (runBtn) {
+    runBtn.disabled = batch.items.length === 0 || batch.classifying || batch.committing;
+    runBtn.innerHTML = `${svgIcon("sparkles")}<span>${batch.classifying ? "识别中…" : "重新识别"}</span>`;
+  }
+  if (commitBtn) {
+    commitBtn.disabled = selectedCount === 0 || batch.classifying || batch.committing;
+    commitBtn.textContent = batch.committing
+      ? batch.kind === "retag"
+        ? "保存中…"
+        : "入库中…"
+      : batch.kind === "retag"
+        ? `保存全部标注 (${selectedCount})`
+        : `确认全部入库 (${selectedCount})`;
+  }
+
+  if (batch.items.length === 0) {
+    listEl.innerHTML = `<div class="batch-empty-state">
+      <p>一次可选整套表情包或多张图片，AI 会自动识别每张的情绪关键词与大类，确认前可随时增删微调。</p>
+    </div>`;
+    return;
+  }
+
+  const catOptions = [
+    { value: "stickers", label: "表情包" },
+    { value: "wardrobe", label: "衣橱立绘" },
+    ...categories.map((c) => ({ value: c.id, label: c.name }))
+  ];
+
+  listEl.innerHTML = batch.items
+    .map((item) => {
+      const isSticker = item.category === "stickers";
+      const activePills = isSticker ? item.moods : item.tags;
+      const quickPool = isSticker ? stickerMoods.filter((m) => !activePills.includes(m)).slice(0, 6) : [];
+      return `<article class="batch-item-card ${item.selected ? "" : "is-excluded"}" data-batch-id="${escapeHtml(item.clientId)}">
+        <div class="batch-item-top">
+          <label class="batch-item-check">
+            <input type="checkbox" data-batch-select="${escapeHtml(item.clientId)}" ${item.selected ? "checked" : ""} ${batch.committing ? "disabled" : ""} />
+            <img class="batch-item-thumb" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.filename)}" />
+          </label>
+          <div class="batch-item-main">
+            <div class="batch-item-head">
+              <strong class="batch-item-name" title="${escapeHtml(item.filename)}">${escapeHtml(truncate(item.filename, 26))}</strong>
+              ${
+                batch.kind === "upload"
+                  ? `<select class="batch-cat-select" data-batch-cat="${escapeHtml(item.clientId)}" ${batch.committing ? "disabled" : ""}>
+                      ${catOptions
+                        .map(
+                          (o) =>
+                            `<option value="${escapeHtml(o.value)}" ${o.value === item.category ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+                        )
+                        .join("")}
+                    </select>`
+                  : `<span class="badge sticker-pill">表情包</span>`
+              }
+            </div>
+            <input
+              type="text"
+              class="batch-summary-input"
+              data-batch-summary="${escapeHtml(item.clientId)}"
+              value="${escapeHtml(item.summary || "")}"
+              placeholder="简短描述（可选）"
+              ${batch.committing ? "disabled" : ""}
+            />
+          </div>
+        </div>
+        <div class="batch-item-tags">
+          ${activePills
+            .map(
+              (tag) => `<button type="button" class="batch-tag-chip is-selected" data-batch-remove-tag="${escapeHtml(item.clientId)}" data-tag-val="${escapeHtml(tag)}" ${batch.committing ? "disabled" : ""}><span>${escapeHtml(tag)}</span><span class="chip-x">×</span></button>`
+            )
+            .join("")}
+          <input
+            type="text"
+            class="batch-add-tag-input"
+            data-batch-add-tag="${escapeHtml(item.clientId)}"
+            placeholder="${isSticker ? "+ 情绪词回车" : "+ 标签回车"}"
+            ${batch.committing ? "disabled" : ""}
+          />
+        </div>
+        ${
+          quickPool.length > 0
+            ? `<div class="batch-quick-moods">
+                <span class="batch-quick-label">快选：</span>
+                ${quickPool
+                  .map(
+                    (m) =>
+                      `<button type="button" class="batch-tag-chip is-suggestion" data-batch-quick-mood="${escapeHtml(item.clientId)}" data-tag-val="${escapeHtml(m)}" ${batch.committing ? "disabled" : ""}>+ ${escapeHtml(m)}</button>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </article>`;
+    })
+    .join("");
+}
+
+function openBatchUploadModal(opts = {}) {
+  const kind = opts.kind === "retag" ? "retag" : "upload";
+  if (kind === "upload" && !state.vault?.features?.allowImageUpload) {
+    showToast("桌面端已关闭手机端图片上传权限");
+    return;
+  }
+  const defaultMode =
+    opts.mode ||
+    (state.galleryCategory === "stickers"
+      ? "stickers"
+      : state.galleryCategory === "all"
+        ? "auto"
+        : state.galleryCategory);
+  resetBatchUploadState(kind, defaultMode);
+  const modeSelect = document.getElementById("batchUploadMode");
+  populateCategorySelect(modeSelect, defaultMode, { includeAuto: true });
+  document.getElementById("batchUploadError").hidden = true;
+  document.getElementById("batchFileInput").value = "";
+  renderBatchUploadModal();
+  openModal("batchUploadModal");
+}
+
+function closeBatchUploadModal() {
+  if (state.batchUpload.committing) {
+    showToast("正在入库中，请稍等片刻…");
+    return;
+  }
+  resetBatchUploadState();
+  closeModal("batchUploadModal");
+}
+
+async function addFilesToBatchUpload(files) {
+  const list = Array.from(files || []).filter(isImageFile);
+  if (list.length === 0) {
+    showToast("请选择图片文件");
+    return;
+  }
+  const batch = state.batchUpload;
+  const maxTotal = 24;
+  const remaining = maxTotal - batch.items.length;
+  if (remaining <= 0) {
+    showToast(`单次批量最多处理 ${maxTotal} 张图片`);
+    return;
+  }
+  const picked = list.slice(0, remaining);
+  if (list.length > remaining) {
+    showToast(`单次批量上限 ${maxTotal} 张，已选取前 ${remaining} 张`);
+  }
+
+  const fixedCategory = batch.mode === "auto" ? "wardrobe" : batch.mode;
+  batch.statusText = `正在生成 ${picked.length} 张预览图…`;
+  batch.warning = "";
+  renderBatchUploadModal();
+
+  const added = [];
+  for (const file of picked) {
+    if (file.size > 15 * 1024 * 1024) {
+      showToast(`已跳过超大图片：${file.name}`);
+      continue;
+    }
+    try {
+      const classifyDataUrl = await createClassifyPreviewDataUrl(file, 384);
+      const item = {
+        clientId: uid("bitem"),
+        file,
+        filename: file.name || "image.png",
+        previewUrl: URL.createObjectURL(file),
+        classifyDataUrl,
+        selected: true,
+        category: fixedCategory,
+        moods: [],
+        tags: [],
+        summary: ""
+      };
+      batch.items.push(item);
+      added.push(item);
+    } catch {
+      showToast(`无法读取图片：${file.name}`);
+    }
+  }
+  batch.statusText = "";
+  renderBatchUploadModal();
+  if (added.length > 0) {
+    await runBatchAiClassification(added);
+  }
+}
+
+async function openAiRetagUnclassifiedStickers() {
+  const allAssets = state.vault?.assets || [];
+  const untagged = allAssets
+    .filter((a) => !a.archived && resolveAssetCategory(a) === "stickers" && getAssetMoodTags(a).length === 0)
+    .slice(0, 18);
+  if (untagged.length === 0) {
+    showToast("所有表情包都已经标注过情绪啦~");
+    return;
+  }
+  openBatchUploadModal({ kind: "retag", mode: "stickers" });
+  const batch = state.batchUpload;
+  batch.statusText = `正在加载 ${untagged.length} 张表情包预览…`;
+  renderBatchUploadModal();
+
+  const loaded = [];
+  for (const asset of untagged) {
+    try {
+      const res = await fetch(thumbUrl(asset), { cache: "no-store" });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      const classifyDataUrl = await createClassifyPreviewDataUrl(blob, 384);
+      const item = {
+        clientId: asset.id,
+        assetId: asset.id,
+        personaId: asset.personaId,
+        filename: asset.filename,
+        previewUrl: thumbUrl(asset),
+        classifyDataUrl,
+        selected: true,
+        category: "stickers",
+        moods: [],
+        tags: [],
+        summary: asset.summary || ""
+      };
+      batch.items.push(item);
+      loaded.push(item);
+    } catch {
+      // skip unreadable item
+    }
+  }
+  batch.statusText = "";
+  renderBatchUploadModal();
+  if (loaded.length > 0) {
+    await runBatchAiClassification(loaded);
+  }
+}
+
+async function runBatchAiClassification(targetItems) {
+  const batch = state.batchUpload;
+  const items = Array.isArray(targetItems) && targetItems.length > 0 ? targetItems : batch.items;
+  if (items.length === 0 || batch.classifying) return;
+
+  batch.classifying = true;
+  batch.warning = "";
+  document.getElementById("batchUploadError").hidden = true;
+  const classifyMode = batch.mode === "stickers" ? "stickers" : "auto";
+  const forceFixedCategory = batch.mode !== "auto" && batch.mode !== "stickers" ? batch.mode : "";
+
+  let processed = 0;
+  let usedLlmName = "";
+  try {
+    for (let start = 0; start < items.length; start += CLASSIFY_BATCH_SIZE) {
+      const slice = items.slice(start, start + CLASSIFY_BATCH_SIZE);
+      batch.statusText = `AI 正在识别分类（${processed + 1}–${processed + slice.length} / ${items.length}）…`;
+      renderBatchUploadModal();
+
+      const res = await api("/api/assets/classify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          personaId: state.activePersonaId,
+          mode: classifyMode,
+          ...(state.endpointChoice ? { endpointId: state.endpointChoice } : {}),
+          items: slice.map((it) => ({
+            clientId: it.clientId,
+            filename: it.filename,
+            dataUrl: it.classifyDataUrl
+          }))
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        batch.warning = data.error || "AI 自动分类请求失败，请手动标注";
+        break;
+      }
+      if (data.source === "llm" && data.endpointName) {
+        usedLlmName = data.endpointName;
+      } else if (data.warning) {
+        batch.warning = data.warning;
+      }
+      const byId = new Map((data.items || []).map((r) => [r.clientId, r]));
+      for (const it of slice) {
+        const result = byId.get(it.clientId);
+        if (!result) continue;
+        it.category = forceFixedCategory || result.category || it.category;
+        it.moods = Array.isArray(result.moods) ? result.moods : [];
+        it.tags = Array.isArray(result.tags) ? result.tags : [];
+        if (result.summary) it.summary = result.summary;
+      }
+      processed += slice.length;
+    }
+    batch.statusText = usedLlmName
+      ? `已完成识别（${usedLlmName}），点击胶囊可微调情绪词或大类`
+      : "";
+  } catch (err) {
+    if (err instanceof AuthRequiredError) return;
+    batch.warning = `自动分类中断：${err?.message || err}`;
+    batch.statusText = "";
+  } finally {
+    batch.classifying = false;
+    renderBatchUploadModal();
+  }
+}
+
+async function commitBatchUpload() {
+  const batch = state.batchUpload;
+  const selected = batch.items.filter((i) => i.selected);
+  if (selected.length === 0 || batch.committing) return;
+
+  batch.committing = true;
+  document.getElementById("batchUploadError").hidden = true;
+  renderBatchUploadModal();
+
+  let doneCount = 0;
+  let dedupCount = 0;
+  let failCount = 0;
+  const discoveredMoods = new Set();
+
+  const worker = async (item) => {
+    const isSticker = item.category === "stickers";
+    const finalTags = isSticker
+      ? Array.from(new Set(["sticker", ...(item.moods || []), ...(item.tags || [])])).slice(0, 16)
+      : Array.from(new Set(item.tags || [])).slice(0, 16);
+    if (isSticker) {
+      for (const m of item.moods || []) {
+        if (m && !STICKER_TAG_RE.test(m)) discoveredMoods.add(m);
+      }
+    }
+    const summaryVal =
+      (item.summary || "").trim() ||
+      (isSticker && (item.moods || []).length > 0 ? item.moods.join(" / ") : "");
+
+    if (batch.kind === "retag" && item.assetId) {
+      const res = await api(
+        `/api/assets/${encodeURIComponent(item.assetId)}?personaId=${encodeURIComponent(item.personaId || state.activePersonaId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            category: "stickers",
+            summary: summaryVal,
+            tags: finalTags
+          })
+        }
+      );
+      if (!res.ok) throw new Error("更新失败");
+      return;
+    }
+
+    const thumb = await generateThumbBlob(item.file, 360).catch(() => null);
+    const form = new FormData();
+    form.append("file", item.file, item.filename || "image.png");
+    if (thumb) form.append("thumb", thumb, "thumb.webp");
+    form.append("personaId", state.activePersonaId);
+    form.append("category", item.category || "wardrobe");
+    form.append("summary", summaryVal);
+    form.append("tags", finalTags.join(", "));
+    form.append("filename", item.filename || item.file.name);
+    const res = await api("/api/assets", { method: "POST", body: form });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "上传失败");
+    if (data.deduped) dedupCount += 1;
+  };
+
+  try {
+    let cursor = 0;
+    const concurrency = Math.min(3, selected.length);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (true) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= selected.length) return;
+          try {
+            await worker(selected[idx]);
+          } catch (err) {
+            if (err instanceof AuthRequiredError) throw err;
+            failCount += 1;
+          }
+          doneCount += 1;
+          batch.statusText = `${batch.kind === "retag" ? "正在保存标注" : "正在入库"}（${doneCount} / ${selected.length}）…`;
+          renderBatchUploadModal();
+        }
+      })
+    );
+
+    // Sync any newly added sticker moods into persona galleryConfig
+    if (discoveredMoods.size > 0) {
+      const current = getGalleryConfig();
+      const missing = Array.from(discoveredMoods).filter((m) => !current.stickerMoods.includes(m));
+      if (missing.length > 0) {
+        await persistGalleryConfig({
+          stickerMoods: [...current.stickerMoods, ...missing].slice(0, 40)
+        }).catch(() => undefined);
+      }
+    }
+
+    const wasRetag = batch.kind === "retag";
+    const allStickers = selected.every((i) => i.category === "stickers");
+    batch.committing = false;
+    closeBatchUploadModal();
+    if (allStickers) state.galleryCategory = "stickers";
+    await refreshVault();
+    const okCount = selected.length - failCount;
+    showToast(
+      wasRetag
+        ? `已更新 ${okCount} 张表情包的情绪标注${failCount ? `（${failCount} 张失败）` : ""}`
+        : `成功入库 ${okCount} 张${dedupCount ? `（含 ${dedupCount} 张自动去重复用）` : ""}${failCount ? `，${failCount} 张失败` : ""}`
+    );
+  } catch (err) {
+    batch.committing = false;
+    renderBatchUploadModal();
+    if (!(err instanceof AuthRequiredError)) {
+      const errEl = document.getElementById("batchUploadError");
+      errEl.textContent = err?.message || "批量入库失败";
+      errEl.hidden = false;
+    }
+  }
 }
 
 function openUploadModal(opts = {}) {
@@ -3675,10 +4778,20 @@ function openUploadModal(opts = {}) {
   document.getElementById("uploadFilename").value = "";
   document.getElementById("uploadSummary").value = "";
   document.getElementById("uploadTags").value = "";
+  const defaultCategory =
+    opts && opts.asSticker
+      ? "stickers"
+      : opts && opts.category
+        ? opts.category
+        : state.galleryCategory !== "all"
+          ? state.galleryCategory
+          : "wardrobe";
+  const catSelect = document.getElementById("uploadCategory");
+  populateCategorySelect(catSelect, defaultCategory);
   const stickerBox = document.getElementById("uploadAsSticker");
   const moodWrap = document.getElementById("uploadStickerMoodWrap");
   const moodInput = document.getElementById("uploadStickerMood");
-  const asSticker = Boolean(opts && opts.asSticker);
+  const asSticker = defaultCategory === "stickers";
   if (stickerBox) stickerBox.checked = asSticker;
   if (moodWrap) moodWrap.hidden = !asSticker;
   if (moodInput) moodInput.value = "";
@@ -4923,7 +6036,16 @@ function setupEvents() {
   if (btnUploadStickerQuick) {
     btnUploadStickerQuick.addEventListener("click", () => {
       closeStickerTray();
-      openUploadModal({ asSticker: true });
+      openBatchUploadModal({ kind: "upload", mode: "stickers" });
+    });
+  }
+  const stickerTrayMoods = document.getElementById("stickerTrayMoods");
+  if (stickerTrayMoods) {
+    stickerTrayMoods.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-tray-mood]");
+      if (!chip) return;
+      state.stickerTrayMood = chip.dataset.trayMood;
+      renderStickerTray();
     });
   }
   const stickerTrayGrid = document.getElementById("stickerTrayGrid");
@@ -5163,6 +6285,61 @@ function setupEvents() {
   });
 
   // --- Gallery --------------------------------------------------------------
+  document.getElementById("galleryCategoryBar").addEventListener("click", (e) => {
+    const editBtn = e.target.closest("[data-edit-cat]");
+    if (editBtn) {
+      openCategoryModal(editBtn.dataset.editCat);
+      return;
+    }
+    if (e.target.closest("[data-new-cat]")) {
+      openCategoryModal(null);
+      return;
+    }
+    const catBtn = e.target.closest("[data-gallery-cat]");
+    if (!catBtn) return;
+    state.galleryCategory = catBtn.dataset.galleryCat;
+    state.galleryTag = "全部";
+    renderGallery();
+  });
+  document.getElementById("btnToggleGalleryShelf").addEventListener("click", () => {
+    state.galleryShelfExpanded = !state.galleryShelfExpanded;
+    storageSet("cs_gallery_shelf_expanded", String(state.galleryShelfExpanded));
+    renderGallery();
+  });
+  document.getElementById("btnShelfNewCategory").addEventListener("click", () => openCategoryModal(null));
+  document.getElementById("galleryShelfGrid").addEventListener("click", (e) => {
+    const editBtn = e.target.closest("[data-edit-cat]");
+    if (editBtn) {
+      e.stopPropagation();
+      openCategoryModal(editBtn.dataset.editCat);
+      return;
+    }
+    if (e.target.closest("[data-new-cat]")) {
+      openCategoryModal(null);
+      return;
+    }
+    const card = e.target.closest("[data-gallery-cat]");
+    if (!card) return;
+    state.galleryCategory = card.dataset.galleryCat;
+    state.galleryTag = "全部";
+    renderGallery();
+  });
+  document.getElementById("stickerMoodFilters").addEventListener("click", (e) => {
+    if (e.target.closest("[data-add-sticker-mood]")) {
+      addCustomStickerMoodPrompt();
+      return;
+    }
+    const chip = e.target.closest("[data-sticker-mood]");
+    if (!chip) return;
+    state.stickerMoodFilter = chip.dataset.stickerMood;
+    renderGallery();
+  });
+  document.getElementById("btnBatchImportStickers").addEventListener("click", () =>
+    openBatchUploadModal({ kind: "upload", mode: "stickers" })
+  );
+  document.getElementById("btnAiTagUnclassifiedStickers").addEventListener("click", openAiRetagUnclassifiedStickers);
+  document.getElementById("btnBatchUploadAsset").addEventListener("click", () => openBatchUploadModal({ kind: "upload" }));
+
   document.getElementById("btnGalleryViewGrid").addEventListener("click", () => {
     state.galleryView = "grid";
     renderGallery();
@@ -5186,18 +6363,276 @@ function setupEvents() {
     renderGallery();
   });
   document.getElementById("galleryGrid").addEventListener("click", (e) => {
+    const moodBtn = e.target.closest("[data-quick-mood-asset]");
+    if (moodBtn) {
+      e.stopPropagation();
+      const asset = findAsset(moodBtn.dataset.quickMoodAsset);
+      if (asset) openStickerMoodModal(asset);
+      return;
+    }
     const card = e.target.closest("[data-asset-id]");
     if (!card) return;
     const asset = findAsset(card.dataset.assetId);
     if (asset) openLightbox(asset);
   });
 
+  // --- Custom Category Modal ------------------------------------------------
+  document.getElementById("catIconPicks").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-cat-icon]");
+    if (!btn) return;
+    setCategoryIconSelection(btn.dataset.catIcon);
+  });
+  document.getElementById("btnCloseCategoryModal").addEventListener("click", closeCategoryModal);
+  document.getElementById("btnCancelCategory").addEventListener("click", closeCategoryModal);
+  document.getElementById("categoryModal").addEventListener("click", (e) => {
+    if (e.target.id === "categoryModal") closeCategoryModal();
+  });
+  document.getElementById("btnDeleteCategory").addEventListener("click", async () => {
+    const id = state.editingCategoryId;
+    if (!id) return;
+    if (!window.confirm("删除该自定义大类？原有图片不会丢失，将自动归回「全部 / 衣橱立绘」。")) return;
+    const btn = document.getElementById("btnDeleteCategory");
+    btn.disabled = true;
+    try {
+      const next = getGalleryConfig().categories.filter((c) => c.id !== id);
+      await persistGalleryConfig({ categories: next });
+      if (state.galleryCategory === id) state.galleryCategory = "all";
+      closeCategoryModal();
+      renderGallery();
+      showToast("已删除自定义大类");
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(err.message || "删除失败");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("categoryForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("categoryError");
+    errEl.hidden = true;
+    const name = document.getElementById("catName").value.trim();
+    const icon = normalizeCategoryIcon(document.getElementById("catIcon").value, "folder");
+    const description = document.getElementById("catDescription").value.trim();
+    if (!name) {
+      errEl.textContent = "大类名称不能为空";
+      errEl.hidden = false;
+      return;
+    }
+    if (["全部", "衣橱立绘", "表情包"].includes(name)) {
+      errEl.textContent = "该名称与内置大类重名，请换一个名称";
+      errEl.hidden = false;
+      return;
+    }
+    const saveBtn = document.getElementById("btnSaveCategory");
+    saveBtn.disabled = true;
+    try {
+      const current = getGalleryConfig().categories;
+      const editId = state.editingCategoryId;
+      let nextCategories;
+      if (editId) {
+        nextCategories = current.map((c) => (c.id === editId ? { ...c, name, icon, description } : c));
+      } else {
+        nextCategories = [...current, { name, icon, description }];
+      }
+      const saved = await persistGalleryConfig({ categories: nextCategories });
+      closeCategoryModal();
+      if (!editId && saved?.categories?.length) {
+        const created = saved.categories.find((c) => c.name === name);
+        if (created) state.galleryCategory = created.id;
+      }
+      renderGallery();
+      showToast(editId ? "已更新大类" : `已创建大类「${name}」`);
+    } catch (err) {
+      if (err instanceof AuthRequiredError) return;
+      errEl.textContent = err.message || "保存大类失败";
+      errEl.hidden = false;
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  // --- Quick Sticker Mood Modal ---------------------------------------------
+  document.getElementById("quickMoodChips").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-quick-mood-toggle]");
+    if (!btn) return;
+    const mood = btn.dataset.quickMoodToggle;
+    if (state.quickMoodSelection.has(mood)) state.quickMoodSelection.delete(mood);
+    else state.quickMoodSelection.add(mood);
+    renderQuickMoodChips();
+  });
+  document.getElementById("btnCloseStickerMood").addEventListener("click", closeStickerMoodModal);
+  document.getElementById("btnCancelStickerMood").addEventListener("click", closeStickerMoodModal);
+  document.getElementById("stickerMoodModal").addEventListener("click", (e) => {
+    if (e.target.id === "stickerMoodModal") closeStickerMoodModal();
+  });
+  document.getElementById("stickerMoodForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const asset = state.quickMoodAssetId ? findAsset(state.quickMoodAssetId) : null;
+    if (!asset) return;
+    const errEl = document.getElementById("stickerMoodError");
+    errEl.hidden = true;
+    const extra = splitTags(document.getElementById("quickMoodExtra").value).filter(
+      (t) => !STICKER_TAG_RE.test(t)
+    );
+    const finalMoods = Array.from(new Set([...state.quickMoodSelection, ...extra])).slice(0, 14);
+    const finalTags = Array.from(new Set(["sticker", ...finalMoods])).slice(0, 16);
+    const btn = document.getElementById("btnSaveStickerMood");
+    btn.disabled = true;
+    try {
+      const res = await api(
+        `/api/assets/${encodeURIComponent(asset.id)}?personaId=${encodeURIComponent(asset.personaId)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ category: "stickers", tags: finalTags })
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        errEl.textContent = data.error || "保存情绪词失败";
+        errEl.hidden = false;
+        return;
+      }
+      if (extra.length > 0) {
+        const current = getGalleryConfig();
+        const missing = extra.filter((m) => !current.stickerMoods.includes(m));
+        if (missing.length > 0) {
+          await persistGalleryConfig({ stickerMoods: [...current.stickerMoods, ...missing] }).catch(() => {});
+        }
+      }
+      closeStickerMoodModal();
+      showToast("已更新表情包情绪关键词");
+      await refreshVault();
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        errEl.textContent = err.message || "保存失败";
+        errEl.hidden = false;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // --- Batch Upload & AI Auto-Classify Modal --------------------------------
+  document.getElementById("btnCloseBatchUpload").addEventListener("click", closeBatchUploadModal);
+  document.getElementById("btnCancelBatchUpload").addEventListener("click", closeBatchUploadModal);
+  document.getElementById("batchUploadModal").addEventListener("click", (e) => {
+    if (e.target.id === "batchUploadModal") closeBatchUploadModal();
+  });
+  document.getElementById("batchUploadMode").addEventListener("change", (e) => {
+    state.batchUpload.mode = e.target.value;
+    if (state.batchUpload.mode !== "auto") {
+      for (const item of state.batchUpload.items) {
+        item.category = state.batchUpload.mode;
+      }
+    }
+    renderBatchUploadModal();
+  });
+  document.getElementById("btnPickBatchFiles").addEventListener("click", () => {
+    const picker = document.getElementById("batchFileInput");
+    picker.value = "";
+    picker.click();
+  });
+  document.getElementById("batchFileInput").addEventListener("change", async (e) => {
+    if (e.target.files && e.target.files.length > 0) {
+      await addFilesToBatchUpload(e.target.files);
+      e.target.value = "";
+    }
+  });
+  document.getElementById("btnRunBatchClassify").addEventListener("click", () => runBatchAiClassification());
+  document.getElementById("btnCommitBatchUpload").addEventListener("click", commitBatchUpload);
+  const batchList = document.getElementById("batchUploadList");
+  batchList.addEventListener("change", (e) => {
+    const check = e.target.closest("[data-batch-select]");
+    if (check) {
+      const it = state.batchUpload.items.find((x) => x.clientId === check.dataset.batchSelect);
+      if (it) {
+        it.selected = check.checked;
+        renderBatchUploadModal();
+      }
+      return;
+    }
+    const catSel = e.target.closest("[data-batch-cat]");
+    if (catSel) {
+      const it = state.batchUpload.items.find((x) => x.clientId === catSel.dataset.batchCat);
+      if (it) {
+        it.category = catSel.value;
+        if (it.category === "stickers" && it.moods.length === 0 && it.tags.length > 0) {
+          it.moods = [...it.tags];
+        } else if (it.category !== "stickers" && it.tags.length === 0 && it.moods.length > 0) {
+          it.tags = [...it.moods];
+        }
+        renderBatchUploadModal();
+      }
+    }
+  });
+  batchList.addEventListener("input", (e) => {
+    const sumInput = e.target.closest("[data-batch-summary]");
+    if (sumInput) {
+      const it = state.batchUpload.items.find((x) => x.clientId === sumInput.dataset.batchSummary);
+      if (it) it.summary = sumInput.value;
+    }
+  });
+  batchList.addEventListener("click", (e) => {
+    const rmBtn = e.target.closest("[data-batch-remove-tag]");
+    if (rmBtn) {
+      const it = state.batchUpload.items.find((x) => x.clientId === rmBtn.dataset.batchRemoveTag);
+      const val = rmBtn.dataset.tagVal;
+      if (it && val) {
+        it.moods = (it.moods || []).filter((t) => t !== val);
+        it.tags = (it.tags || []).filter((t) => t !== val);
+        renderBatchUploadModal();
+      }
+      return;
+    }
+    const addBtn = e.target.closest("[data-batch-quick-mood]");
+    if (addBtn) {
+      const it = state.batchUpload.items.find((x) => x.clientId === addBtn.dataset.batchQuickMood);
+      const val = addBtn.dataset.tagVal;
+      if (it && val) {
+        if (!it.moods.includes(val)) it.moods.push(val);
+        if (!it.tags.includes(val)) it.tags.push(val);
+        renderBatchUploadModal();
+      }
+    }
+  });
+  batchList.addEventListener("keydown", (e) => {
+    const input = e.target.closest("[data-batch-add-tag]");
+    if (!input) return;
+    if (e.key !== "Enter" && e.key !== "," && e.key !== "，") return;
+    e.preventDefault();
+    const it = state.batchUpload.items.find((x) => x.clientId === input.dataset.batchAddTag);
+    const added = splitTags(input.value).filter((t) => !STICKER_TAG_RE.test(t));
+    if (it && added.length > 0) {
+      for (const t of added) {
+        if (it.category === "stickers") {
+          if (!it.moods.includes(t)) it.moods.push(t);
+        }
+        if (!it.tags.includes(t)) it.tags.push(t);
+      }
+      renderBatchUploadModal();
+    }
+  });
+
   document.getElementById("btnUploadAsset").addEventListener("click", () => openUploadModal());
+  const uploadCategory = document.getElementById("uploadCategory");
   const uploadAsSticker = document.getElementById("uploadAsSticker");
+  if (uploadCategory) {
+    uploadCategory.addEventListener("change", () => {
+      const isSt = uploadCategory.value === "stickers";
+      if (uploadAsSticker) uploadAsSticker.checked = isSt;
+      const wrap = document.getElementById("uploadStickerMoodWrap");
+      if (wrap) wrap.hidden = !isSt;
+    });
+  }
   if (uploadAsSticker) {
     uploadAsSticker.addEventListener("change", () => {
       const wrap = document.getElementById("uploadStickerMoodWrap");
       if (wrap) wrap.hidden = !uploadAsSticker.checked;
+      if (uploadCategory) {
+        if (uploadAsSticker.checked) uploadCategory.value = "stickers";
+        else if (uploadCategory.value === "stickers") uploadCategory.value = "wardrobe";
+      }
     });
   }
   document.getElementById("btnPickUploadFile").addEventListener("click", () => {
@@ -5223,7 +6658,9 @@ function setupEvents() {
     btn.disabled = true;
     btn.textContent = "上传中...";
     try {
-      const isSticker = Boolean(document.getElementById("uploadAsSticker")?.checked);
+      const selectedCat = document.getElementById("uploadCategory")?.value || "wardrobe";
+      const isSticker = selectedCat === "stickers" || Boolean(document.getElementById("uploadAsSticker")?.checked);
+      const finalCategory = isSticker ? "stickers" : selectedCat;
       const moodKeywords = splitTags(document.getElementById("uploadStickerMood")?.value || "");
       const rawTags = splitTags(document.getElementById("uploadTags").value);
       const finalTags = isSticker
@@ -5236,6 +6673,7 @@ function setupEvents() {
       form.append("file", draft.file, draft.file.name || "image.jpg");
       if (draft.thumbBlob) form.append("thumb", draft.thumbBlob, "thumb.webp");
       form.append("personaId", state.activePersonaId);
+      form.append("category", finalCategory);
       form.append("summary", summaryVal);
       form.append("tags", finalTags.join(", "));
       form.append("filename", document.getElementById("uploadFilename").value.trim() || draft.file.name);
@@ -5327,6 +6765,7 @@ function setupEvents() {
       updateThemeSettings({ wallpaperAssetId: asset.id });
       showToast("已设为星云氛围壁纸");
     } else if (action === "edit") {
+      populateCategorySelect(document.getElementById("assetEditCategory"), resolveAssetCategory(asset));
       document.getElementById("assetEditSummary").value = asset.summary || "";
       document.getElementById("assetEditTags").value = (asset.tags || []).join(", ");
       document.getElementById("lightboxEditForm").hidden = false;
@@ -5358,12 +6797,21 @@ function setupEvents() {
     const btn = document.getElementById("assetEditSave");
     btn.disabled = true;
     try {
+      const nextCategory = document.getElementById("assetEditCategory")?.value || "wardrobe";
+      let nextTags = splitTags(document.getElementById("assetEditTags").value);
+      if (nextCategory === "stickers") {
+        if (!nextTags.some((t) => STICKER_TAG_RE.test(t))) nextTags.unshift("sticker");
+      } else {
+        // Moving out of stickers: strip the legacy sticker marker tag so it leaves the sticker category cleanly.
+        nextTags = nextTags.filter((t) => !STICKER_TAG_RE.test(t));
+      }
       const res = await api(`/api/assets/${encodeURIComponent(asset.id)}?personaId=${encodeURIComponent(asset.personaId)}`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          category: nextCategory,
           summary: document.getElementById("assetEditSummary").value.trim(),
-          tags: splitTags(document.getElementById("assetEditTags").value)
+          tags: nextTags
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -5372,7 +6820,7 @@ function setupEvents() {
         return;
       }
       document.getElementById("lightboxEditForm").hidden = true;
-      showToast("已保存摘要与标签");
+      showToast("已保存分类、摘要与标签");
       await refreshVault();
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) showToast(`保存失败：${err.message}`);
@@ -5566,6 +7014,9 @@ function setupEvents() {
     }
     const closers = [
       ["themeModal", () => closeModal("themeModal")],
+      ["stickerMoodModal", closeStickerMoodModal],
+      ["categoryModal", closeCategoryModal],
+      ["batchUploadModal", closeBatchUploadModal],
       ["lightboxModal", closeLightbox],
       ["approvalModal", closeApprovalModal],
       ["memoryModal", closeMemoryModal],

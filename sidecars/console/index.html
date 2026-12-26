@@ -146,12 +146,15 @@
 
         <div id="uploadQueueBox" class="stack" style="display:none">
           <div id="uploadQueueSummary" class="muted"></div>
-          <div class="grid2">
-            <label class="field">语义摘要（单文件必填；多文件将作为统一说明前缀）
+          <div class="grid3">
+            <label class="field">所属大类
+              <select id="aUploadCategory"></select>
+            </label>
+            <label class="field">语义摘要（单文件可选；多文件作为说明前缀）
               <input id="aUploadSummary" placeholder="例如：Gemini 新形态高清立绘" />
             </label>
-            <label class="field">标签（逗号分隔）
-              <input id="aUploadTags" placeholder="立绘, 新衣服, 素材" />
+            <label class="field">标签 / 情绪词（逗号分隔）
+              <input id="aUploadTags" placeholder="立绘, 新衣服 或 开心, 贴贴" />
             </label>
           </div>
           <div id="uploadProgressWrap" class="progress-bar" style="display:none">
@@ -164,21 +167,54 @@
               <span>入库后立即同步上云</span>
             </label>
             <div class="row">
-              <button id="btnCancelUpload" class="btn-secondary btn-sm">取消</button>
-              <button id="btnConfirmUpload" class="btn-primary btn-sm">开始入库</button>
+              <button id="btnQueueToAiClassify" class="btn-secondary btn-sm" type="button">AI 自动分类导入</button>
+              <button id="btnCancelUpload" class="btn-secondary btn-sm" type="button">取消</button>
+              <button id="btnConfirmUpload" class="btn-primary btn-sm" type="button">直接入库</button>
             </div>
           </div>
         </div>
       </div>
 
       <div class="card">
+        <div id="assetCategoryBar" class="desktop-cat-bar" role="tablist" aria-label="资源库大类"></div>
+
+        <div id="assetShelfWrap" class="desktop-shelf-wrap" hidden>
+          <div class="desktop-shelf-head">
+            <button id="btnToggleAssetShelf" type="button" class="desktop-shelf-toggle" aria-expanded="true">
+              <span class="desktop-shelf-title">
+                <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                <span>分类收纳架</span>
+                <small id="assetShelfSummary" class="mono muted"></small>
+              </span>
+              <svg class="ui-ico caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <button id="btnShelfNewCategory" type="button" class="btn-ghost btn-sm">+ 新建大类</button>
+          </div>
+          <div id="assetShelfGrid" class="desktop-shelf-grid"></div>
+        </div>
+
+        <div id="desktopStickerStudioBar" class="desktop-sticker-bar" hidden>
+          <div class="desktop-sticker-head">
+            <div class="desktop-sticker-copy">
+              <strong>表情包情绪库</strong>
+              <small id="desktopStickerMeta" class="muted">按情绪关键词分组管理，与手机端 PWA 实时互通</small>
+            </div>
+            <div class="row" style="gap:6px">
+              <button id="btnDesktopRetagStickers" type="button" class="btn-secondary btn-sm" hidden>AI 补标情绪</button>
+              <button id="btnDesktopBatchStickers" type="button" class="btn-primary btn-sm">批量导入 · 自动分类</button>
+            </div>
+          </div>
+          <div id="desktopStickerMoodChips" class="chips"></div>
+        </div>
+
         <div class="row">
           <div class="search-box">
             <span class="search-ico">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
             </span>
-            <input id="aSearch" placeholder="按文件名、摘要或形态关键词搜索..." />
+            <input id="aSearch" placeholder="按文件名、摘要、标签或情绪关键词搜索..." />
           </div>
+          <button id="btnOpenDesktopBatchClassify" type="button" class="btn-secondary btn-sm" title="批量导入多张图片并自动分类">AI 批量导入</button>
           <button id="btnToggleAssetView" class="btn-secondary btn-icon" title="切换画廊 / 列表视图">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           </button>

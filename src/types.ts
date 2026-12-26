@@ -119,11 +119,31 @@ export interface AssetRecord {
   size: number;
   summary: string;
   tags: string[];
+  /** Optional top-level gallery category: "wardrobe", "stickers", or custom ID ("cat-..."). */
+  category?: string;
   linkedMemoryIds: string[];
   createdAt: string;
   updatedAt: string;
   deviceId: string;
   archived: boolean;
+}
+
+export interface GalleryCategory {
+  id: string;
+  name: string;
+  icon?: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PersonaGalleryConfig {
+  schemaVersion: 1;
+  personaId: string;
+  categories: GalleryCategory[];
+  stickerMoods: string[];
+  updatedAt: string;
+  updatedByDevice: string;
 }
 
 export type VaultEventOp =
@@ -169,6 +189,7 @@ export interface SyncState {
   remoteEventEtags: Record<string, string>;
   remotePersonaEtags?: Record<string, string>;
   remoteHandoffEtags?: Record<string, string>;
+  remoteGalleryConfigEtags?: Record<string, string>;
   remotePersonaVersions: Record<string, number>;
   uploadedEventBytes: Record<string, number>;
 }

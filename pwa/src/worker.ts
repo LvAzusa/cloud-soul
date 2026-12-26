@@ -7,6 +7,7 @@ import {
 } from "./auth.ts";
 import {
   ChatError,
+  classifyAssetsWithAi,
   generateDailyStatus,
   generateRollingSummary,
   planRollingSummary,
@@ -15,6 +16,7 @@ import {
   summarizeHandoffFromChat,
   summarizeMemory,
   type ChatRequestBody,
+  type ClassifyAssetsRequestBody,
   type HandoffSummaryRequestBody,
   type MemorySummaryRequestBody
 } from "./chat.ts";
@@ -50,11 +52,13 @@ import {
   loadSession,
   parseTagsInput,
   readDailyStatus,
+  readGalleryConfig,
   readHandoff,
   readOutfit,
   resolveDailySlotKey,
   safeRasterImageMime,
   saveDailyStatus,
+  saveGalleryConfig,
   saveHandoff,
   saveMemory,
   saveOutfit,
@@ -391,13 +395,15 @@ async function handleRequest(
             return json({ ok: false, error: `Persona "${targetId}" not found in R2` }, 404);
           }
 
-          const [handoff, outfit, dailyStatus, allApprovals, resolved] = await Promise.all([
-            readHandoff(bucket, prefix, targetId),
-            readOutfit(bucket, prefix, targetId),
-            readDailyStatus(bucket, prefix, targetId),
-            listApprovals(bucket, prefix),
-            loadRuntimeConfig(env)
-          ]);
+          const [handoff, outfit, dailyStatus, galleryConfig, allApprovals, resolved] =
+            await Promise.all([
+              readHandoff(bucket, prefix, targetId),
+              readOutfit(bucket, prefix, targetId),
+              readDailyStatus(bucket, prefix, targetId),
+              readGalleryConfig(bucket, prefix, targetId),
+              listApprovals(bucket, prefix),
+              loadRuntimeConfig(env)
+            ]);
           const approvals = allApprovals.filter((item) => item.personaId === targetId);
           const config = resolved.config;
 
@@ -414,6 +420,7 @@ async function handleRequest(
               handoff,
               outfit,
               dailyStatus,
+              galleryConfig,
               approvals,
               endpoints: listEndpointSummaries(config),
               summaryEndpointId: config.summaryEndpointId ?? null,
@@ -807,6 +814,73 @@ async function handleRequest(
           }
         }
 
+        // GET / PUT /api/gallery/config — custom gallery categories & sticker moods
+        if (pathname === "/api/gallery/config") {
+          if (request.method === "GET") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            const galleryConfig = await readGalleryConfig(bucket, prefix, persona.id);
+            return json({ ok: true, galleryConfig });
+          }
+          if (request.method === "PUT") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            const persona = await resolvePersonaId(
+              bucket,
+              prefix,
+              body.personaId ?? url.searchParams.get("personaId")
+            );
+            if ("response" in persona) return persona.response;
+            if (body.categories !== undefined && !Array.isArray(body.categories)) {
+              return json({ ok: false, error: "categories 必须是数组" }, 400);
+            }
+            if (body.stickerMoods !== undefined && !Array.isArray(body.stickerMoods)) {
+              return json({ ok: false, error: "stickerMoods 必须是数组" }, 400);
+            }
+            try {
+              const galleryConfig = await saveGalleryConfig(bucket, prefix, {
+                personaId: persona.id,
+                deviceId,
+                categories: body.categories,
+                stickerMoods: body.stickerMoods
+              });
+              return json({ ok: true, galleryConfig });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+        }
+
+        // POST /api/assets/classify — batch AI classification for stickers & gallery assets
+        if (pathname === "/api/assets/classify" && request.method === "POST") {
+          const body = await parseJsonObject(request);
+          if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+          const classifyBody = body as ClassifyAssetsRequestBody;
+          const persona = await resolvePersonaId(
+            bucket,
+            prefix,
+            classifyBody.personaId ?? url.searchParams.get("personaId")
+          );
+          if ("response" in persona) return persona.response;
+          const [vault, galleryConfig, resolved] = await Promise.all([
+            loadPersonaVault(bucket, prefix, persona.id),
+            readGalleryConfig(bucket, prefix, persona.id),
+            loadRuntimeConfig(env)
+          ]);
+          if (!vault) {
+            return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
+          }
+          try {
+            const result = await classifyAssetsWithAi(resolved.config, vault, galleryConfig, {
+              ...classifyBody,
+              personaId: persona.id
+            });
+            return json({ ok: true, ...result });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+
         // POST /api/assets — mobile multipart image upload (feature-gated)
         if (pathname === "/api/assets" && request.method === "POST") {
           const contentType = request.headers.get("content-type") || "";
@@ -887,6 +961,8 @@ async function handleRequest(
               bytes,
               summary: typeof form.get("summary") === "string" ? String(form.get("summary")) : "",
               tags: parseTagsInput(form.get("tags")),
+              category:
+                typeof form.get("category") === "string" ? String(form.get("category")) : undefined,
               thumbBytes
             });
             return json(
@@ -986,6 +1062,9 @@ async function handleRequest(
           if (body.tags !== undefined && !Array.isArray(body.tags)) {
             return json({ ok: false, error: "tags 必须是字符串数组" }, 400);
           }
+          if (body.category !== undefined && typeof body.category !== "string") {
+            return json({ ok: false, error: "category 必须是字符串" }, 400);
+          }
           if (body.linkedMemoryIds !== undefined && !Array.isArray(body.linkedMemoryIds)) {
             return json({ ok: false, error: "linkedMemoryIds 必须是字符串数组" }, 400);
           }
@@ -996,6 +1075,7 @@ async function handleRequest(
               assetId,
               summary: typeof body.summary === "string" ? body.summary : undefined,
               tags: Array.isArray(body.tags) ? parseTagsInput(body.tags, 16) : undefined,
+              category: typeof body.category === "string" ? body.category : undefined,
               linkedMemoryIds: Array.isArray(body.linkedMemoryIds)
                 ? cleanStringList(body.linkedMemoryIds, 100, 200)
                 : undefined

@@ -859,8 +859,8 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v21";'));
-  assert.equal(sw.includes("cloud-soul-shell-v20"), false);
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v24";'));
+  assert.equal(sw.includes("cloud-soul-shell-v23"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
   assert.ok(consoleApp.includes('rel="noopener noreferrer"'));
@@ -870,4 +870,61 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
     scripts?: Record<string, string>;
   };
   assert.equal(pkg.scripts?.pretest, "npm run build");
+});
+
+test("gallery-categories.json and AssetRecord.category sync bidirectionally across devices", async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-gal-a-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-gal-b-"));
+  const storeA = new VaultStore(dirA);
+  const storeB = new VaultStore(dirB);
+  const cloud = new InMemoryObjectStorage();
+  try {
+    const persona = storeA.savePersona({ id: "luna", name: "Luna", systemPrompt: "sys" });
+    const cfgA = storeA.saveGalleryConfig(persona.id, {
+      categories: [{ name: "设定图", icon: "palette", description: "立绘与三视图" }],
+      stickerMoods: ["开心", "傲娇", "摸鱼"]
+    });
+    const customId = cfgA.categories[0].id;
+    const savedAsset = storeA.saveAssetFromBuffer({
+      personaId: persona.id,
+      filename: "sheet.png",
+      buffer: Buffer.from("sheet-bytes"),
+      summary: "服装设定图",
+      category: customId,
+      tags: ["设定"]
+    });
+    assert.equal(savedAsset.category, customId);
+
+    const engineA = new CloudSyncEngine(storeA, cloud);
+    await engineA.syncAll();
+
+    const engineB = new CloudSyncEngine(storeB, cloud);
+    await engineB.syncAll();
+
+    const cfgB = storeB.getGalleryConfig(persona.id);
+    assert.equal(cfgB.categories.length, 1);
+    assert.equal(cfgB.categories[0].id, customId);
+    assert.equal(cfgB.categories[0].name, "设定图");
+    assert.deepEqual(cfgB.stickerMoods, ["开心", "傲娇", "摸鱼"]);
+
+    const syncedAssetsB = storeB.listAssets({ personaId: persona.id });
+    assert.equal(syncedAssetsB.length, 1);
+    assert.equal(syncedAssetsB[0].category, customId);
+
+    // Device B adds a new category and syncs back to A.
+    storeB.saveGalleryConfig(persona.id, {
+      categories: [...cfgB.categories, { name: "旅行日记", icon: "camera" }]
+    });
+    await engineB.syncAll();
+    await engineA.syncAll();
+
+    const cfgA2 = storeA.getGalleryConfig(persona.id);
+    assert.equal(cfgA2.categories.length, 2);
+    assert.equal(cfgA2.categories[1].name, "旅行日记");
+  } finally {
+    storeA.close();
+    storeB.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
 });

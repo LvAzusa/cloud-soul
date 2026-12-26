@@ -65,7 +65,8 @@ export class LocalSearchIndex {
         device_id TEXT NOT NULL,
         archived INTEGER NOT NULL DEFAULT 0,
         source TEXT NOT NULL DEFAULT 'user',
-        mood TEXT
+        mood TEXT,
+        category TEXT
       );
 
       CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
@@ -77,7 +78,7 @@ export class LocalSearchIndex {
       );
     `);
 
-    // Safe migration for existing SQLite databases created before source/mood columns
+    // Safe migration for existing SQLite databases created before source/mood/category columns
     const cols = this.db.prepare("PRAGMA table_info(memories)").all() as Array<{ name?: string }>;
     const colNames = new Set(cols.map((c) => String(c.name || "")));
     if (!colNames.has("source")) {
@@ -85,6 +86,12 @@ export class LocalSearchIndex {
     }
     if (!colNames.has("mood")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN mood TEXT");
+    }
+
+    const assetCols = this.db.prepare("PRAGMA table_info(assets)").all() as Array<{ name?: string }>;
+    const assetColNames = new Set(assetCols.map((c) => String(c.name || "")));
+    if (!assetColNames.has("category")) {
+      this.db.exec("ALTER TABLE assets ADD COLUMN category TEXT");
     }
   }
 
@@ -182,8 +189,8 @@ export class LocalSearchIndex {
     const stmt = this.db.prepare(`
       INSERT INTO assets (
         id, persona_id, sha256, filename, mime_type, size, summary,
-        tags_json, linked_memories_json, created_at, updated_at, device_id, archived
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        tags_json, linked_memories_json, created_at, updated_at, device_id, archived, category
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         persona_id = excluded.persona_id,
         sha256 = excluded.sha256,
@@ -195,7 +202,8 @@ export class LocalSearchIndex {
         linked_memories_json = excluded.linked_memories_json,
         updated_at = excluded.updated_at,
         device_id = excluded.device_id,
-        archived = excluded.archived
+        archived = excluded.archived,
+        category = excluded.category
     `);
     stmt.run(
       asset.id,
@@ -210,7 +218,8 @@ export class LocalSearchIndex {
       asset.createdAt,
       asset.updatedAt,
       asset.deviceId,
-      asset.archived ? 1 : 0
+      asset.archived ? 1 : 0,
+      asset.category ?? null
     );
 
     this.db.prepare("DELETE FROM assets_fts WHERE id = ?").run(asset.id);
@@ -394,6 +403,7 @@ function rowToMemory(row: Record<string, unknown>): MemoryItem {
 }
 
 function rowToAsset(row: Record<string, unknown>): AssetRecord {
+  const category = typeof row.category === "string" && row.category.trim() ? row.category.trim() : undefined;
   return {
     id: String(row.id),
     personaId: String(row.persona_id),
@@ -403,6 +413,7 @@ function rowToAsset(row: Record<string, unknown>): AssetRecord {
     size: Number(row.size),
     summary: String(row.summary),
     tags: JSON.parse(String(row.tags_json || "[]")) as string[],
+    ...(category ? { category } : {}),
     linkedMemoryIds: JSON.parse(String(row.linked_memories_json || "[]")) as string[],
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

@@ -33,6 +33,10 @@ const state = {
   memView: localStorage.getItem("cs_mem_view") || "cards",
   memOrder: localStorage.getItem("cs_mem_order") || "desc",
   assetTag: "",
+  assetCategory: "all",
+  assetShelfExpanded: localStorage.getItem("cs_desktop_shelf_expanded") !== "false",
+  stickerMoodFilter: "全部情绪",
+  galleryConfig: { categories: [], stickerMoods: ["开心", "傲娇", "贴贴", "晚安", "吃醋", "害羞", "生气", "委屈"] },
   assetView: localStorage.getItem("cs_asset_view") || "grid",
   autoSyncWrite: localStorage.getItem("cs_auto_sync_write") !== "false",
   pendingFiles: [],
@@ -77,7 +81,15 @@ const UI_ICON_PATHS = {
   cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
   file: '<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>',
   bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
-  sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>'
+  sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  hanger: '<path d="M12 6a2 2 0 1 0-2-2c0 1.4 2 2 2 3.5V9"/><path d="M12 9 3.8 14.8A1.5 1.5 0 0 0 4.7 17.5h14.6a1.5 1.5 0 0 0 .9-2.7L12 9Z"/>',
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/>',
+  camera: '<path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>',
+  palette: '<path d="M12 22a10 10 0 1 1 10-10c0 3.5-2.5 5-5 5h-2a2 2 0 0 0-1.7 3c.3.5.4.9.4 1.2A1.8 1.8 0 0 1 12 22z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/><circle cx="17.5" cy="11.5" r="1"/>',
+  moon: '<path d="M21 12.8A8.7 8.7 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  tag: '<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V4a1 1 0 0 1 1-1h9l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>'
 };
 
 function uiIcon(name, size = 13) {
@@ -2913,30 +2925,398 @@ $("btnFilterAutoMem").addEventListener("click", () => {
   loadMemories();
 });
 
-// ---- Assets Gallery, Thumbnails, Drag-and-Drop & Lightbox ----
+// ---- Assets Gallery (A+B Hybrid Categories, Sticker Studio, AI Classify & Lightbox) ----
+
+const DESKTOP_STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
+const DESKTOP_DEFAULT_MOODS = ["开心", "傲娇", "贴贴", "晚安", "吃醋", "害羞", "生气", "委屈"];
+const DESKTOP_CAT_ICONS = ["folder", "camera", "palette", "sparkles", "heart", "moon", "star", "image", "tag", "bookmark"];
+const DESKTOP_LEGACY_EMOJI_MAP = {
+  "📷": "camera",
+  "🎨": "palette",
+  "✨": "sparkles",
+  "🎀": "heart",
+  "🌙": "moon",
+  "💌": "bookmark",
+  "🐾": "smile",
+  "👗": "hanger",
+  "🗂️": "folder",
+  "🗂": "folder"
+};
+
+function normalizeDesktopCatIcon(raw, fallback = "folder") {
+  const key = String(raw || "").trim();
+  if (UI_ICON_PATHS[key]) return key;
+  if (DESKTOP_LEGACY_EMOJI_MAP[key]) return DESKTOP_LEGACY_EMOJI_MAP[key];
+  return fallback;
+}
+
+function getDesktopGalleryConfig() {
+  const cfg = state.galleryConfig || {};
+  const categories = Array.isArray(cfg.categories) ? cfg.categories : [];
+  const stickerMoods =
+    Array.isArray(cfg.stickerMoods) && cfg.stickerMoods.length > 0
+      ? cfg.stickerMoods
+      : [...DESKTOP_DEFAULT_MOODS];
+  return { categories, stickerMoods };
+}
+
+function resolveDesktopAssetCategory(asset) {
+  if (!asset) return "wardrobe";
+  if (
+    asset.category === "stickers" ||
+    (Array.isArray(asset.tags) && asset.tags.some((t) => DESKTOP_STICKER_TAG_RE.test(String(t || "").trim())))
+  ) {
+    return "stickers";
+  }
+  const { categories } = getDesktopGalleryConfig();
+  if (asset.category && categories.some((c) => c.id === asset.category)) {
+    return asset.category;
+  }
+  return "wardrobe";
+}
+
+function getDesktopAssetMoods(asset) {
+  if (!asset || !Array.isArray(asset.tags)) return [];
+  return asset.tags
+    .map((t) => String(t || "").trim())
+    .filter((t) => t && !DESKTOP_STICKER_TAG_RE.test(t));
+}
+
+function getDesktopCatMeta(catId) {
+  if (catId === "all") return { id: "all", name: "全部", icon: "grid", builtin: true };
+  if (catId === "wardrobe") return { id: "wardrobe", name: "衣橱立绘", icon: "hanger", builtin: true };
+  if (catId === "stickers") return { id: "stickers", name: "表情包", icon: "smile", builtin: true };
+  const found = getDesktopGalleryConfig().categories.find((c) => c.id === catId);
+  if (found) return { ...found, icon: normalizeDesktopCatIcon(found.icon, "folder"), builtin: false };
+  return { id: "wardrobe", name: "衣橱立绘", icon: "hanger", builtin: true };
+}
+
+function buildDesktopCategoryOptionsHtml(selectedId = "wardrobe", opts = {}) {
+  const { categories } = getDesktopGalleryConfig();
+  const list = [];
+  if (opts.includeAuto) {
+    list.push({ value: "stickers", label: "表情包（AI 自动标注情绪词）" });
+    list.push({ value: "auto", label: "AI 自动判断大类（混传推荐）" });
+    list.push({ value: "wardrobe", label: "衣橱立绘" });
+  } else {
+    list.push({ value: "wardrobe", label: "衣橱立绘" });
+    list.push({ value: "stickers", label: "表情包" });
+  }
+  for (const cat of categories) {
+    list.push({ value: cat.id, label: cat.name });
+  }
+  const valid = new Set(list.map((o) => o.value));
+  const chosen = valid.has(selectedId) ? selectedId : list[0].value;
+  return list
+    .map((o) => `<option value="${esc(o.value)}" ${o.value === chosen ? "selected" : ""}>${esc(o.label)}</option>`)
+    .join("");
+}
+
+function populateDesktopUploadCategorySelect() {
+  const sel = $("aUploadCategory");
+  if (!sel) return;
+  const preferred = state.assetCategory !== "all" ? state.assetCategory : "wardrobe";
+  sel.innerHTML = buildDesktopCategoryOptionsHtml(preferred);
+  syncNativeSelect(sel);
+}
+
+async function persistDesktopGalleryConfig(patch) {
+  const pid = getCurrentVaultPersonaId();
+  if (!pid) throw new Error("请先选择人设");
+  const current = getDesktopGalleryConfig();
+  const data = await api("/api/gallery/config", {
+    method: "PUT",
+    body: JSON.stringify({
+      personaId: pid,
+      categories: patch.categories !== undefined ? patch.categories : current.categories,
+      stickerMoods: patch.stickerMoods !== undefined ? patch.stickerMoods : current.stickerMoods
+    })
+  });
+  if (data.galleryConfig) state.galleryConfig = data.galleryConfig;
+  populateDesktopUploadCategorySelect();
+  return state.galleryConfig;
+}
 
 async function loadAssets() {
   const pid = getCurrentVaultPersonaId();
   if (!pid) {
     state.assets = [];
-    renderAssetTagChips();
-    renderAssets();
+    state.galleryConfig = { categories: [], stickerMoods: [...DESKTOP_DEFAULT_MOODS] };
+    renderAssetsAll();
     return;
   }
   const q = $("aSearch").value.trim();
   const qs = new URLSearchParams();
   qs.set("personaId", pid);
   if (q) qs.set("q", q);
-  const { assets } = await api("/api/assets?" + qs.toString());
-  state.assets = assets;
+  const [assetsRes, cfgRes] = await Promise.all([
+    api("/api/assets?" + qs.toString()),
+    api("/api/gallery/config?personaId=" + encodeURIComponent(pid)).catch(() => null)
+  ]);
+  state.assets = assetsRes.assets || [];
+  if (cfgRes && cfgRes.galleryConfig) {
+    state.galleryConfig = cfgRes.galleryConfig;
+  }
   if (!q && pid === state.activePersonaId) {
-    state.heroAssets = assets;
+    state.heroAssets = state.assets;
   }
   updateThumbBackfillBar();
+  populateDesktopUploadCategorySelect();
+  renderAssetsAll();
+  renderHeroPersona();
+  renderMemories();
+}
+
+function renderAssetsAll() {
+  const counts = renderAssetCategoryBar();
+  renderAssetShelf(counts);
+  renderDesktopStickerStudio();
   renderAssetTagChips();
   renderAssets();
-  renderHeroPersona();
-  renderMemories(); // Keep bi-directional mini thumbnails fresh
+}
+
+function assetsInDesktopCategory(list, catId) {
+  if (catId === "all") return list;
+  return list.filter((a) => resolveDesktopAssetCategory(a) === catId);
+}
+
+function renderAssetCategoryBar() {
+  const bar = $("assetCategoryBar");
+  const { categories } = getDesktopGalleryConfig();
+  const counts = new Map([["all", state.assets.length], ["wardrobe", 0], ["stickers", 0]]);
+  for (const c of categories) counts.set(c.id, 0);
+  for (const a of state.assets) {
+    const cid = resolveDesktopAssetCategory(a);
+    counts.set(cid, (counts.get(cid) || 0) + 1);
+  }
+  const validIds = new Set(["all", "wardrobe", "stickers", ...categories.map((c) => c.id)]);
+  if (!validIds.has(state.assetCategory)) state.assetCategory = "all";
+  if (!bar) return counts;
+
+  const tabs = [
+    { id: "all", icon: "grid", name: "全部", count: counts.get("all") || 0, custom: false },
+    { id: "wardrobe", icon: "hanger", name: "衣橱立绘", count: counts.get("wardrobe") || 0, custom: false },
+    { id: "stickers", icon: "smile", name: "表情包", count: counts.get("stickers") || 0, custom: false },
+    ...categories.map((c) => ({
+      id: c.id,
+      icon: normalizeDesktopCatIcon(c.icon, "folder"),
+      name: c.name,
+      count: counts.get(c.id) || 0,
+      custom: true
+    }))
+  ];
+
+  bar.innerHTML =
+    tabs
+      .map((t) => {
+        const active = t.id === state.assetCategory;
+        return `<div class="desktop-cat-pill-wrap ${active ? "active" : ""}">
+          <button type="button" class="desktop-cat-pill ${active ? "active" : ""}" data-dcat="${esc(t.id)}" role="tab" aria-selected="${active}">
+            <span class="desktop-cat-ico">${uiIcon(t.icon, 13)}</span>
+            <span>${esc(t.name)}</span>
+            <span class="desktop-cat-count mono">${t.count}</span>
+          </button>
+          ${t.custom && active ? `<button type="button" class="desktop-cat-edit-btn" data-edit-dcat="${esc(t.id)}" title="编辑自定义大类">${uiIcon("edit", 12)}</button>` : ""}
+        </div>`;
+      })
+      .join("") +
+    `<button type="button" class="desktop-cat-pill desktop-cat-add" data-new-dcat="1">${uiIcon("plus", 13)}<span>新建大类</span></button>`;
+
+  bar.querySelectorAll("[data-dcat]").forEach((btn) => {
+    btn.onclick = () => {
+      state.assetCategory = btn.dataset.dcat;
+      state.assetTag = "";
+      populateDesktopUploadCategorySelect();
+      renderAssetsAll();
+    };
+  });
+  bar.querySelectorAll("[data-edit-dcat]").forEach((btn) => {
+    btn.onclick = () => openDesktopCategoryModal(btn.dataset.editDcat);
+  });
+  const addBtn = bar.querySelector("[data-new-dcat]");
+  if (addBtn) addBtn.onclick = () => openDesktopCategoryModal(null);
+
+  return counts;
+}
+
+function renderAssetShelf(counts) {
+  const wrap = $("assetShelfWrap");
+  const grid = $("assetShelfGrid");
+  const toggleBtn = $("btnToggleAssetShelf");
+  const summaryEl = $("assetShelfSummary");
+  if (!wrap || !grid) return;
+
+  const shouldShow = state.assetCategory === "all";
+  wrap.hidden = !shouldShow;
+  if (!shouldShow) return;
+
+  const { categories } = getDesktopGalleryConfig();
+  if (summaryEl) summaryEl.textContent = `${2 + categories.length} 个大类`;
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", String(state.assetShelfExpanded));
+    toggleBtn.classList.toggle("is-collapsed", !state.assetShelfExpanded);
+  }
+  grid.hidden = !state.assetShelfExpanded;
+  if (!state.assetShelfExpanded) return;
+
+  const coverFor = (cid) =>
+    state.assets.find((a) => resolveDesktopAssetCategory(a) === cid && isImageAsset(a) && (a.hasThumb || a.cachedLocally)) || null;
+  const items = [
+    {
+      id: "wardrobe",
+      icon: "hanger",
+      name: "衣橱立绘",
+      sub: "换装穿搭与高清原图",
+      count: counts.get("wardrobe") || 0,
+      cover: coverFor("wardrobe"),
+      custom: false
+    },
+    {
+      id: "stickers",
+      icon: "smile",
+      name: "表情包",
+      sub: "按情绪管理 · 自动分类",
+      count: counts.get("stickers") || 0,
+      cover: coverFor("stickers"),
+      custom: false
+    },
+    ...categories.map((c) => ({
+      id: c.id,
+      icon: normalizeDesktopCatIcon(c.icon, "folder"),
+      name: c.name,
+      sub: c.description || "自定义大类",
+      count: counts.get(c.id) || 0,
+      cover: coverFor(c.id),
+      custom: true
+    }))
+  ];
+
+  grid.innerHTML =
+    items
+      .map(
+        (it) => `<div class="desktop-shelf-card" data-shelf-cat="${esc(it.id)}" role="button" tabindex="0">
+          <div class="desktop-shelf-thumb ${it.cover ? "" : "is-empty"}">
+            ${
+              it.cover
+                ? `<img src="${assetThumbUrl(it.cover.id)}" alt="${esc(it.name)}" loading="lazy" />`
+                : `<span class="desktop-shelf-ico">${uiIcon(it.icon, 19)}</span>`
+            }
+          </div>
+          <div class="desktop-shelf-info">
+            <div class="desktop-shelf-title-row">
+              <strong>${esc(it.name)}</strong>
+              <span class="desktop-shelf-count mono">${it.count}</span>
+            </div>
+            <small>${esc(it.sub)}</small>
+          </div>
+          ${it.custom ? `<button type="button" class="desktop-shelf-edit" data-shelf-edit="${esc(it.id)}" title="编辑大类">${uiIcon("edit", 12)}</button>` : ""}
+        </div>`
+      )
+      .join("") +
+    `<button type="button" class="desktop-shelf-card is-new" data-shelf-new="1">
+      <span class="desktop-shelf-new-ico">${uiIcon("plus", 16)}</span>
+      <div class="desktop-shelf-info">
+        <strong>新建自定义大类</strong>
+        <small>按主题收纳摄影、设定图等</small>
+      </div>
+    </button>`;
+
+  grid.querySelectorAll("[data-shelf-cat]").forEach((card) => {
+    card.onclick = (e) => {
+      if (e.target.closest("[data-shelf-edit]")) return;
+      state.assetCategory = card.dataset.shelfCat;
+      state.assetTag = "";
+      populateDesktopUploadCategorySelect();
+      renderAssetsAll();
+    };
+  });
+  grid.querySelectorAll("[data-shelf-edit]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openDesktopCategoryModal(btn.dataset.shelfEdit);
+    };
+  });
+  const newCard = grid.querySelector("[data-shelf-new]");
+  if (newCard) newCard.onclick = () => openDesktopCategoryModal(null);
+}
+
+function renderDesktopStickerStudio() {
+  const bar = $("desktopStickerStudioBar");
+  const chipsEl = $("desktopStickerMoodChips");
+  const metaEl = $("desktopStickerMeta");
+  const retagBtn = $("btnDesktopRetagStickers");
+  if (!bar || !chipsEl) return;
+
+  const isStickers = state.assetCategory === "stickers";
+  bar.hidden = !isStickers;
+  if (!isStickers) return;
+
+  const stickers = assetsInDesktopCategory(state.assets, "stickers");
+  const untagged = stickers.filter((a) => getDesktopAssetMoods(a).length === 0);
+  const { stickerMoods } = getDesktopGalleryConfig();
+  const moodCounts = new Map();
+  for (const m of stickerMoods) moodCounts.set(m, 0);
+  for (const s of stickers) {
+    for (const m of getDesktopAssetMoods(s)) {
+      moodCounts.set(m, (moodCounts.get(m) || 0) + 1);
+    }
+  }
+  const ordered = Array.from(moodCounts.entries()).sort((a, b) => b[1] - a[1]);
+  const validKeys = new Set(["全部情绪", "__untagged__", ...ordered.map(([m]) => m)]);
+  if (!validKeys.has(state.stickerMoodFilter)) state.stickerMoodFilter = "全部情绪";
+
+  if (metaEl) {
+    metaEl.textContent = `共 ${stickers.length} 张表情包${untagged.length ? ` · ${untagged.length} 张待标情绪` : " · 均已归类情绪"}`;
+  }
+  if (retagBtn) {
+    retagBtn.hidden = untagged.length === 0;
+    retagBtn.textContent = `AI 补标情绪 (${untagged.length})`;
+  }
+
+  chipsEl.innerHTML =
+    `<button type="button" class="chip ${state.stickerMoodFilter === "全部情绪" ? "active" : ""}" data-smood="全部情绪">全部情绪 (${stickers.length})</button>` +
+    ordered
+      .map(
+        ([m, cnt]) =>
+          `<button type="button" class="chip ${state.stickerMoodFilter === m ? "active" : ""}" data-smood="${esc(m)}">${esc(m)}${cnt > 0 ? ` (${cnt})` : ""}</button>`
+      )
+      .join("") +
+    (untagged.length
+      ? `<button type="button" class="chip ${state.stickerMoodFilter === "__untagged__" ? "active" : ""}" data-smood="__untagged__">待标注 (${untagged.length})</button>`
+      : "") +
+    `<button type="button" class="chip desktop-chip-add" data-add-smood="1">+ 新增情绪</button>`;
+
+  chipsEl.querySelectorAll("[data-smood]").forEach((btn) => {
+    btn.onclick = () => {
+      state.stickerMoodFilter = btn.dataset.smood;
+      renderDesktopStickerStudio();
+      renderAssets();
+    };
+  });
+  const addMoodBtn = chipsEl.querySelector("[data-add-smood]");
+  if (addMoodBtn) {
+    addMoodBtn.onclick = async () => {
+      const raw = window.prompt("输入要新增的情绪关键词（例如：撒娇、摸鱼、炫耀）：");
+      if (!raw) return;
+      const mood = raw.trim().replace(/^#+/, "").slice(0, 24);
+      if (!mood) return;
+      const current = getDesktopGalleryConfig();
+      if (current.stickerMoods.includes(mood)) {
+        state.stickerMoodFilter = mood;
+        renderAssetsAll();
+        return;
+      }
+      try {
+        await persistDesktopGalleryConfig({ stickerMoods: [...current.stickerMoods, mood] });
+        state.stickerMoodFilter = mood;
+        renderAssetsAll();
+        toast(`已新增情绪关键词「${mood}」`, "ok");
+        await maybeAutoSync();
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    };
+  }
 }
 
 function updateThumbBackfillBar() {
@@ -2986,8 +3366,17 @@ $("btnBackfillThumbs").addEventListener("click", async () => {
 });
 
 function renderAssetTagChips() {
+  const wrap = $("assetTagChips");
+  if (!wrap) return;
+  if (state.assetCategory === "stickers") {
+    wrap.style.display = "none";
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.style.display = "flex";
+  const scoped = assetsInDesktopCategory(state.assets, state.assetCategory);
   const counts = new Map();
-  for (const a of state.assets) {
+  for (const a of scoped) {
     for (const t of a.tags || []) {
       counts.set(t, (counts.get(t) || 0) + 1);
     }
@@ -2999,9 +3388,8 @@ function renderAssetTagChips() {
 
   if (state.assetTag && !counts.has(state.assetTag)) state.assetTag = "";
 
-  const wrap = $("assetTagChips");
   wrap.innerHTML = [
-    `<button class="chip ${state.assetTag === "" ? "active" : ""}" data-atag="">全部 (${state.assets.length})</button>`,
+    `<button class="chip ${state.assetTag === "" ? "active" : ""}" data-atag="">全部 (${scoped.length})</button>`,
     ...topTags.map((t) =>
       `<button class="chip ${state.assetTag === t ? "active" : ""}" data-atag="${esc(t)}">${esc(t)} (${counts.get(t)})</button>`
     )
@@ -3016,21 +3404,87 @@ function renderAssetTagChips() {
   });
 }
 
+function stickerDesktopCardHtml(a, idx) {
+  const moods = getDesktopAssetMoods(a);
+  const label = moods.length ? moods.slice(0, 2).join(" · ") : (a.summary || a.filename.replace(/\.[^.]+$/, ""));
+  const thumb = isImageAsset(a) && (a.hasThumb || a.cachedLocally)
+    ? `<img src="${assetThumbUrl(a.id)}" alt="${esc(label)}" loading="lazy" />`
+    : `<div class="cloud-placeholder">${uiTile("cloud", 16)}</div>`;
+  return `<div class="desktop-sticker-card" data-asset-idx="${idx}">
+    <div class="desktop-sticker-thumb">
+      ${thumb}
+      <button type="button" class="desktop-sticker-edit-btn" data-quick-mood-id="${esc(a.id)}" title="调整情绪关键词">${uiIcon("edit", 12)}</button>
+    </div>
+    <div class="desktop-sticker-label" title="${esc(label)}">${esc(label)}</div>
+  </div>`;
+}
+
 function renderAssets() {
-  const filtered = state.assetTag
-    ? state.assets.filter((a) => (a.tags || []).includes(state.assetTag))
-    : state.assets;
+  const scoped = assetsInDesktopCategory(state.assets, state.assetCategory);
+  const isStickers = state.assetCategory === "stickers";
+  let filtered = scoped;
+  if (isStickers) {
+    if (state.stickerMoodFilter === "__untagged__") {
+      filtered = scoped.filter((a) => getDesktopAssetMoods(a).length === 0);
+    } else if (state.stickerMoodFilter && state.stickerMoodFilter !== "全部情绪") {
+      filtered = scoped.filter((a) => getDesktopAssetMoods(a).includes(state.stickerMoodFilter));
+    }
+  } else if (state.assetTag) {
+    filtered = scoped.filter((a) => (a.tags || []).includes(state.assetTag));
+  }
   state.filteredAssets = filtered;
 
   const container = $("assetContainer");
-  container.className = state.assetView === "grid" ? "asset-grid" : "stack";
+  const isGroupedWall =
+    isStickers &&
+    state.assetView === "grid" &&
+    state.stickerMoodFilter === "全部情绪" &&
+    !$("aSearch").value.trim();
 
   if (!filtered.length) {
-    container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">暂无匹配资源，可拖拽或按 Ctrl+V 粘贴图片入库。</div>`;
+    container.className = "asset-grid";
+    const emptyMsg = isStickers
+      ? "表情包大类暂时为空，点击上方「批量导入 · 自动分类」即可一次上传整套表情包并自动标注情绪。"
+      : "暂无匹配资源，可拖拽、点击上方上传区或按 Ctrl+V 粘贴图片入库。";
+    container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">${emptyMsg}</div>`;
     return;
   }
 
-  if (state.assetView === "grid") {
+  if (isGroupedWall) {
+    container.className = "desktop-sticker-groups";
+    const { stickerMoods } = getDesktopGalleryConfig();
+    const groups = new Map();
+    const untagged = [];
+    filtered.forEach((a, idx) => {
+      const moods = getDesktopAssetMoods(a);
+      if (!moods.length) {
+        untagged.push({ a, idx });
+        return;
+      }
+      const key = moods.find((m) => stickerMoods.includes(m)) || moods[0];
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push({ a, idx });
+    });
+    const ordered = Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
+    let html = "";
+    for (const [mood, list] of ordered) {
+      html += `<section class="desktop-sticker-group">
+        <div class="desktop-sticker-group-head"><strong>${esc(mood)}</strong><span class="mono muted">${list.length} 张</span></div>
+        <div class="desktop-sticker-grid">${list.map(({ a, idx }) => stickerDesktopCardHtml(a, idx)).join("")}</div>
+      </section>`;
+    }
+    if (untagged.length) {
+      html += `<section class="desktop-sticker-group">
+        <div class="desktop-sticker-group-head"><strong>待标注情绪</strong><span class="mono muted">${untagged.length} 张</span></div>
+        <div class="desktop-sticker-grid">${untagged.map(({ a, idx }) => stickerDesktopCardHtml(a, idx)).join("")}</div>
+      </section>`;
+    }
+    container.innerHTML = html;
+  } else if (isStickers && state.assetView === "grid") {
+    container.className = "desktop-sticker-grid";
+    container.innerHTML = filtered.map((a, idx) => stickerDesktopCardHtml(a, idx)).join("");
+  } else if (state.assetView === "grid") {
+    container.className = "asset-grid";
     container.innerHTML = filtered.map((a, idx) => {
       let thumb;
       if (isImageAsset(a)) {
@@ -3042,10 +3496,19 @@ function renderAssets() {
       } else {
         thumb = `<div class="cloud-placeholder">${uiTile("file", 18, "lg")}<div>${esc(a.mimeType.split("/")[1] || "file")}</div></div>`;
       }
+      const cid = resolveDesktopAssetCategory(a);
+      const catMeta = getDesktopCatMeta(cid);
+      const catTagHtml =
+        cid === "stickers"
+          ? `<span class="pill-cat">${uiIcon("smile", 10)} 表情包</span>`
+          : cid !== "wardrobe"
+            ? `<span class="pill-cat">${uiIcon(catMeta.icon, 10)} ${esc(catMeta.name)}</span>`
+            : "";
       return `
         <div class="asset-tile" data-asset-idx="${idx}">
           <div class="asset-thumb">
             ${thumb}
+            ${catTagHtml}
             <span class="pill-top ${a.cachedLocally ? "cached" : ""}">${a.cachedLocally ? "已缓存" : (a.hasThumb ? "缩略图" : "仅云端")}</span>
           </div>
           <div class="asset-tile-body">
@@ -3057,22 +3520,692 @@ function renderAssets() {
       `;
     }).join("");
   } else {
-    container.innerHTML = filtered.map((a, idx) => `
+    container.className = "stack";
+    container.innerHTML = filtered.map((a, idx) => {
+      const cid = resolveDesktopAssetCategory(a);
+      const catMeta = getDesktopCatMeta(cid);
+      const catBadge =
+        cid !== "wardrobe"
+          ? `<span class="badge topic">${uiIcon(catMeta.icon, 11)} ${esc(catMeta.name)}</span>`
+          : "";
+      return `
       <div class="item-card" data-asset-idx="${idx}" style="cursor:pointer">
         <div class="row between">
-          <strong>${esc(a.filename)}</strong>
+          <div class="row" style="gap:6px"><strong>${esc(a.filename)}</strong>${catBadge}</div>
           <span class="badge ${a.cachedLocally ? "ok" : ""}">${a.cachedLocally ? "已缓存" : "仅云端"} · ${formatBytes(a.size)}</span>
         </div>
         <div class="muted">${esc(a.summary)}</div>
         <div class="row" style="gap:4px">${(a.tags || []).map((t) => `<span class="badge">#${esc(t)}</span>`).join("")}</div>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
   }
+
+  container.querySelectorAll("[data-quick-mood-id]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const asset = state.assets.find((x) => x.id === btn.dataset.quickMoodId);
+      if (asset) openDesktopQuickMoodModal(asset);
+    });
+  });
 
   container.querySelectorAll("[data-asset-idx]").forEach((el) => {
     el.addEventListener("click", () => openAssetLightbox(Number(el.dataset.assetIdx)));
   });
 }
+
+// ---- Desktop Custom Category Modal ----
+
+function openDesktopCategoryModal(catId = null) {
+  const { categories } = getDesktopGalleryConfig();
+  const existing = catId ? categories.find((c) => c.id === catId) : null;
+  let chosenIcon = normalizeDesktopCatIcon(existing?.icon, "folder");
+
+  openModal({
+    title: existing ? "编辑自定义大类" : "新建自定义大类",
+    bodyHtml: `
+      <label class="field">大类名称 *
+        <input id="dcName" maxlength="32" value="${esc(existing?.name || "")}" placeholder="例如：日常摄影 / 设定图 / 节日纪念" />
+      </label>
+      <div class="field">
+        <span>大类图标</span>
+        <div class="desktop-icon-grid" id="dcIconGrid">
+          ${DESKTOP_CAT_ICONS.map(
+            (id) =>
+              `<button type="button" class="desktop-icon-pick ${id === chosenIcon ? "active" : ""}" data-dc-icon="${id}" title="${id}">${uiIcon(id, 17)}</button>`
+          ).join("")}
+        </div>
+      </div>
+      <label class="field">简短说明（可选，有助于 AI 自动分类识别）
+        <input id="dcDesc" maxlength="120" value="${esc(existing?.description || "")}" placeholder="例如：外出旅行、美食与风景照片" />
+      </label>
+    `,
+    footerHtml: `
+      <div class="row between" style="width:100%">
+        <div>${existing ? `<button id="dcDelete" type="button" class="btn-danger btn-sm">删除大类</button>` : ""}</div>
+        <div class="row">
+          <button id="dcCancel" type="button" class="btn-secondary">取消</button>
+          <button id="dcSave" type="button" class="btn-primary">保存大类</button>
+        </div>
+      </div>
+    `,
+    onMount: (body, footer) => {
+      body.querySelectorAll("[data-dc-icon]").forEach((btn) => {
+        btn.onclick = () => {
+          chosenIcon = btn.dataset.dcIcon;
+          body.querySelectorAll("[data-dc-icon]").forEach((b) =>
+            b.classList.toggle("active", b.dataset.dcIcon === chosenIcon)
+          );
+        };
+      });
+      footer.querySelector("#dcCancel").onclick = closeModal;
+      const delBtn = footer.querySelector("#dcDelete");
+      if (delBtn && existing) {
+        delBtn.onclick = async () => {
+          const ok = await confirmModal({
+            title: "删除自定义大类",
+            message: `确定删除「${existing.name}」吗？原有图片不会丢失，将自动回到「全部 / 衣橱立绘」。`,
+            confirmLabel: "确认删除",
+            danger: true
+          });
+          if (!ok) return;
+          try {
+            const next = getDesktopGalleryConfig().categories.filter((c) => c.id !== existing.id);
+            await persistDesktopGalleryConfig({ categories: next });
+            if (state.assetCategory === existing.id) state.assetCategory = "all";
+            renderAssetsAll();
+            toast("已删除自定义大类", "ok");
+            await maybeAutoSync();
+          } catch (e) {
+            toast(e.message, "err");
+          }
+        };
+      }
+      footer.querySelector("#dcSave").onclick = async () => {
+        const name = body.querySelector("#dcName").value.trim();
+        const description = body.querySelector("#dcDesc").value.trim();
+        if (!name) {
+          toast("请填写大类名称", "warn");
+          return;
+        }
+        if (["全部", "衣橱立绘", "表情包"].includes(name)) {
+          toast("该名称与内置大类重名，请换一个名称", "warn");
+          return;
+        }
+        try {
+          const cur = getDesktopGalleryConfig().categories;
+          const next = existing
+            ? cur.map((c) => (c.id === existing.id ? { ...c, name, icon: chosenIcon, description } : c))
+            : [...cur, { name, icon: chosenIcon, description }];
+          const saved = await persistDesktopGalleryConfig({ categories: next });
+          if (!existing && saved?.categories?.length) {
+            const created = saved.categories.find((c) => c.name === name);
+            if (created) state.assetCategory = created.id;
+          }
+          closeModal();
+          renderAssetsAll();
+          toast(existing ? "自定义大类已更新" : `已创建大类「${name}」`, "ok");
+          await maybeAutoSync();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    }
+  });
+}
+
+// ---- Desktop Quick Sticker Mood Edit Modal ----
+
+function openDesktopQuickMoodModal(asset) {
+  const { stickerMoods } = getDesktopGalleryConfig();
+  const selected = new Set(getDesktopAssetMoods(asset));
+  const renderChips = () => {
+    const pool = Array.from(new Set([...stickerMoods, ...selected]));
+    return pool
+      .map(
+        (m) =>
+          `<button type="button" class="chip ${selected.has(m) ? "active" : ""}" data-qm-toggle="${esc(m)}">${esc(m)}</button>`
+      )
+      .join("");
+  };
+
+  openModal({
+    title: "调整表情包情绪关键词",
+    bodyHtml: `
+      <div class="desktop-qm-preview">
+        <img src="${assetThumbUrl(asset.id)}" alt="${esc(asset.filename)}" />
+        <div><strong>${esc(asset.filename)}</strong><div class="muted">${esc(asset.summary || "点选下方情绪词即可归类")}</div></div>
+      </div>
+      <div class="field">
+        <span>情绪关键词</span>
+        <div id="qmChipWrap" class="chips">${renderChips()}</div>
+      </div>
+      <label class="field">补充自定义情绪词（逗号分隔）
+        <input id="qmExtra" placeholder="例如：摸鱼, 炫耀" />
+      </label>
+    `,
+    footerHtml: `<button id="qmCancel" type="button" class="btn-secondary">取消</button><button id="qmSave" type="button" class="btn-primary">保存情绪词</button>`,
+    onMount: (body, footer) => {
+      const wire = () => {
+        body.querySelectorAll("[data-qm-toggle]").forEach((btn) => {
+          btn.onclick = () => {
+            const m = btn.dataset.qmToggle;
+            if (selected.has(m)) selected.delete(m);
+            else selected.add(m);
+            body.querySelector("#qmChipWrap").innerHTML = renderChips();
+            wire();
+          };
+        });
+      };
+      wire();
+      footer.querySelector("#qmCancel").onclick = closeModal;
+      footer.querySelector("#qmSave").onclick = async () => {
+        const extra = splitTags(body.querySelector("#qmExtra").value).filter(
+          (t) => !DESKTOP_STICKER_TAG_RE.test(t)
+        );
+        const moods = Array.from(new Set([...selected, ...extra])).slice(0, 14);
+        const finalTags = Array.from(new Set(["sticker", ...moods])).slice(0, 16);
+        try {
+          await api(`/api/assets/${encodeURIComponent(asset.id)}/update`, {
+            method: "POST",
+            body: JSON.stringify({ category: "stickers", tags: finalTags })
+          });
+          if (extra.length) {
+            const cur = getDesktopGalleryConfig();
+            const missing = extra.filter((m) => !cur.stickerMoods.includes(m));
+            if (missing.length) {
+              await persistDesktopGalleryConfig({
+                stickerMoods: [...cur.stickerMoods, ...missing].slice(0, 40)
+              }).catch(() => {});
+            }
+          }
+          closeModal();
+          toast("表情包情绪词已更新", "ok");
+          await maybeAutoSync();
+          await loadAssets();
+        } catch (e) {
+          toast(e.message, "err");
+        }
+      };
+    }
+  });
+}
+
+// ---- Desktop Batch Upload & AI Auto-Classification Modal ----
+
+async function makeDesktopClassifyPreviewDataUrl(blob, maxDim = 384) {
+  const bitmap = await createImageBitmap(blob);
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.76);
+}
+
+function openDesktopBatchUploadModal(opts = {}) {
+  const kind = opts.kind === "retag" ? "retag" : "upload";
+  const initialMode =
+    opts.mode ||
+    (state.assetCategory === "stickers"
+      ? "stickers"
+      : state.assetCategory === "all"
+        ? "auto"
+        : state.assetCategory);
+  const batch = {
+    kind,
+    mode: initialMode,
+    items: [],
+    classifying: false,
+    committing: false,
+    statusText: "",
+    warning: "",
+    autoSync: state.autoSyncWrite
+  };
+
+  const cleanupUrls = () => {
+    for (const it of batch.items) {
+      if (it.previewUrl && it.previewUrl.startsWith("blob:")) URL.revokeObjectURL(it.previewUrl);
+    }
+  };
+
+  const renderModalContent = (body, footer) => {
+    const { categories, stickerMoods } = getDesktopGalleryConfig();
+    const statusBox = body.querySelector("#dbStatus");
+    const listBox = body.querySelector("#dbList");
+    const reRunBtn = body.querySelector("#dbReRun");
+    const commitBtn = footer.querySelector("#dbCommit");
+    const modeSel = body.querySelector("#dbMode");
+
+    if (modeSel) modeSel.disabled = batch.kind === "retag" || batch.classifying || batch.committing;
+    if (statusBox) {
+      const msg = batch.statusText || batch.warning;
+      statusBox.style.display = msg ? "flex" : "none";
+      statusBox.textContent = msg;
+      statusBox.className = `info-bar${batch.warning && !batch.statusText ? " pwa-warn-bar" : ""}`;
+    }
+
+    const selectedCount = batch.items.filter((i) => i.selected).length;
+    if (reRunBtn) {
+      reRunBtn.disabled = batch.items.length === 0 || batch.classifying || batch.committing;
+      reRunBtn.textContent = batch.classifying ? "识别中..." : "重新识别";
+    }
+    if (commitBtn) {
+      commitBtn.disabled = selectedCount === 0 || batch.classifying || batch.committing;
+      commitBtn.textContent = batch.committing
+        ? batch.kind === "retag"
+          ? "保存中..."
+          : "入库中..."
+        : batch.kind === "retag"
+          ? `保存全部标注 (${selectedCount})`
+          : `确认全部入库 (${selectedCount})`;
+    }
+
+    if (!batch.items.length) {
+      listBox.innerHTML = `<div class="empty-state">一次可选整套表情包或多张图片，AI 会自动识别情绪关键词与大类，入库前可随时增删微调。</div>`;
+      return;
+    }
+
+    const catOpts = [
+      { value: "stickers", label: "表情包" },
+      { value: "wardrobe", label: "衣橱立绘" },
+      ...categories.map((c) => ({ value: c.id, label: c.name }))
+    ];
+
+    listBox.innerHTML = batch.items
+      .map((it) => {
+        const isSt = it.category === "stickers";
+        const pills = isSt ? it.moods : it.tags;
+        const quickPool = isSt ? stickerMoods.filter((m) => !pills.includes(m)).slice(0, 6) : [];
+        return `<div class="desktop-batch-card ${it.selected ? "" : "is-excluded"}" data-db-item="${esc(it.clientId)}">
+          <div class="desktop-batch-top">
+            <label class="desktop-batch-check">
+              <input type="checkbox" data-db-sel="${esc(it.clientId)}" ${it.selected ? "checked" : ""} ${batch.committing ? "disabled" : ""} />
+              <img class="desktop-batch-thumb" src="${esc(it.previewUrl)}" alt="${esc(it.filename)}" />
+            </label>
+            <div class="desktop-batch-main">
+              <div class="row between" style="gap:8px">
+                <strong class="desktop-batch-name" title="${esc(it.filename)}">${esc(it.filename)}</strong>
+                ${
+                  batch.kind === "upload"
+                    ? `<select class="desktop-batch-cat" data-db-cat="${esc(it.clientId)}" ${batch.committing ? "disabled" : ""}>
+                        ${catOpts.map((o) => `<option value="${esc(o.value)}" ${o.value === it.category ? "selected" : ""}>${esc(o.label)}</option>`).join("")}
+                      </select>`
+                    : `<span class="badge topic">表情包</span>`
+                }
+              </div>
+              <input type="text" class="desktop-batch-summary" data-db-sum="${esc(it.clientId)}" value="${esc(it.summary || "")}" placeholder="简短描述（可选）" ${batch.committing ? "disabled" : ""} />
+            </div>
+          </div>
+          <div class="desktop-batch-tags">
+            ${pills
+              .map(
+                (t) => `<button type="button" class="desktop-tag-chip is-selected" data-db-rm="${esc(it.clientId)}" data-val="${esc(t)}" ${batch.committing ? "disabled" : ""}>${esc(t)} ×</button>`
+              )
+              .join("")}
+            <input type="text" class="desktop-batch-add-tag" data-db-add="${esc(it.clientId)}" placeholder="${isSt ? "+ 情绪词回车" : "+ 标签回车"}" ${batch.committing ? "disabled" : ""} />
+          </div>
+          ${
+            quickPool.length
+              ? `<div class="desktop-batch-quick">
+                  <span class="muted" style="font-size:11px">快选：</span>
+                  ${quickPool.map((m) => `<button type="button" class="desktop-tag-chip" data-db-q="${esc(it.clientId)}" data-val="${esc(m)}" ${batch.committing ? "disabled" : ""}>+ ${esc(m)}</button>`).join("")}
+                </div>`
+              : ""
+          }
+        </div>`;
+      })
+      .join("");
+  };
+
+  const runClassify = async (body, footer, subset) => {
+    const targets = Array.isArray(subset) && subset.length ? subset : batch.items;
+    if (!targets.length || batch.classifying) return;
+    batch.classifying = true;
+    batch.warning = "";
+    const classifyMode = batch.mode === "stickers" ? "stickers" : "auto";
+    const forcedCat = batch.mode !== "auto" && batch.mode !== "stickers" ? batch.mode : "";
+    let done = 0;
+    let llmName = "";
+
+    try {
+      for (let i = 0; i < targets.length; i += 6) {
+        const slice = targets.slice(i, i + 6);
+        batch.statusText = `AI 正在识别分类（${done + 1}–${done + slice.length} / ${targets.length}）...`;
+        renderModalContent(body, footer);
+        const res = await api("/api/assets/classify", {
+          method: "POST",
+          body: JSON.stringify({
+            personaId: getCurrentVaultPersonaId() || undefined,
+            mode: classifyMode,
+            items: slice.map((it) => ({
+              clientId: it.clientId,
+              filename: it.filename,
+              dataUrl: it.classifyDataUrl
+            }))
+          })
+        });
+        if (res.source === "llm" && res.endpointName) llmName = res.endpointName;
+        else if (res.warning) batch.warning = res.warning;
+        const byId = new Map((res.items || []).map((r) => [r.clientId, r]));
+        for (const it of slice) {
+          const r = byId.get(it.clientId);
+          if (!r) continue;
+          it.category = forcedCat || r.category || it.category;
+          it.moods = Array.isArray(r.moods) ? r.moods : [];
+          it.tags = Array.isArray(r.tags) ? r.tags : [];
+          if (r.summary) it.summary = r.summary;
+        }
+        done += slice.length;
+      }
+      batch.statusText = llmName ? `已完成识别（${llmName}），点击胶囊可微调情绪词或大类` : "";
+    } catch (e) {
+      batch.warning = `自动分类失败：${e.message}`;
+      batch.statusText = "";
+    } finally {
+      batch.classifying = false;
+      renderModalContent(body, footer);
+    }
+  };
+
+  const ingestFiles = async (body, footer, fileList) => {
+    const files = Array.from(fileList || []).filter((f) => String(f.type || "").startsWith("image/"));
+    if (!files.length) {
+      toast("请选择图片文件", "warn");
+      return;
+    }
+    const remaining = 24 - batch.items.length;
+    if (remaining <= 0) {
+      toast("单次批量最多处理 24 张图片", "warn");
+      return;
+    }
+    const picked = files.slice(0, remaining);
+    const defaultCat = batch.mode === "auto" ? "wardrobe" : batch.mode;
+    batch.statusText = `正在生成 ${picked.length} 张识别预览...`;
+    renderModalContent(body, footer);
+
+    const added = [];
+    for (const file of picked) {
+      try {
+        const classifyDataUrl = await makeDesktopClassifyPreviewDataUrl(file, 384);
+        const item = {
+          clientId: `db-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          filename: file.name || "image.png",
+          previewUrl: URL.createObjectURL(file),
+          classifyDataUrl,
+          selected: true,
+          category: defaultCat,
+          moods: [],
+          tags: [],
+          summary: ""
+        };
+        batch.items.push(item);
+        added.push(item);
+      } catch {
+        // skip unreadable image
+      }
+    }
+    batch.statusText = "";
+    renderModalContent(body, footer);
+    if (added.length) await runClassify(body, footer, added);
+  };
+
+  openModal({
+    title: kind === "retag" ? "AI 批量补标表情包情绪" : "批量导入 · AI 自动分类",
+    wide: true,
+    bodyHtml: `
+      <div class="row between" style="gap:8px;flex-wrap:wrap">
+        <label class="field" style="flex:1;min-width:180px">入库目标 / 识别模式
+          <select id="dbMode">${buildDesktopCategoryOptionsHtml(initialMode, { includeAuto: true })}</select>
+        </label>
+        <div class="row" style="gap:6px;align-self:flex-end">
+          ${kind === "upload" ? `<button id="dbPick" type="button" class="btn-secondary btn-sm">选择多张图片...</button><input id="dbFileInput" type="file" accept="image/*" multiple style="display:none" />` : ""}
+          <button id="dbReRun" type="button" class="btn-secondary btn-sm" disabled>重新识别</button>
+        </div>
+      </div>
+      <div id="dbStatus" class="info-bar" style="display:none"></div>
+      <div id="dbList" class="desktop-batch-list"></div>
+      <label class="switch">
+        <input id="dbAutoSync" type="checkbox" ${batch.autoSync ? "checked" : ""} />
+        <span class="switch-track"></span>
+        <span>入库后立即同步上云</span>
+      </label>
+    `,
+    footerHtml: `
+      <button id="dbCancel" type="button" class="btn-secondary">取消</button>
+      <button id="dbCommit" type="button" class="btn-primary" disabled>确认全部入库 (0)</button>
+    `,
+    onMount: (body, footer) => {
+      renderModalContent(body, footer);
+      const modeSel = body.querySelector("#dbMode");
+      modeSel.onchange = () => {
+        batch.mode = modeSel.value;
+        if (batch.mode !== "auto") {
+          for (const it of batch.items) it.category = batch.mode;
+        }
+        renderModalContent(body, footer);
+      };
+      const pickBtn = body.querySelector("#dbPick");
+      const fileInp = body.querySelector("#dbFileInput");
+      if (pickBtn && fileInp) {
+        pickBtn.onclick = () => { fileInp.value = ""; fileInp.click(); };
+        fileInp.onchange = () => ingestFiles(body, footer, fileInp.files);
+      }
+      body.querySelector("#dbReRun").onclick = () => runClassify(body, footer);
+      body.querySelector("#dbAutoSync").onchange = (e) => { batch.autoSync = e.target.checked; };
+
+      const listEl = body.querySelector("#dbList");
+      listEl.addEventListener("change", (e) => {
+        const chk = e.target.closest("[data-db-sel]");
+        if (chk) {
+          const it = batch.items.find((x) => x.clientId === chk.dataset.dbSel);
+          if (it) { it.selected = chk.checked; renderModalContent(body, footer); }
+          return;
+        }
+        const csel = e.target.closest("[data-db-cat]");
+        if (csel) {
+          const it = batch.items.find((x) => x.clientId === csel.dataset.dbCat);
+          if (it) {
+            it.category = csel.value;
+            if (it.category === "stickers" && !it.moods.length && it.tags.length) it.moods = [...it.tags];
+            if (it.category !== "stickers" && !it.tags.length && it.moods.length) it.tags = [...it.moods];
+            renderModalContent(body, footer);
+          }
+        }
+      });
+      listEl.addEventListener("input", (e) => {
+        const inp = e.target.closest("[data-db-sum]");
+        if (inp) {
+          const it = batch.items.find((x) => x.clientId === inp.dataset.dbSum);
+          if (it) it.summary = inp.value;
+        }
+      });
+      listEl.addEventListener("click", (e) => {
+        const rm = e.target.closest("[data-db-rm]");
+        if (rm) {
+          const it = batch.items.find((x) => x.clientId === rm.dataset.dbRm);
+          const v = rm.dataset.val;
+          if (it && v) {
+            it.moods = it.moods.filter((t) => t !== v);
+            it.tags = it.tags.filter((t) => t !== v);
+            renderModalContent(body, footer);
+          }
+          return;
+        }
+        const qbtn = e.target.closest("[data-db-q]");
+        if (qbtn) {
+          const it = batch.items.find((x) => x.clientId === qbtn.dataset.dbQ);
+          const v = qbtn.dataset.val;
+          if (it && v) {
+            if (!it.moods.includes(v)) it.moods.push(v);
+            if (!it.tags.includes(v)) it.tags.push(v);
+            renderModalContent(body, footer);
+          }
+        }
+      });
+      listEl.addEventListener("keydown", (e) => {
+        const inp = e.target.closest("[data-db-add]");
+        if (!inp || (e.key !== "Enter" && e.key !== "," && e.key !== "，")) return;
+        e.preventDefault();
+        const it = batch.items.find((x) => x.clientId === inp.dataset.dbAdd);
+        const vals = splitTags(inp.value).filter((t) => !DESKTOP_STICKER_TAG_RE.test(t));
+        if (it && vals.length) {
+          for (const t of vals) {
+            if (it.category === "stickers" && !it.moods.includes(t)) it.moods.push(t);
+            if (!it.tags.includes(t)) it.tags.push(t);
+          }
+          renderModalContent(body, footer);
+        }
+      });
+
+      footer.querySelector("#dbCancel").onclick = () => {
+        if (batch.committing) return;
+        cleanupUrls();
+        closeModal();
+      };
+
+      footer.querySelector("#dbCommit").onclick = async () => {
+        const selected = batch.items.filter((i) => i.selected);
+        if (!selected.length || batch.committing) return;
+        batch.committing = true;
+        renderModalContent(body, footer);
+
+        const discoveredMoods = new Set();
+        let done = 0;
+        let fail = 0;
+        try {
+          for (const it of selected) {
+            const isSt = it.category === "stickers";
+            const finalTags = isSt
+              ? Array.from(new Set(["sticker", ...(it.moods || []), ...(it.tags || [])])).slice(0, 16)
+              : Array.from(new Set(it.tags || [])).slice(0, 16);
+            if (isSt) {
+              for (const m of it.moods || []) {
+                if (m && !DESKTOP_STICKER_TAG_RE.test(m)) discoveredMoods.add(m);
+              }
+            }
+            const summaryVal =
+              (it.summary || "").trim() ||
+              (isSt && (it.moods || []).length ? it.moods.join(" / ") : it.filename);
+            try {
+              if (batch.kind === "retag" && it.assetId) {
+                await api(`/api/assets/${encodeURIComponent(it.assetId)}/update`, {
+                  method: "POST",
+                  body: JSON.stringify({ category: "stickers", summary: summaryVal, tags: finalTags })
+                });
+              } else {
+                await uploadSingleFile({
+                  file: it.file,
+                  filename: it.filename,
+                  summary: summaryVal,
+                  tags: finalTags,
+                  category: it.category || "wardrobe"
+                });
+              }
+            } catch {
+              fail += 1;
+            }
+            done += 1;
+            batch.statusText = `${batch.kind === "retag" ? "正在保存标注" : "正在入库"}（${done} / ${selected.length}）...`;
+            renderModalContent(body, footer);
+          }
+
+          if (discoveredMoods.size > 0) {
+            const cur = getDesktopGalleryConfig();
+            const missing = Array.from(discoveredMoods).filter((m) => !cur.stickerMoods.includes(m));
+            if (missing.length) {
+              await persistDesktopGalleryConfig({
+                stickerMoods: [...cur.stickerMoods, ...missing].slice(0, 40)
+              }).catch(() => {});
+            }
+          }
+
+          const allStickers = selected.every((i) => i.category === "stickers");
+          const shouldSync = batch.autoSync && state.status?.s3?.configured;
+          batch.committing = false;
+          cleanupUrls();
+          closeModal();
+          if (allStickers) state.assetCategory = "stickers";
+          toast(
+            `${batch.kind === "retag" ? "已更新标注" : "已成功入库"} ${selected.length - fail} 张${fail ? `（${fail} 张失败）` : ""}`,
+            fail ? "warn" : "ok"
+          );
+          if (shouldSync) await doSync(false);
+          else await refreshAll();
+        } catch (e) {
+          batch.committing = false;
+          renderModalContent(body, footer);
+          toast(e.message, "err");
+        }
+      };
+
+      // Prefill files or retag existing untagged stickers
+      if (kind === "upload" && Array.isArray(opts.prefillFiles) && opts.prefillFiles.length) {
+        ingestFiles(body, footer, opts.prefillFiles);
+      } else if (kind === "retag") {
+        const untagged = assetsInDesktopCategory(state.assets, "stickers")
+          .filter((a) => isImageAsset(a) && getDesktopAssetMoods(a).length === 0)
+          .slice(0, 18);
+        if (!untagged.length) return;
+        (async () => {
+          batch.statusText = `正在加载 ${untagged.length} 张表情包预览...`;
+          renderModalContent(body, footer);
+          const loaded = [];
+          for (const a of untagged) {
+            try {
+              const resp = await fetch(
+                assetThumbUrl(a.id),
+                urlToken ? { headers: { "x-sidecar-token": urlToken } } : undefined
+              );
+              if (!resp.ok) continue;
+              const blob = await resp.blob();
+              const classifyDataUrl = await makeDesktopClassifyPreviewDataUrl(blob, 384);
+              const item = {
+                clientId: a.id,
+                assetId: a.id,
+                filename: a.filename,
+                previewUrl: assetThumbUrl(a.id),
+                classifyDataUrl,
+                selected: true,
+                category: "stickers",
+                moods: [],
+                tags: [],
+                summary: a.summary || ""
+              };
+              batch.items.push(item);
+              loaded.push(item);
+            } catch {
+              // skip
+            }
+          }
+          batch.statusText = "";
+          renderModalContent(body, footer);
+          if (loaded.length) await runClassify(body, footer, loaded);
+        })();
+      }
+    }
+  });
+}
+
+$("btnToggleAssetShelf").addEventListener("click", () => {
+  state.assetShelfExpanded = !state.assetShelfExpanded;
+  localStorage.setItem("cs_desktop_shelf_expanded", String(state.assetShelfExpanded));
+  renderAssetShelf(renderAssetCategoryBar());
+});
+$("btnShelfNewCategory").addEventListener("click", () => openDesktopCategoryModal(null));
+$("btnOpenDesktopBatchClassify").addEventListener("click", () => openDesktopBatchUploadModal({ kind: "upload" }));
+$("btnDesktopBatchStickers").addEventListener("click", () =>
+  openDesktopBatchUploadModal({ kind: "upload", mode: "stickers" })
+);
+$("btnDesktopRetagStickers").addEventListener("click", () =>
+  openDesktopBatchUploadModal({ kind: "retag", mode: "stickers" })
+);
 
 function navigateLightbox(delta) {
   if (!state.filteredAssets.length) return;
@@ -3114,10 +4247,13 @@ function openAssetLightbox(index) {
         <span class="muted mono">${formatBytes(asset.size)} · sha256:${asset.sha256.slice(0, 12)}</span>
       </div>
       ${linkedMemsHtml}
+      <label class="field">所属大类
+        <select id="lbCategory">${buildDesktopCategoryOptionsHtml(resolveDesktopAssetCategory(asset))}</select>
+      </label>
       <label class="field">语义摘要（修改后可立即保存）
         <textarea id="lbSummary" style="min-height:58px">${esc(asset.summary)}</textarea>
       </label>
-      <label class="field">标签（逗号分隔）
+      <label class="field">标签 / 情绪关键词（逗号分隔）
         <input id="lbTags" value="${esc((asset.tags || []).join(", "))}" />
       </label>
     `,
@@ -3177,14 +4313,22 @@ function openAssetLightbox(index) {
       };
 
       footer.querySelector("#lbSaveMeta").onclick = async () => {
+        const nextCategory = body.querySelector("#lbCategory")?.value || "wardrobe";
+        let nextTags = splitTags(body.querySelector("#lbTags").value);
+        if (nextCategory === "stickers") {
+          if (!nextTags.some((t) => DESKTOP_STICKER_TAG_RE.test(t))) nextTags.unshift("sticker");
+        } else {
+          nextTags = nextTags.filter((t) => !DESKTOP_STICKER_TAG_RE.test(t));
+        }
         await api(`/api/assets/${encodeURIComponent(asset.id)}/update`, {
           method: "POST",
           body: JSON.stringify({
+            category: nextCategory,
             summary: body.querySelector("#lbSummary").value.trim(),
-            tags: splitTags(body.querySelector("#lbTags").value)
+            tags: nextTags
           })
         });
-        toast("资源摘要与标签已更新", "ok");
+        toast("资源分类、摘要与标签已更新", "ok");
         await maybeAutoSync();
         await loadAssets();
       };
@@ -3212,7 +4356,7 @@ $("aSearch").addEventListener("input", debounce(loadAssets, 250));
 
 // ---- Upload Helper (Shared by Dropzone & Ctrl+V Paste) ----
 
-async function uploadSingleFile({ file, filename, summary, tags }) {
+async function uploadSingleFile({ file, filename, summary, tags, category }) {
   const buf = await file.arrayBuffer();
   const thumbBase64 = await generateThumbBase64FromBlob(file, 420);
   return api("/api/assets/upload", {
@@ -3224,7 +4368,8 @@ async function uploadSingleFile({ file, filename, summary, tags }) {
       contentBase64: bufferToBase64(buf),
       thumbBase64: thumbBase64 || undefined,
       summary,
-      tags
+      tags,
+      category: category || undefined
     })
   });
 }
@@ -3237,6 +4382,7 @@ function queueFiles(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   state.pendingFiles = files;
+  populateDesktopUploadCategorySelect();
   const totalBytes = files.reduce((s, f) => s + f.size, 0);
   $("uploadQueueSummary").textContent = `已选择 ${files.length} 个文件（共 ${formatBytes(totalBytes)}）：${files.slice(0, 4).map((f) => f.name).join("、")}${files.length > 4 ? " 等" : ""}`;
   $("uploadQueueBox").style.display = "flex";
@@ -3252,6 +4398,19 @@ dropzone.addEventListener("drop", (e) => {
   queueFiles(e.dataTransfer.files);
 });
 
+$("btnQueueToAiClassify").addEventListener("click", () => {
+  const queued = [...state.pendingFiles];
+  state.pendingFiles = [];
+  fileInput.value = "";
+  $("uploadQueueBox").style.display = "none";
+  const selectedCat = $("aUploadCategory")?.value || "auto";
+  openDesktopBatchUploadModal({
+    kind: "upload",
+    mode: selectedCat === "wardrobe" ? "auto" : selectedCat,
+    prefillFiles: queued
+  });
+});
+
 $("btnCancelUpload").addEventListener("click", () => {
   state.pendingFiles = [];
   fileInput.value = "";
@@ -3260,8 +4419,13 @@ $("btnCancelUpload").addEventListener("click", () => {
 
 $("btnConfirmUpload").addEventListener("click", async () => {
   if (!state.pendingFiles.length) return;
+  const category = $("aUploadCategory")?.value || "wardrobe";
   const baseSummary = $("aUploadSummary").value.trim();
-  const tags = splitTags($("aUploadTags").value);
+  const rawTags = splitTags($("aUploadTags").value);
+  const tags =
+    category === "stickers" && !rawTags.some((t) => DESKTOP_STICKER_TAG_RE.test(t))
+      ? ["sticker", ...rawTags]
+      : rawTags;
   const autoSync = $("aUploadAutoSync").checked;
   const btn = $("btnConfirmUpload");
   btn.disabled = true;
@@ -3273,7 +4437,7 @@ $("btnConfirmUpload").addEventListener("click", async () => {
       const summary = state.pendingFiles.length === 1
         ? (baseSummary || file.name)
         : (baseSummary ? `${baseSummary} - ${file.name}` : file.name);
-      await uploadSingleFile({ file, filename: file.name, summary, tags });
+      await uploadSingleFile({ file, filename: file.name, summary, tags, category });
       $("uploadProgressFill").style.width = `${Math.round(((i + 1) / state.pendingFiles.length) * 100)}%`;
     }
     toast(`已成功入库 ${state.pendingFiles.length} 个文件（含缩略图）`, "ok");
@@ -3331,11 +4495,14 @@ function openPasteConfirmModal(files) {
       ${files.length === 1
         ? `<label class="field">文件名<input id="pasteFilename" value="${esc(defaultName)}" /></label>`
         : `<div class="muted">将批量上传：${esc(files.map((f) => f.name || "未命名文件").join("、"))}</div>`}
+      <label class="field">所属大类
+        <select id="pasteCategory">${buildDesktopCategoryOptionsHtml(state.assetCategory !== "all" ? state.assetCategory : "wardrobe")}</select>
+      </label>
       <label class="field">语义摘要（方便以后在另一台电脑按意思搜到）
         <input id="pasteSummary" placeholder="例如：新定妆立绘 / 关键架构截图" />
       </label>
-      <label class="field">标签（逗号分隔）
-        <input id="pasteTags" placeholder="立绘, 截图, 素材" />
+      <label class="field">标签 / 情绪词（逗号分隔）
+        <input id="pasteTags" placeholder="立绘, 截图 或 开心, 贴贴" />
       </label>
       <label class="switch">
         <input id="pasteAutoSync" type="checkbox" checked />
@@ -3359,8 +4526,13 @@ function openPasteConfirmModal(files) {
         btn.textContent = "上传中...";
         try {
           const customName = body.querySelector("#pasteFilename")?.value.trim();
+          const category = body.querySelector("#pasteCategory")?.value || "wardrobe";
           const baseSummary = body.querySelector("#pasteSummary").value.trim();
-          const tags = splitTags(body.querySelector("#pasteTags").value);
+          const rawTags = splitTags(body.querySelector("#pasteTags").value);
+          const tags =
+            category === "stickers" && !rawTags.some((t) => DESKTOP_STICKER_TAG_RE.test(t))
+              ? ["sticker", ...rawTags]
+              : rawTags;
           const autoSync = body.querySelector("#pasteAutoSync").checked;
 
           for (let i = 0; i < files.length; i++) {
@@ -3369,7 +4541,7 @@ function openPasteConfirmModal(files) {
             const summary = files.length === 1
               ? (baseSummary || fname)
               : (baseSummary ? `${baseSummary} - ${fname}` : fname);
-            await uploadSingleFile({ file: f, filename: fname, summary, tags });
+            await uploadSingleFile({ file: f, filename: fname, summary, tags, category });
           }
 
           cleanup();

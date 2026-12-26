@@ -2336,3 +2336,501 @@ input[type="color"] {
   .pwa-approval-thumb { width: 50px; height: 50px; }
   .pwa-approval-head { align-items: flex-start; }
 }
+
+/* ---- Multifunctional Categorized Gallery (A+B Hybrid + Sticker Studio + AI Batch) ---- */
+
+.desktop-cat-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0 4px;
+  scrollbar-width: none;
+}
+.desktop-cat-bar::-webkit-scrollbar { display: none; }
+
+.desktop-cat-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.desktop-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+.desktop-cat-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.desktop-cat-pill.active {
+  border-color: transparent;
+  background: var(--grad);
+  color: #ffffff;
+  box-shadow: 0 4px 12px -6px rgba(var(--accent-rgb), 0.7);
+}
+.desktop-cat-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.desktop-cat-count {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+.desktop-cat-edit-btn {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.desktop-cat-edit-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-soft);
+}
+.desktop-cat-add {
+  border-style: dashed;
+  background: transparent;
+  border-color: rgba(var(--accent-rgb), 0.38);
+  color: var(--accent-soft);
+}
+
+/* Collapsible Visual Category Shelf */
+.desktop-shelf-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface-2) 76%, transparent);
+}
+.desktop-shelf-wrap[hidden] { display: none !important; }
+.desktop-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.desktop-shelf-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.desktop-shelf-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.desktop-shelf-toggle .caret {
+  transition: transform 0.2s ease;
+  color: var(--muted);
+}
+.desktop-shelf-toggle.is-collapsed .caret {
+  transform: rotate(-90deg);
+}
+.desktop-shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.desktop-shelf-grid[hidden] { display: none !important; }
+@media (min-width: 720px) {
+  .desktop-shelf-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+.desktop-shelf-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, transform 0.14s ease;
+}
+.desktop-shelf-card:hover {
+  border-color: rgba(var(--accent-rgb), 0.45);
+  transform: translateY(-1px);
+}
+.desktop-shelf-card.is-new {
+  border-style: dashed;
+  border-color: rgba(var(--accent-rgb), 0.36);
+  background: rgba(var(--accent-rgb), 0.05);
+}
+.desktop-shelf-thumb {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.desktop-shelf-thumb.is-empty {
+  border-color: rgba(var(--accent-rgb), 0.28);
+  background: linear-gradient(145deg, rgba(var(--accent-rgb), 0.14), rgba(var(--secondary-rgb), 0.08));
+  color: var(--accent-soft);
+}
+.desktop-shelf-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.desktop-shelf-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.desktop-shelf-new-ico {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 10px;
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.desktop-shelf-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.desktop-shelf-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.desktop-shelf-title-row strong {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-shelf-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.desktop-shelf-info small {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-shelf-edit {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+/* Sticker Studio Bar & Grouped Wall */
+.desktop-sticker-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+  border-radius: var(--radius-sm);
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.1), transparent 70%), var(--surface-2);
+}
+.desktop-sticker-bar[hidden] { display: none !important; }
+.desktop-sticker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.desktop-sticker-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.desktop-chip-add {
+  border-style: dashed;
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent-soft);
+}
+
+.desktop-sticker-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.desktop-sticker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.desktop-sticker-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.desktop-sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 8px;
+}
+.desktop-sticker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.14s ease;
+}
+.desktop-sticker-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.desktop-sticker-thumb {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.desktop-sticker-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.desktop-sticker-edit-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.62);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.desktop-sticker-label {
+  font-size: 11px;
+  color: var(--text-2);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pill-cat {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.88);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  backdrop-filter: blur(6px);
+}
+
+/* Linear Icon Picker & Quick Mood Modal */
+.desktop-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+}
+.desktop-icon-pick {
+  height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.desktop-icon-pick:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.desktop-icon-pick.active {
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent-soft);
+}
+.desktop-qm-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.desktop-qm-preview img {
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+/* Batch Upload & AI Classify Modal */
+.desktop-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 48vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.desktop-batch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.desktop-batch-card.is-excluded { opacity: 0.45; }
+.desktop-batch-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.desktop-batch-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.desktop-batch-thumb {
+  width: 50px;
+  height: 50px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.desktop-batch-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.desktop-batch-name {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-batch-cat {
+  width: auto;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 999px;
+}
+.desktop-batch-summary {
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+.desktop-batch-tags,
+.desktop-batch-quick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.desktop-tag-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.desktop-tag-chip.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.4);
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--text);
+}
+.desktop-batch-add-tag {
+  width: 115px;
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 999px;
+  border-style: dashed;
+}

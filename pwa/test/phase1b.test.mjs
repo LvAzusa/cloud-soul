@@ -26,6 +26,7 @@ import {
   buildHandoffFallback,
   extractStickerCatalog,
   generateRollingSummary,
+  isStickerAsset,
   MemoryTagFilter,
   orderCandidateEndpoints,
   orderSummaryEndpoints,
@@ -44,6 +45,7 @@ import {
   loadPersonaVault,
   loadSession,
   readDailyStatus,
+  readGalleryConfig,
   readHandoff,
   readOutfit,
   saveMemory,
@@ -2368,7 +2370,7 @@ test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucina
   assert.equal(catalog.length, 1);
   assert.equal(catalog[0].id, stickerUp.asset.id);
 
-  // Unit check: StickerTagFilter strips split tags and rejects unapproved IDs.
+  // Unit check: StickerTagFilter strips split tags (including bare <ast-...> and [sticker:...]) and rejects unapproved IDs.
   const sf = new StickerTagFilter({ allowedIds: [stickerUp.asset.id] });
   let clean = "";
   clean += sf.feed("晚安呀~ <sti");
@@ -2377,6 +2379,17 @@ test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucina
   clean += sf.flush();
   assert.equal(clean, "晚安呀~ ！");
   assert.deepEqual(sf.takeStickerIds(), [stickerUp.asset.id]);
+
+  // Tolerant bare <ast-...> & bracket [sticker: ...] forms emitted by lightweight models.
+  const sfBare = new StickerTagFilter({ allowedIds: [stickerUp.asset.id] });
+  let cleanBare = "";
+  cleanBare += sfBare.feed("看招！<as");
+  cleanBare += sfBare.feed(`t-${stickerUp.asset.id.slice(4)}>`);
+  cleanBare += sfBare.feed(" 和 [sticker: ");
+  cleanBare += sfBare.feed(`${stickerUp.asset.id}]`);
+  cleanBare += sfBare.flush();
+  assert.equal(cleanBare, "看招！ 和 ");
+  assert.deepEqual(sfBare.takeStickerIds(), [stickerUp.asset.id, stickerUp.asset.id]);
 
   // End-to-end streaming test through POST /api/chat with user sticker + assistant sticker + memory card.
   await withMockFetch(
@@ -2527,6 +2540,255 @@ test("Batch 2: daily-status lazily generates once per day, caches in R2 (0 extra
       assert.equal(refreshed.res.status, 200);
       assert.equal(refreshed.body.cached, false);
       assert.equal(summaryCalls, 2);
+    }
+  );
+});
+
+test("Gallery v2: custom categories & sticker moods CRUD via /api/gallery/config + vault hydration", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  // Default config returns built-in moods and empty custom categories.
+  const getInitial = await callWorker(env, "/api/gallery/config?personaId=luna");
+  assert.equal(getInitial.res.status, 200);
+  assert.deepEqual(getInitial.body.galleryConfig.categories, []);
+  assert.ok(getInitial.body.galleryConfig.stickerMoods.includes("开心"));
+  assert.ok(getInitial.body.galleryConfig.stickerMoods.includes("傲娇"));
+
+  // Save custom categories (rejecting built-in reserved IDs by assigning safe cat-* IDs) and extra moods.
+  const putRes = await callWorker(
+    env,
+    "/api/gallery/config",
+    jsonInit("PUT", {
+      personaId: "luna",
+      categories: [
+        { id: "stickers", name: "日常摄影", icon: "📷", description: "旅行与美食照片" },
+        { name: "设定图", icon: "🎨", description: "三视图与服装设定" },
+        { name: "日常摄影", icon: "📷" } // duplicate name should be deduped
+      ],
+      stickerMoods: ["开心", "傲娇", "摸鱼", "炫耀"]
+    })
+  );
+  assert.equal(putRes.res.status, 200, putRes.text);
+  const savedCfg = putRes.body.galleryConfig;
+  assert.equal(savedCfg.categories.length, 2);
+  assert.ok(savedCfg.categories[0].id.startsWith("cat-"), "reserved id must be replaced");
+  assert.equal(savedCfg.categories[0].name, "日常摄影");
+  assert.equal(savedCfg.categories[1].name, "设定图");
+  assert.deepEqual(savedCfg.stickerMoods, ["开心", "傲娇", "摸鱼", "炫耀"]);
+
+  // Direct R2 read and /api/vault both include galleryConfig.
+  const fromR2 = await readGalleryConfig(bucket, "cloud-soul", "luna");
+  assert.equal(fromR2.categories.length, 2);
+  const vaultRes = await callWorker(env, "/api/vault?personaId=luna");
+  assert.equal(vaultRes.res.status, 200);
+  assert.equal(vaultRes.body.vault.galleryConfig.categories.length, 2);
+  assert.equal(vaultRes.body.vault.galleryConfig.stickerMoods.includes("摸鱼"), true);
+});
+
+test("Gallery v2: asset category persistence on upload & PATCH, sticker auto-tagging & replay", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  // Create custom category first.
+  const catRes = await callWorker(
+    env,
+    "/api/gallery/config",
+    jsonInit("PUT", {
+      personaId: "luna",
+      categories: [{ name: "旅行相册", icon: "📷" }]
+    })
+  );
+  const customCatId = catRes.body.galleryConfig.categories[0].id;
+
+  // Upload a sticker with category="stickers" (even without explicit "sticker" tag) → auto-tagged.
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+  ]);
+  const stickerForm = new FormData();
+  stickerForm.append("file", new File([pngBytes], "happy_cat.png", { type: "image/png" }));
+  stickerForm.append("personaId", "luna");
+  stickerForm.append("category", "stickers");
+  stickerForm.append("tags", "开心, 贴贴");
+  stickerForm.append("summary", "比心的猫猫");
+  const upSticker = await callWorker(env, "/api/assets", { method: "POST", body: stickerForm });
+  assert.equal(upSticker.res.status, 201, upSticker.text);
+  assert.equal(upSticker.body.asset.category, "stickers");
+  assert.ok(upSticker.body.asset.tags.includes("sticker"));
+  assert.equal(isStickerAsset(upSticker.body.asset), true);
+  const catalog = extractStickerCatalog([upSticker.body.asset]);
+  assert.equal(catalog.length, 1);
+  assert.ok(catalog[0].cue.includes("开心"));
+
+  // PATCH category to customCatId and verify replay preserves it.
+  const patchCustom = await callWorker(
+    env,
+    `/api/assets/${upSticker.body.asset.id}?personaId=luna`,
+    jsonInit("PATCH", { category: customCatId, tags: ["海边", "晚霞"] })
+  );
+  assert.equal(patchCustom.res.status, 200, patchCustom.text);
+  assert.equal(patchCustom.body.asset.category, customCatId);
+
+  const replayed = await loadPersonaVault(bucket, "cloud-soul", "luna");
+  const found = replayed.assets.find((a) => a.id === upSticker.body.asset.id);
+  assert.equal(found.category, customCatId);
+  assert.equal(isStickerAsset(found), false);
+
+  // PATCH category="" clears custom category back to default.
+  const patchClear = await callWorker(
+    env,
+    `/api/assets/${upSticker.body.asset.id}?personaId=luna`,
+    jsonInit("PATCH", { category: "" })
+  );
+  assert.equal(patchClear.res.status, 200);
+  assert.equal(patchClear.body.asset.category, undefined);
+  const replayedAfterClear = await loadPersonaVault(bucket, "cloud-soul", "luna");
+  assert.equal(replayedAfterClear.assets[0].category, undefined);
+});
+
+test("Gallery v2: /api/assets/classify AI multimodal classification + heuristic fallback + validation", async () => {
+  resetLlmRouterState();
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  const catRes = await callWorker(
+    env,
+    "/api/gallery/config",
+    jsonInit("PUT", {
+      personaId: "luna",
+      categories: [{ name: "风景摄影", icon: "📷", description: "海边与天空" }]
+    })
+  );
+  const photoCatId = catRes.body.galleryConfig.categories[0].id;
+  const sampleDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2c8AAAAASUVORK5CYII=";
+
+  // Validation: rejects empty items, invalid image data URLs, and >6 batch items.
+  const emptyRes = await callWorker(
+    env,
+    "/api/assets/classify",
+    jsonInit("POST", { personaId: "luna", mode: "stickers", items: [] })
+  );
+  assert.equal(emptyRes.res.status, 400);
+
+  const badImgRes = await callWorker(
+    env,
+    "/api/assets/classify",
+    jsonInit("POST", {
+      personaId: "luna",
+      mode: "stickers",
+      items: [{ clientId: "c1", filename: "bad.svg", dataUrl: "data:image/svg+xml;base64,PHN2Zz4=" }]
+    })
+  );
+  assert.equal(badImgRes.res.status, 400);
+
+  const tooManyRes = await callWorker(
+    env,
+    "/api/assets/classify",
+    jsonInit("POST", {
+      personaId: "luna",
+      mode: "stickers",
+      items: Array.from({ length: 7 }, (_, i) => ({
+        clientId: `c${i}`,
+        filename: `img_${i}.png`,
+        dataUrl: sampleDataUrl
+      }))
+    })
+  );
+  assert.equal(tooManyRes.res.status, 400);
+
+  // LLM multimodal classification in "auto" mode maps stickers + custom categories cleanly.
+  await withMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  items: [
+                    {
+                      index: 1,
+                      category: "stickers",
+                      moods: ["傲娇", "害羞"],
+                      tags: ["傲娇", "害羞"],
+                      summary: "脸红扭头的Q版猫猫"
+                    },
+                    {
+                      index: 2,
+                      category: "风景摄影",
+                      moods: [],
+                      tags: ["海边", "日落"],
+                      summary: "金色海边日落"
+                    }
+                  ]
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+    async (calls) => {
+      const res = await callWorker(
+        env,
+        "/api/assets/classify",
+        jsonInit("POST", {
+          personaId: "luna",
+          mode: "auto",
+          items: [
+            { clientId: "item-1", filename: "cat1.png", dataUrl: sampleDataUrl },
+            { clientId: "item-2", filename: "sea.png", dataUrl: sampleDataUrl }
+          ]
+        })
+      );
+      assert.equal(res.res.status, 200, res.text);
+      assert.equal(res.body.source, "llm");
+      assert.equal(res.body.items.length, 2);
+      assert.equal(res.body.items[0].category, "stickers");
+      assert.deepEqual(res.body.items[0].moods, ["傲娇", "害羞"]);
+      assert.equal(res.body.items[0].summary, "脸红扭头的Q版猫猫");
+      assert.equal(res.body.items[1].category, photoCatId, "custom category name resolves to its ID");
+      assert.deepEqual(res.body.items[1].tags, ["海边", "日落"]);
+      assert.equal(calls.length, 1);
+    }
+  );
+
+  // Upstream failure gracefully falls back to filename heuristic instead of 500.
+  await withMockFetch(
+    () => new Response("upstream down", { status: 500 }),
+    async () => {
+      const fbRes = await callWorker(
+        env,
+        "/api/assets/classify",
+        jsonInit("POST", {
+          personaId: "luna",
+          mode: "stickers",
+          items: [
+            { clientId: "f1", filename: "goodnight_cat.png", dataUrl: sampleDataUrl },
+            { clientId: "f2", filename: "开心比心.png", dataUrl: sampleDataUrl }
+          ]
+        })
+      );
+      assert.equal(fbRes.res.status, 200, fbRes.text);
+      assert.equal(fbRes.body.source, "fallback");
+      assert.ok(fbRes.body.warning);
+      assert.deepEqual(fbRes.body.items[0].moods, ["晚安"]);
+      assert.deepEqual(fbRes.body.items[1].moods, ["开心", "贴贴"]);
     }
   );
 });

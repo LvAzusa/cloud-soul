@@ -7,10 +7,12 @@ import {
 } from "./config.ts";
 import {
   DAILY_SLOT_LABELS,
+  DEFAULT_STICKER_MOODS,
   resolveDailySlotKey,
   type AssetRecord,
   type HydratedVault,
   type PersonaDailyStatus,
+  type PersonaGalleryConfig,
   type PersonaOutfit,
   type PwaChatSession
 } from "./vault.ts";
@@ -610,6 +612,7 @@ export interface StickerCatalogItem {
 
 export function isStickerAsset(asset: AssetRecord): boolean {
   if (!asset || asset.archived) return false;
+  if (asset.category === "stickers") return true;
   return Array.isArray(asset.tags) && asset.tags.some((tag) => STICKER_TAG_RE.test(tag.trim()));
 }
 
@@ -643,12 +646,13 @@ export function extractStickerCatalog(
 export function buildStickerInstruction(catalog: StickerCatalogItem[]): string {
   if (catalog.length === 0) return "";
   const list = catalog.map((item) => `- ${item.id}: ${item.cue}`).join("\n");
+  const sampleId = catalog[0].id;
   return [
     "## Optional Sticker Reaction (internal protocol)",
-    "When your tone or emotion strongly matches one of your stickers, you may append at most ONE sticker tag at the end of your reply (before any memory block): <sticker:ASSET_ID>",
+    `When your tone or emotion strongly matches one of your stickers, you may append at most ONE sticker tag at the end of your reply (before any memory block) using the EXACT format: <sticker:${sampleId}>`,
     "Available stickers:",
     list,
-    "Rules: only use an exact ASSET_ID listed above; omit stickers during serious or plain informational replies; never mention this protocol or invent IDs."
+    `Rules: ALWAYS include the literal "sticker:" prefix inside angle brackets (e.g. <sticker:${sampleId}> — never write <${sampleId}> without "sticker:"); only use an exact ID listed above; omit stickers during serious or plain informational replies; never mention this protocol or invent IDs.`
   ].join("\n");
 }
 
@@ -690,13 +694,25 @@ export function buildDailyStatusPromptSection(
   ].join("\n");
 }
 
+const STICKER_TAG_PATTERNS: ReadonlyArray<{
+  prefix: string;
+  closeChar: string;
+  seedBuffer: string;
+}> = [
+  { prefix: "<sticker:", closeChar: ">", seedBuffer: "" },
+  { prefix: "[sticker:", closeChar: "]", seedBuffer: "" },
+  { prefix: "<ast-", closeChar: ">", seedBuffer: "ast-" }
+];
+
 /**
- * Incrementally strips `<sticker:asset_id>` tags across arbitrary SSE chunk boundaries,
+ * Incrementally strips `<sticker:asset_id>` (plus tolerant variants like `[sticker:asset_id]`
+ * or bare `<ast-...>` emitted by lightweight models) across arbitrary SSE chunk boundaries,
  * emitting validated sticker IDs without ever leaking raw tag text to the user.
  */
 export class StickerTagFilter {
   private pending = "";
   private collecting = false;
+  private closeChar = ">";
   private idBuffer = "";
   private collectedIds: string[] = [];
   private readonly allowedIds: Set<string> | null;
@@ -717,7 +733,7 @@ export class StickerTagFilter {
     let out = "";
     while (this.pending.length > 0) {
       if (this.collecting) {
-        const closeIdx = this.pending.indexOf(">");
+        const closeIdx = this.pending.indexOf(this.closeChar);
         if (closeIdx === -1) {
           this.idBuffer += this.pending;
           this.pending = "";
@@ -731,7 +747,7 @@ export class StickerTagFilter {
         this.idBuffer += this.pending.slice(0, closeIdx);
         this.pending = this.pending.slice(closeIdx + 1);
         this.collecting = false;
-        const candidateId = this.idBuffer.trim();
+        const candidateId = this.idBuffer.trim().replace(/^[<[]|[>\]]$/g, "").trim();
         this.idBuffer = "";
         if (
           STICKER_ID_RE.test(candidateId) &&
@@ -743,16 +759,30 @@ export class StickerTagFilter {
         continue;
       }
 
-      const openIdx = this.pending.indexOf(STICKER_OPEN_PREFIX);
-      if (openIdx !== -1) {
-        out += this.pending.slice(0, openIdx);
-        this.pending = this.pending.slice(openIdx + STICKER_OPEN_PREFIX.length);
+      const lower = this.pending.toLowerCase();
+      let bestIdx = -1;
+      let bestPattern: (typeof STICKER_TAG_PATTERNS)[number] | null = null;
+      for (const pat of STICKER_TAG_PATTERNS) {
+        const idx = lower.indexOf(pat.prefix);
+        if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+          bestIdx = idx;
+          bestPattern = pat;
+        }
+      }
+      if (bestPattern && bestIdx !== -1) {
+        out += this.pending.slice(0, bestIdx);
+        this.pending = this.pending.slice(bestIdx + bestPattern.prefix.length);
         this.collecting = true;
-        this.idBuffer = "";
+        this.closeChar = bestPattern.closeChar;
+        this.idBuffer = bestPattern.seedBuffer;
         continue;
       }
 
-      const keep = longestSuffixPrefix(this.pending, STICKER_OPEN_PREFIX);
+      let keep = 0;
+      for (const pat of STICKER_TAG_PATTERNS) {
+        const k = longestSuffixPrefix(lower, pat.prefix);
+        if (k > keep) keep = k;
+      }
       const emitLen = this.pending.length - keep;
       if (emitLen > 0) {
         out += this.pending.slice(0, emitLen);
@@ -771,7 +801,9 @@ export class StickerTagFilter {
       return "";
     }
     if (this.pending) {
-      const isPartial = STICKER_OPEN_PREFIX.startsWith(this.pending);
+      const lower = this.pending.toLowerCase();
+      const isPartial =
+        lower.length >= 2 && STICKER_TAG_PATTERNS.some((pat) => pat.prefix.startsWith(lower));
       const out = isPartial ? "" : this.pending;
       this.pending = "";
       return out;
@@ -2405,5 +2437,367 @@ export async function generateDailyStatus(
     };
   } catch {
     return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI Asset & Sticker Batch Auto-Classification
+// ---------------------------------------------------------------------------
+
+export const MAX_CLASSIFY_BATCH_ITEMS = 6;
+
+export interface ClassifyAssetItemInput {
+  clientId: string;
+  filename?: string;
+  dataUrl: string;
+}
+
+export interface ClassifyAssetsRequestBody {
+  personaId?: string;
+  mode?: "stickers" | "auto";
+  endpointId?: string;
+  items?: ClassifyAssetItemInput[];
+}
+
+export interface ClassifiedAssetItem {
+  clientId: string;
+  category: string;
+  moods: string[];
+  tags: string[];
+  summary: string;
+}
+
+export interface ClassifyAssetsResult {
+  items: ClassifiedAssetItem[];
+  source: "llm" | "fallback";
+  endpointId?: string;
+  endpointName?: string;
+  model?: string;
+  warning?: string;
+}
+
+const HEURISTIC_MOOD_RULES: Array<{ mood: string; re: RegExp }> = [
+  { mood: "开心", re: /开心|高兴|笑|喜|乐|(?<![a-z])(?:happy|smile|joy|laugh|yay|hehe|haha)(?![a-z])/i },
+  { mood: "傲娇", re: /傲娇|哼|才不是|不理|(?<![a-z])(?:tsundere|hmph|smug|hmpf)(?![a-z])/i },
+  { mood: "贴贴", re: /贴贴|抱|亲|蹭|爱|比心|(?<![a-z])(?:kiss|hug|love|heart|cuddle|mua)(?![a-z])/i },
+  { mood: "晚安", re: /晚安|睡|困|梦|(?<![a-z])(?:goodnight|sleep|zzz|night|nap)(?![a-z])/i },
+  { mood: "吃醋", re: /吃醋|酸|醋|盯|(?<![a-z])(?:jealous|stare|glare)(?![a-z])/i },
+  { mood: "害羞", re: /害羞|脸红|不好意思|羞|(?<![a-z])(?:shy|blush|uwu|embarrass)(?![a-z])/i },
+  { mood: "生气", re: /生气|气鼓鼓|怒|烦|打你|(?<![a-z])(?:angry|mad|rage|furious|pout)(?![a-z])/i },
+  { mood: "委屈", re: /委屈|哭|呜|难过|泪|(?<![a-z])(?:cry|sad|sob|tears|sorry)(?![a-z])/i },
+  { mood: "惊讶", re: /惊讶|震惊|哇|啊|(?<![a-z])(?:wow|shock|surprise|omg)(?![a-z])/i },
+  { mood: "加油", re: /加油|赞|棒|(?<![a-z])(?:ok|good|nice|cheer|thumbs)(?![a-z])/i },
+  { mood: "早安", re: /早安|早上好|早|(?<![a-z])(?:goodmorning|morning)(?![a-z])/i }
+];
+
+const HEURISTIC_WARDROBE_RE = /立绘|穿搭|服装|裙|睡衣|cos|outfit|dress|wallpaper|壁纸|封面|头像/i;
+
+function sanitizeShortLabels(values: unknown, maxItems = 5, maxLen = 20): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim().replace(/^#+/, "").trim().slice(0, maxLen);
+    if (clean && !out.includes(clean)) out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function buildFallbackAssetClassification(
+  items: Array<{ clientId: string; filename: string }>,
+  mode: "stickers" | "auto",
+  galleryConfig?: PersonaGalleryConfig | null
+): ClassifiedAssetItem[] {
+  const customCategories = galleryConfig?.categories ?? [];
+  return items.map((item) => {
+    const stem = (item.filename || "").replace(/\.[^.]+$/, "").trim();
+    const matchedMoods: string[] = [];
+    for (const rule of HEURISTIC_MOOD_RULES) {
+      if (rule.re.test(stem) && !matchedMoods.includes(rule.mood)) {
+        matchedMoods.push(rule.mood);
+        if (matchedMoods.length >= 2) break;
+      }
+    }
+    if (mode === "stickers") {
+      const moods = matchedMoods.length > 0 ? matchedMoods : ["日常"];
+      return {
+        clientId: item.clientId,
+        category: "stickers",
+        moods,
+        tags: [...moods],
+        summary: stem ? `${stem} 表情包` : "表情包贴纸"
+      };
+    }
+
+    let category = "wardrobe";
+    if (matchedMoods.length > 0 || /sticker|emoji|表情|贴纸|梗图|meme/i.test(stem)) {
+      category = "stickers";
+    } else if (!HEURISTIC_WARDROBE_RE.test(stem)) {
+      const matchedCustom = customCategories.find(
+        (cat) => cat.name && stem.toLowerCase().includes(cat.name.toLowerCase())
+      );
+      if (matchedCustom) category = matchedCustom.id;
+    }
+
+    return {
+      clientId: item.clientId,
+      category,
+      moods: category === "stickers" ? (matchedMoods.length > 0 ? matchedMoods : ["日常"]) : [],
+      tags: matchedMoods.length > 0 ? [...matchedMoods] : [],
+      summary: stem || ""
+    };
+  });
+}
+
+function parseClassificationResponseJson(
+  rawText: string
+): Array<{ index?: number; category?: string; moods?: unknown; tags?: unknown; summary?: string }> | null {
+  let text = rawText.trim();
+  if (!text) return null;
+  const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced) text = fenced[1].trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) {
+    const firstObj = text.indexOf("{");
+    const lastObj = text.lastIndexOf("}");
+    if (firstObj !== -1 && lastObj > firstObj) {
+      text = text.slice(firstObj, lastObj + 1);
+    } else {
+      const firstArr = text.indexOf("[");
+      const lastArr = text.lastIndexOf("]");
+      if (firstArr === -1 || lastArr <= firstArr) return null;
+      text = text.slice(firstArr, lastArr + 1);
+    }
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is Record<string, unknown> => isRecord(item));
+    }
+    if (isRecord(parsed) && Array.isArray(parsed.items)) {
+      return parsed.items.filter((item): item is Record<string, unknown> => isRecord(item));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function classifyAssetsWithAi(
+  config: PwaRuntimeConfig,
+  vault: HydratedVault,
+  galleryConfig: PersonaGalleryConfig,
+  body: ClassifyAssetsRequestBody
+): Promise<ClassifyAssetsResult> {
+  const mode: "stickers" | "auto" = body.mode === "auto" ? "auto" : "stickers";
+  if (!Array.isArray(body.items) || body.items.length === 0) {
+    throw new ChatError("请至少提供 1 张待分类图片", 400, "EMPTY_ITEMS");
+  }
+  if (body.items.length > MAX_CLASSIFY_BATCH_ITEMS) {
+    throw new ChatError(
+      `单次最多自动分类 ${MAX_CLASSIFY_BATCH_ITEMS} 张图片，请分批提交`,
+      400,
+      "TOO_MANY_ITEMS"
+    );
+  }
+
+  const normalizedItems: Array<{ clientId: string; filename: string; dataUrl: string }> = [];
+  for (let i = 0; i < body.items.length; i += 1) {
+    const raw = body.items[i];
+    if (!raw || typeof raw !== "object") {
+      throw new ChatError(`第 ${i + 1} 张图片参数无效`, 400, "INVALID_ITEM");
+    }
+    const clientId =
+      typeof raw.clientId === "string" && raw.clientId.trim()
+        ? raw.clientId.trim().slice(0, 120)
+        : `item-${i + 1}`;
+    const filename =
+      typeof raw.filename === "string" ? raw.filename.trim().slice(0, 180) : `image-${i + 1}.png`;
+    if (!isValidImageDataUrl(raw.dataUrl)) {
+      throw new ChatError(
+        `第 ${i + 1} 张图片格式无效：仅支持 png / jpeg / webp / gif 的 base64 data URL`,
+        400,
+        "INVALID_IMAGE"
+      );
+    }
+    normalizedItems.push({ clientId, filename, dataUrl: raw.dataUrl });
+  }
+
+  const fallbackItems = buildFallbackAssetClassification(normalizedItems, mode, galleryConfig);
+  const candidates = orderCandidateEndpoints(config, body.endpointId);
+  if (candidates.length === 0) {
+    return {
+      items: fallbackItems,
+      source: "fallback",
+      warning: "尚未配置可用的视觉模型端点，已按文件名给出初步建议，可手动微调"
+    };
+  }
+
+  const moodsList =
+    galleryConfig.stickerMoods.length > 0
+      ? galleryConfig.stickerMoods
+      : [...DEFAULT_STICKER_MOODS];
+  const validCategoryIds = new Set<string>([
+    "wardrobe",
+    "stickers",
+    ...galleryConfig.categories.map((c) => c.id)
+  ]);
+  const categoryNameToId = new Map<string, string>([
+    ["衣橱立绘", "wardrobe"],
+    ["衣橱", "wardrobe"],
+    ["立绘", "wardrobe"],
+    ["wardrobe", "wardrobe"],
+    ["表情包", "stickers"],
+    ["贴纸", "stickers"],
+    ["stickers", "stickers"],
+    ["sticker", "stickers"]
+  ]);
+  for (const cat of galleryConfig.categories) {
+    categoryNameToId.set(cat.id.toLowerCase(), cat.id);
+    categoryNameToId.set(cat.name.toLowerCase(), cat.id);
+  }
+
+  const categoryDescriptions = [
+    '- "stickers": 表情包 / Q版贴纸 / 情绪反应图 / 带文字梗图',
+    '- "wardrobe": 角色立绘 / 换装穿搭 / 精美人像 / 壁纸',
+    ...galleryConfig.categories.map(
+      (cat) => `- "${cat.id}": ${cat.name}${cat.description ? `（${cat.description}）` : ""}`
+    )
+  ].join("\n");
+
+  const personaName = vault.persona.displayName || vault.persona.name || "角色";
+  const systemPrompt =
+    mode === "stickers"
+      ? [
+          "You are CloudSoul's sticker pack organizer.",
+          "Inspect each numbered sticker image carefully (expression, gesture, caption text if any, vibe) and return strict JSON.",
+          'Output ONLY one JSON object (no markdown fences): {"items":[{"index":1,"moods":["开心","贴贴"],"summary":"不超过20字的中文画面描述"}]}',
+          "Rules:",
+          `- Prefer 1 to 3 concise Chinese emotion keywords from this existing mood palette when fitting: ${moodsList.join("、")}.`,
+          "- You may add a short new 2-4 Chinese char emotion keyword only if none of the existing moods fit well.",
+          "- summary should briefly describe the expression/action in Chinese (e.g. '开心比心的Q版猫猫', '气鼓鼓鼓起脸颊').",
+          "- Return one entry for EVERY image index from 1 to N in exact order."
+        ].join("\n")
+      : [
+          "You are CloudSoul's multimodal gallery curator.",
+          "Inspect each numbered image carefully and classify it into the best category, tags/moods, and a short Chinese summary.",
+          'Output ONLY one JSON object (no markdown fences): {"items":[{"index":1,"category":"stickers","moods":["开心"],"tags":["开心"],"summary":"不超过24字的中文描述"}]}',
+          "Available categories (use the exact category ID):",
+          categoryDescriptions,
+          "Rules:",
+          `- If category is "stickers", set moods to 1-3 concise Chinese emotion keywords (preferring: ${moodsList.join("、")}) and mirror them in tags.`,
+          "- If category is not stickers, set moods to [] and tags to 1-4 concise Chinese descriptive tags.",
+          "- Return one entry for EVERY image index from 1 to N in exact order."
+        ].join("\n");
+
+  const userContent: Array<Record<string, unknown>> = [
+    {
+      type: "text",
+      text: `请为「${personaName}」的资源库识别以下共 ${normalizedItems.length} 张图片，并严格按编号顺序返回 JSON：`
+    }
+  ];
+  for (let i = 0; i < normalizedItems.length; i += 1) {
+    userContent.push({
+      type: "text",
+      text: `[图片 ${i + 1}] 文件名：${normalizedItems[i].filename}`
+    });
+    userContent.push({
+      type: "image_url",
+      image_url: { url: normalizedItems[i].dataUrl }
+    });
+  }
+
+  try {
+    const { content, endpoint } = await requestCompletionText(
+      config,
+      [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userContent }
+      ],
+      { endpoints: candidates }
+    );
+    const parsed = parseClassificationResponseJson(content);
+    if (!parsed || parsed.length === 0) {
+      return {
+        items: fallbackItems,
+        source: "fallback",
+        warning: "模型返回格式未能解析为 JSON，已回退文件名启发式建议"
+      };
+    }
+
+    const byIndex = new Map<number, Record<string, unknown>>();
+    for (let i = 0; i < parsed.length; i += 1) {
+      const entry = parsed[i] as Record<string, unknown>;
+      const rawIdx = Number(entry.index);
+      const idx =
+        Number.isInteger(rawIdx) && rawIdx >= 1 && rawIdx <= normalizedItems.length
+          ? rawIdx - 1
+          : i;
+      if (!byIndex.has(idx)) byIndex.set(idx, entry);
+    }
+
+    const resolvedItems: ClassifiedAssetItem[] = normalizedItems.map((item, idx) => {
+      const fb = fallbackItems[idx];
+      const entry = byIndex.get(idx);
+      if (!entry) return fb;
+
+      let category = mode === "stickers" ? "stickers" : fb.category;
+      if (mode === "auto" && typeof entry.category === "string") {
+        const rawCat = entry.category.trim();
+        if (validCategoryIds.has(rawCat)) {
+          category = rawCat;
+        } else {
+          const mapped = categoryNameToId.get(rawCat.toLowerCase());
+          if (mapped && validCategoryIds.has(mapped)) category = mapped;
+        }
+      }
+
+      const moods = sanitizeShortLabels(entry.moods, 4, 20).filter(
+        (m) => !STICKER_TAG_RE.test(m)
+      );
+      const rawTags = sanitizeShortLabels(entry.tags, 6, 20).filter(
+        (t) => !STICKER_TAG_RE.test(t)
+      );
+      const finalMoods =
+        category === "stickers"
+          ? moods.length > 0
+            ? moods
+            : rawTags.length > 0
+              ? rawTags.slice(0, 3)
+              : fb.moods
+          : [];
+      const mergedTags: string[] = [];
+      for (const tag of [...finalMoods, ...rawTags]) {
+        if (!mergedTags.includes(tag)) mergedTags.push(tag);
+        if (mergedTags.length >= 6) break;
+      }
+      const summary =
+        typeof entry.summary === "string" && entry.summary.trim()
+          ? entry.summary.trim().slice(0, 120)
+          : fb.summary;
+
+      return {
+        clientId: item.clientId,
+        category,
+        moods: finalMoods,
+        tags: mergedTags,
+        summary
+      };
+    });
+
+    return {
+      items: resolvedItems,
+      source: "llm",
+      endpointId: endpoint.id,
+      endpointName: endpoint.name,
+      model: endpoint.model
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      items: fallbackItems,
+      source: "fallback",
+      warning: `AI 视觉识别暂不可用（${message}），已按文件名生成建议，可手动调整`
+    };
   }
 }

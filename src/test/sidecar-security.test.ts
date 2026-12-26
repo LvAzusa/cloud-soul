@@ -327,6 +327,84 @@ test(
       assert.ok(s3Body.error && s3Body.error.length > 0);
       assert.notEqual(s3Body.error, "HTTP 200");
       assert.equal(s3Body.error, s3Body.result?.message);
+
+      // Gallery categories CRUD, asset category persistence, and batch classify fallback.
+      const cfgGet = await request(port, { path: "/api/gallery/config?personaId=luna", headers: auth });
+      assert.equal(cfgGet.status, 200);
+      const cfgPut = await request(port, {
+        method: "PUT",
+        path: "/api/gallery/config",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna",
+          categories: [{ name: "日常摄影", icon: "camera", description: "风景与美食" }],
+          stickerMoods: ["开心", "傲娇", "摸鱼"]
+        })
+      });
+      assert.equal(cfgPut.status, 200, cfgPut.body);
+      const savedGallery = (JSON.parse(cfgPut.body) as {
+        galleryConfig: { categories: Array<{ id: string; name: string; icon?: string }>; stickerMoods: string[] };
+      }).galleryConfig;
+      assert.equal(savedGallery.categories.length, 1);
+      assert.equal(savedGallery.categories[0].icon, "camera");
+      assert.deepEqual(savedGallery.stickerMoods, ["开心", "傲娇", "摸鱼"]);
+      const customCatId = savedGallery.categories[0].id;
+
+      const stickerUpload = await request(port, {
+        method: "POST",
+        path: "/api/assets/upload",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna",
+          filename: "happy_cat.png",
+          mimeType: "image/png",
+          contentBase64: Buffer.from("fake-png-bytes").toString("base64"),
+          category: "stickers",
+          tags: ["开心"]
+        })
+      });
+      assert.equal(stickerUpload.status, 200, stickerUpload.body);
+      const stickerAsset = (JSON.parse(stickerUpload.body) as {
+        asset: { id: string; category?: string; tags: string[] };
+      }).asset;
+      assert.equal(stickerAsset.category, "stickers");
+      assert.ok(stickerAsset.tags.includes("sticker"));
+
+      const reCat = await request(port, {
+        method: "POST",
+        path: `/api/assets/${encodeURIComponent(stickerAsset.id)}/update`,
+        headers: jsonHeaders,
+        body: JSON.stringify({ category: customCatId, tags: ["海边"] })
+      });
+      assert.equal(reCat.status, 200, reCat.body);
+      assert.equal(
+        (JSON.parse(reCat.body) as { asset: { category?: string } }).asset.category,
+        customCatId
+      );
+
+      const sampleDataUrl =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2c8AAAAASUVORK5CYII=";
+      const classifyRes = await request(port, {
+        method: "POST",
+        path: "/api/assets/classify",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna",
+          mode: "stickers",
+          items: [
+            { clientId: "d1", filename: "goodnight_cat.png", dataUrl: sampleDataUrl },
+            { clientId: "d2", filename: "开心贴贴.png", dataUrl: sampleDataUrl }
+          ]
+        })
+      });
+      assert.equal(classifyRes.status, 200, classifyRes.body);
+      const classifyBody = JSON.parse(classifyRes.body) as {
+        source: string;
+        items: Array<{ moods: string[] }>;
+      };
+      assert.equal(classifyBody.source, "fallback");
+      assert.deepEqual(classifyBody.items[0].moods, ["晚安"]);
+      assert.deepEqual(classifyBody.items[1].moods, ["开心", "贴贴"]);
     } finally {
       await stopSidecar(child);
       fs.rmSync(dir, { recursive: true, force: true });
