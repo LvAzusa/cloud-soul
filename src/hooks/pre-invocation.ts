@@ -136,6 +136,28 @@ function buildHandoffNotice(handoff: HandoffLike): string {
   ].join(" ");
 }
 
+function recordActiveConversationPointer(input: PreInvocationInput): void {
+  if (!input.conversationId || !input.artifactDirectoryPath) return;
+  try {
+    const rootDir = resolveDataDir();
+    fs.mkdirSync(rootDir, { recursive: true });
+    const workspacePath = input.workspacePaths?.[0] || input.cwd;
+    const payload = {
+      conversationId: String(input.conversationId),
+      artifactDirectoryPath: path.resolve(String(input.artifactDirectoryPath)),
+      ...(workspacePath ? { workspacePath } : {}),
+      updatedAt: new Date().toISOString()
+    };
+    fs.writeFileSync(
+      path.join(rootDir, "active-conversation.json"),
+      JSON.stringify(payload, null, 2) + "\n",
+      "utf8"
+    );
+  } catch {
+    // Best-effort pointer persistence; never block hook execution.
+  }
+}
+
 async function main(): Promise<void> {
   let input: PreInvocationInput = {};
   try {
@@ -144,6 +166,12 @@ async function main(): Promise<void> {
   } catch {
     process.stdout.write("{}\n");
     return;
+  }
+
+  // Always refresh active conversation pointer on turn entry so the desktop Console's
+  // 1-click AI handoff summarize knows which Antigravity dialog is currently open.
+  if ((input.invocationNum ?? 0) === 0) {
+    recordActiveConversationPointer(input);
   }
 
   // Only the first invocation of a turn can inject anything.

@@ -406,13 +406,118 @@ test(
       assert.deepEqual(classifyBody.items[0].moods, ["晚安"]);
       assert.deepEqual(classifyBody.items[1].moods, ["开心", "贴贴"]);
 
-      // Handoff sources & AI summarize fallback.
+      // Seed a high-importance core memory and two dated journals, plus an active Antigravity
+      // conversation transcript, to verify desktop handoff defaults strictly to
+      // "current dialog recent messages + latest journals" (excluding static core cards).
+      const addMem = async (payload: Record<string, unknown>) => {
+        const res = await request(port, {
+          method: "POST",
+          path: "/api/memories",
+          headers: jsonHeaders,
+          body: JSON.stringify({ personaId: "luna", ...payload })
+        });
+        assert.equal(res.status, 200, res.body);
+      };
+      await addMem({
+        layer: "core",
+        title: "静态核心设定",
+        content: "CORE_SECRET_SHOULD_NOT_BE_COUNTED_AS_JOURNAL",
+        importance: 5
+      });
+      await addMem({
+        layer: "journal",
+        title: "2026-12-26 17:10 · 完成资源库分类升级",
+        content: "双端资源库支持表情包大类与自定义分类。",
+        importance: 3
+      });
+      await addMem({
+        layer: "journal",
+        title: "2026-12-26 18:20 · Token 精简优化",
+        content: "已完成 6 项提示词与短码省 Token 改造。",
+        importance: 2
+      });
+
+      const fakeArtifactDir = path.join(dir, "fake-artifact");
+      const fakeLogDir = path.join(fakeArtifactDir, ".system_generated", "logs");
+      fs.mkdirSync(fakeLogDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeLogDir, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            type: "USER_INPUT",
+            source: "USER_EXPLICIT",
+            content:
+              "<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>\n<USER_REQUEST>把接力提炼改成当前对话加最近手记</USER_REQUEST>"
+          }),
+          JSON.stringify({
+            type: "GENERIC",
+            tool: "read_file",
+            content: "TOOL_NOISE_SHOULD_BE_SKIPPED"
+          }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            thinking: "internal thought",
+            content: "好的，正在把默认来源升级为当前对话框最近 10 条对话 + 最近 5 条手记。"
+          })
+        ].join("\n"),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(dir, "active-conversation.json"),
+        JSON.stringify({
+          conversationId: "conv-test-001",
+          artifactDirectoryPath: fakeArtifactDir,
+          updatedAt: "2026-12-26T18:35:00.000Z"
+        }),
+        "utf8"
+      );
+
+      // Handoff sources & AI summarize fallback (current dialog + latest journals, plus raw text).
       const hoSources = await request(port, {
         path: "/api/handoff/sources?personaId=luna",
         headers: auth
       });
       assert.equal(hoSources.status, 200, hoSources.body);
-      assert.ok(Array.isArray((JSON.parse(hoSources.body) as { sessions: unknown[] }).sessions));
+      const hoSourcesBody = JSON.parse(hoSources.body) as {
+        sessions: unknown[];
+        activeConversation: { available: boolean; conversationId: string; messageCount: number };
+        recentJournals: { count: number; titles: string[] };
+      };
+      assert.ok(Array.isArray(hoSourcesBody.sessions));
+      assert.equal(hoSourcesBody.activeConversation.available, true);
+      assert.equal(hoSourcesBody.activeConversation.conversationId, "conv-test-001");
+      assert.equal(hoSourcesBody.activeConversation.messageCount, 2);
+      assert.equal(hoSourcesBody.recentJournals.count, 2);
+      assert.equal(hoSourcesBody.recentJournals.titles[0], "2026-12-26 18:20 · Token 精简优化");
+      assert.ok(!hoSourcesBody.recentJournals.titles.includes("静态核心设定"));
+
+      const hoCurrent = await request(port, {
+        method: "POST",
+        path: "/api/handoff/summarize",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna"
+        })
+      });
+      assert.equal(hoCurrent.status, 200, hoCurrent.body);
+      const hoCurrentBody = JSON.parse(hoCurrent.body) as {
+        source: string;
+        summary: string;
+        sourcesUsed?: {
+          chatCount: number;
+          journalCount: number;
+          journalTitles: string[];
+          conversationId?: string;
+        };
+      };
+      assert.equal(hoCurrentBody.source, "fallback");
+      assert.equal(hoCurrentBody.sourcesUsed?.chatCount, 2);
+      assert.equal(hoCurrentBody.sourcesUsed?.journalCount, 2);
+      assert.equal(hoCurrentBody.sourcesUsed?.conversationId, "conv-test-001");
+      assert.ok(hoCurrentBody.summary.includes("把接力提炼改成当前对话加最近手记"));
+      assert.ok(hoCurrentBody.summary.includes("2026-12-26 18:20 · Token 精简优化"));
+      assert.ok(!hoCurrentBody.summary.includes("CORE_SECRET_SHOULD_NOT_BE_COUNTED_AS_JOURNAL"));
+      assert.ok(!hoCurrentBody.summary.includes("TOOL_NOISE_SHOULD_BE_SKIPPED"));
 
       const hoSummarize = await request(port, {
         method: "POST",

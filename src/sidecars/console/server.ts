@@ -32,6 +32,11 @@ import {
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
 import { classifyDesktopAssets, type DesktopClassifyItemInput } from "./gallery-classifier.js";
 import {
+  DEFAULT_RECENT_CHAT_MESSAGES,
+  DEFAULT_RECENT_JOURNALS,
+  extractRecentTranscriptMessages,
+  readActiveConversationPointer,
+  selectLatestJournals,
   summarizeDesktopHandoff,
   type CloudSessionIndexEntry,
   type CloudSessionPayloadLite
@@ -806,8 +811,25 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const personaId =
       validateOptionalPersonaId(url.searchParams.get("personaId") || undefined) ||
       store.getConfig().activePersonaId;
-    if (!personaId) return sendJson(res, 200, { ok: true, sessions: [] });
+    if (!personaId) {
+      return sendJson(res, 200, {
+        ok: true,
+        activeConversation: { available: false, messageCount: 0 },
+        recentJournals: { count: 0, titles: [] },
+        sessions: []
+      });
+    }
     requireValidPersonaId(personaId);
+
+    const pointer = readActiveConversationPointer(store.paths.rootDir);
+    const activeMsgs = pointer
+      ? extractRecentTranscriptMessages(pointer.artifactDirectoryPath, DEFAULT_RECENT_CHAT_MESSAGES)
+      : [];
+    const latestJournals = selectLatestJournals(
+      store.listMemories({ personaId, layer: "journal" }),
+      DEFAULT_RECENT_JOURNALS
+    );
+
     const cfg = store.getConfig();
     const sessions: CloudSessionIndexEntry[] = [];
     if (cfg.s3) {
@@ -836,13 +858,26 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         // Cloud sessions are optional; gracefully return empty list.
       }
     }
-    return sendJson(res, 200, { ok: true, sessions });
+    return sendJson(res, 200, {
+      ok: true,
+      activeConversation: {
+        available: activeMsgs.length > 0,
+        conversationId: pointer?.conversationId,
+        messageCount: activeMsgs.length,
+        updatedAt: pointer?.updatedAt
+      },
+      recentJournals: {
+        count: latestJournals.length,
+        titles: latestJournals.map((j) => j.title)
+      },
+      sessions
+    });
   }
 
   if (method === "POST" && pathname === "/api/handoff/summarize") {
     const body = await readJsonBody<{
       personaId?: string;
-      sourceType?: "session" | "text" | "memories";
+      sourceType?: "current" | "session" | "text" | "memories";
       sessionId?: string;
       rawText?: string;
       sourceSessionTitle?: string;
@@ -852,10 +887,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (!personaId) return sendError(res, 400, "Select or create a persona first.");
     requireValidPersonaId(personaId);
 
-    const sourceType: "session" | "text" | "memories" =
-      body.sourceType === "session" || body.sourceType === "text" || body.sourceType === "memories"
+    const sourceType: "current" | "session" | "text" | "memories" =
+      body.sourceType === "current" ||
+      body.sourceType === "session" ||
+      body.sourceType === "text" ||
+      body.sourceType === "memories"
         ? body.sourceType
-        : "memories";
+        : "current";
 
     const cfg = store.getConfig();
     let runtimeConfig: PwaRuntimeConfig | null = null;
@@ -868,6 +906,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         runtimeConfig = null;
       }
     }
+
+    const pointer = sourceType === "current" ? readActiveConversationPointer(store.paths.rootDir) : null;
+    const activeMessages = pointer
+      ? extractRecentTranscriptMessages(pointer.artifactDirectoryPath, DEFAULT_RECENT_CHAT_MESSAGES)
+      : [];
 
     let session: CloudSessionPayloadLite | null = null;
     if (sourceType === "session") {
@@ -890,9 +933,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         persona: store.getPersona(personaId),
         runtimeConfig,
         sourceType,
+        activeMessages,
+        activeConversationId: pointer?.conversationId,
         session,
         rawText: typeof body.rawText === "string" ? body.rawText : undefined,
-        memories: store.listMemories({ personaId, limit: 10 }),
+        memories: store.listMemories({ personaId, layer: "journal" }),
         existingHandoff: store.getLatestHandoff(personaId),
         sourceSessionTitle:
           typeof body.sourceSessionTitle === "string" ? body.sourceSessionTitle : undefined

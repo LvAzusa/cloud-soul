@@ -1,9 +1,13 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveDataDir } from "../storage/paths.js";
 import { VaultStore } from "../storage/vault-store.js";
 
 interface SessionStartInput {
+  conversationId?: string;
+  artifactDirectoryPath?: string;
   workspacePaths?: string[];
   cwd?: string;
 }
@@ -54,6 +58,30 @@ async function main(): Promise<void> {
     }
   } catch {
     // Ignore malformed stdin and fail open
+  }
+
+  if (input.conversationId && input.artifactDirectoryPath) {
+    try {
+      const rootDir = resolveDataDir();
+      fs.mkdirSync(rootDir, { recursive: true });
+      const wp = input.workspacePaths?.[0] || input.cwd;
+      fs.writeFileSync(
+        path.join(rootDir, "active-conversation.json"),
+        JSON.stringify(
+          {
+            conversationId: String(input.conversationId),
+            artifactDirectoryPath: path.resolve(String(input.artifactDirectoryPath)),
+            ...(wp ? { workspacePath: wp } : {}),
+            updatedAt: new Date().toISOString()
+          },
+          null,
+          2
+        ) + "\n",
+        "utf8"
+      );
+    } catch {
+      // Best-effort pointer write.
+    }
   }
 
   const store = new VaultStore();

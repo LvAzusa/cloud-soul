@@ -2552,8 +2552,9 @@ function openHandoffModal() {
             <strong>发起新接力（跨端 / 跨对话）</strong>
             <div class="row handoff-ai-bar" style="gap:6px">
               <select id="hoDraftSource" class="handoff-source-select" aria-label="AI 提炼来源">
-                <option value="memories">近期手记与现有进度</option>
+                <option value="current">当前对话 + 最近手记</option>
                 <option value="text">整理当前摘要框 / 粘贴文本</option>
+                <option value="memories">仅最近 5 条手记</option>
               </select>
               <button id="hoAiDraft" class="btn-secondary btn-sm" type="button">
                 ${uiIcon("sparkles", 13)}
@@ -2610,7 +2611,7 @@ function openHandoffModal() {
         };
       }
 
-      // Load available R2 cloud sessions for one-click AI handoff summarize
+      // Load active Antigravity dialog + latest journals + R2 cloud sessions for 1-click AI summarize
       const sourceSelect = body.querySelector("#hoDraftSource");
       const aiDraftBtn = body.querySelector("#hoAiDraft");
       const aiDraftLabel = body.querySelector("#hoAiDraftLabel");
@@ -2619,19 +2620,26 @@ function openHandoffModal() {
       if (sourceSelect && pid) {
         api(`/api/handoff/sources?personaId=${encodeURIComponent(pid)}`)
           .then((res) => {
+            if (!sourceSelect.isConnected) return;
+            const activeConv = res.activeConversation || { available: false, messageCount: 0 };
+            const journals = res.recentJournals || { count: 0, titles: [] };
             const sessions = Array.isArray(res.sessions) ? res.sessions : [];
-            if (!sessions.length || !sourceSelect.isConnected) return;
+            const currentLabel = activeConv.available
+              ? `当前对话 (${activeConv.messageCount}条) + 最近手记 (${journals.count}条)`
+              : `当前对话 + 最近手记 (${journals.count}条)`;
             const optsHtml =
+              `<option value="current">${esc(currentLabel)}</option>` +
               sessions
                 .map(
                   (s) =>
-                    `<option value="session:${esc(s.id)}">云端会话 · ${esc(s.title)} (${s.messageCount}条)</option>`
+                    `<option value="session:${esc(s.id)}">云端会话 · ${esc(s.title)} (${s.messageCount}条) + 手记</option>`
                 )
                 .join("") +
               `<option value="text">整理当前摘要框 / 粘贴文本</option>` +
-              `<option value="memories">近期手记与现有进度</option>`;
+              `<option value="memories">仅最近 ${journals.count || 5} 条手记</option>`;
             sourceSelect.innerHTML = optsHtml;
-            sourceSelect.value = `session:${sessions[0].id}`;
+            sourceSelect.value =
+              activeConv.available || sessions.length === 0 ? "current" : `session:${sessions[0].id}`;
             syncNativeSelect(sourceSelect);
           })
           .catch(() => {});
@@ -2639,14 +2647,14 @@ function openHandoffModal() {
 
       if (aiDraftBtn && sourceSelect) {
         aiDraftBtn.onclick = async () => {
-          const rawVal = sourceSelect.value || "memories";
-          let sourceType = "memories";
+          const rawVal = sourceSelect.value || "current";
+          let sourceType = "current";
           let sessionId;
           if (rawVal.startsWith("session:")) {
             sourceType = "session";
             sessionId = rawVal.slice("session:".length);
-          } else if (rawVal === "text") {
-            sourceType = "text";
+          } else if (rawVal === "text" || rawVal === "memories" || rawVal === "current") {
+            sourceType = rawVal;
           }
           const rawText = body.querySelector("#hoSummary").value.trim();
           if (sourceType === "text" && !rawText) {
@@ -2675,10 +2683,15 @@ function openHandoffModal() {
               body.querySelector("#hoSourceTitle").value = res.suggestedTitle;
             }
             if (draftHint) {
+              const used = res.sourcesUsed || {};
+              const refParts = [];
+              if (used.chatCount > 0) refParts.push(`对话 ${used.chatCount} 条`);
+              if (used.journalCount > 0) refParts.push(`最新手记 ${used.journalCount} 条`);
+              const refText = refParts.length ? ` · 参考：${refParts.join(" + ")}` : "";
               draftHint.textContent =
                 res.source === "llm"
-                  ? `已由 ${res.endpointName || "模型"} 提炼，可修改后保存`
-                  : res.warning || "已按完整语句边界整理为草稿";
+                  ? `已由 ${res.endpointName || "模型"} 提炼${refText}，可修改后保存`
+                  : `${res.warning || "已按完整语句边界整理为草稿"}${refText}`;
               draftHint.hidden = false;
             }
             toast(res.source === "llm" ? "AI 接力摘要已生成" : "已生成整理草稿", res.source === "llm" ? "ok" : "info");
