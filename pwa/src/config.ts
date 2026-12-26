@@ -63,6 +63,7 @@ export interface PwaFeaturesConfig {
 export interface PwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
+  summaryEndpointId?: string;
   auth: PwaAuthConfig;
   llm: {
     primary: PwaLlmEndpoint;
@@ -258,10 +259,12 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
 
   const featuresRaw = isRecord(input.features) ? input.features : {};
   const pwaUrl = text(input.pwaUrl);
+  const summaryEndpointId = text(input.summaryEndpointId).slice(0, 120);
 
   return {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
+    ...(summaryEndpointId ? { summaryEndpointId } : {}),
     auth,
     llm: {
       primary,

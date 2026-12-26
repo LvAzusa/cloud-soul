@@ -3494,6 +3494,7 @@ function setPwaDraftFromPublic(config) {
     : [...PWA_DEFAULT_RETRY.retryStatusCodes];
   state.pwaDraft = {
     pwaUrl: String(config?.pwaUrl || ""),
+    summaryEndpointId: String(config?.summaryEndpointId || ""),
     auth: {
       enabled: Boolean(config?.auth?.enabled),
       hasPassword: Boolean(config?.auth?.hasPassword),
@@ -3775,9 +3776,41 @@ function capturePwaForm() {
     .map((part) => Number(part))
     .filter((code) => Number.isInteger(code) && code >= 100 && code <= 599);
   draft.llm.allowClientModelSwitch = Boolean($("pwaAllowModelSwitch")?.checked);
+  if ($("pwaSummaryEndpointId")) {
+    draft.summaryEndpointId = String($("pwaSummaryEndpointId").value || "").trim();
+  }
   draft.features.allowAutoMemoryCard = Boolean($("pwaAllowAutoMemory")?.checked);
   draft.features.allowImageUpload = Boolean($("pwaAllowImageUpload")?.checked);
   draft.features.allowHandoffWrite = Boolean($("pwaAllowHandoffWrite")?.checked);
+}
+
+function renderPwaSummaryEndpointOptions() {
+  const select = $("pwaSummaryEndpointId");
+  const draft = state.pwaDraft;
+  if (!select || !draft) return;
+  const current = String(draft.summaryEndpointId || "").trim();
+  const endpoints = [draft.llm.primary, ...(draft.llm.fallbacks || [])].filter(Boolean);
+  const options = [
+    `<option value="">自动选择（优先首个可用备用模型，否则主模型）</option>`
+  ];
+  let matchedCurrent = !current;
+  for (let i = 0; i < endpoints.length; i += 1) {
+    const ep = endpoints[i];
+    if (!ep?.id) continue;
+    if (ep.id === current) matchedCurrent = true;
+    const roleTag = i === 0 ? "主" : `备${i}`;
+    const label = ep.name || ep.id;
+    const model = ep.model ? ` · ${ep.model}` : "";
+    const disabledHint = ep.enabled === false ? "（已禁用）" : "";
+    options.push(
+      `<option value="${esc(ep.id)}">[${roleTag}] ${esc(label)}${esc(model)}${disabledHint}</option>`
+    );
+  }
+  if (!matchedCurrent && current) {
+    options.push(`<option value="${esc(current)}">${esc(current)}（未在当前端点列表中）</option>`);
+  }
+  select.innerHTML = options.join("");
+  select.value = current;
 }
 
 function renderPwaConfig() {
@@ -3840,6 +3873,7 @@ function renderPwaConfig() {
   $("pwaCooldownMs").value = String(retry.cooldownMs);
   $("pwaRetryStatuses").value = (retry.retryStatusCodes || []).join(", ");
   $("pwaAllowModelSwitch").checked = Boolean(draft.llm.allowClientModelSwitch);
+  renderPwaSummaryEndpointOptions();
   $("pwaAllowAutoMemory").checked = Boolean(draft.features.allowAutoMemoryCard);
   $("pwaAllowImageUpload").checked = Boolean(draft.features.allowImageUpload);
   $("pwaAllowHandoffWrite").checked = Boolean(draft.features.allowHandoffWrite);
@@ -4381,6 +4415,7 @@ async function savePwaConfigFromForm() {
   });
   const payload = {
     pwaUrl: draft.pwaUrl.trim(),
+    summaryEndpointId: String(draft.summaryEndpointId || "").trim() || null,
     auth: { enabled: Boolean(draft.auth.enabled) },
     llm: {
       primary: endpointPayload(draft.llm.primary),
@@ -4821,6 +4856,9 @@ $("tab-pwa").addEventListener("input", (event) => {
     setPwaEndpointTestResult(endpointCard.dataset.endpointId, null);
   }
   markPwaDirty();
+  if (endpointCard && (target.dataset.field === "name" || target.dataset.field === "model")) {
+    renderPwaSummaryEndpointOptions();
+  }
 });
 
 $("tab-pwa").addEventListener("change", (event) => {
@@ -4832,6 +4870,9 @@ $("tab-pwa").addEventListener("change", (event) => {
   }
   if (target.id === "pwaConfigKeyInput") return;
   markPwaDirty();
+  if (target.dataset.field === "enabled") {
+    renderPwaSummaryEndpointOptions();
+  }
 });
 
 $("btnGeneratePwaKey").addEventListener("click", () => savePwaLocalKey(true));

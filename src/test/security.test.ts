@@ -855,10 +855,12 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes('if (refreshed) showToast("金库已刷新")'));
   assert.ok(pwaApp.includes("escapeHtml(thumbUrl("));
   assert.ok(pwaApp.includes("escapeHtml(thumbUrl(asset))"));
+  assert.ok(pwaApp.includes("requestAnimationFrame("));
+  assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v16";'));
-  assert.equal(sw.includes("cloud-soul-shell-v15"), false);
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v18";'));
+  assert.equal(sw.includes("cloud-soul-shell-v17"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
   assert.ok(consoleApp.includes('rel="noopener noreferrer"'));

@@ -24,15 +24,28 @@ import {
 } from "../src/auth.ts";
 import {
   buildHandoffFallback,
+  generateRollingSummary,
   MemoryTagFilter,
   orderCandidateEndpoints,
+  orderSummaryEndpoints,
   parseMemoryProposal,
+  planRollingSummary,
   resetLlmRouterState,
+  selectActiveContextWindow,
   streamCompatibleChat,
+  stripHistoricalImages,
   summarizeHandoffFromChat,
   summarizeMemory
 } from "../src/chat.ts";
-import { loadPersonaVault, readHandoff, sniffRasterImageMime } from "../src/vault.ts";
+import {
+  listSessions,
+  loadPersonaVault,
+  loadSession,
+  readHandoff,
+  saveMemory,
+  saveSession,
+  sniffRasterImageMime
+} from "../src/vault.ts";
 import worker from "../src/worker.ts";
 
 // ---------------------------------------------------------------------------
@@ -47,6 +60,12 @@ const CONFIG_KEY = "cloud-soul/pwa/runtime-config.enc.json";
 class FakeBucket {
   constructor() {
     this.objects = new Map();
+    this.versionSeq = 0;
+  }
+
+  _nextEtag(key) {
+    this.versionSeq += 1;
+    return `etag-${key.length}-${this.versionSeq}`;
   }
 
   seed(key, value, contentType) {
@@ -55,7 +74,7 @@ class FakeBucket {
     else if (value instanceof Uint8Array) bytes = value.slice();
     else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value.slice(0));
     else throw new Error("FakeBucket.seed expects string / Uint8Array / ArrayBuffer");
-    this.objects.set(key, { bytes, contentType });
+    this.objects.set(key, { bytes, contentType, etag: this._nextEtag(key) });
   }
 
   text(key) {
@@ -69,7 +88,8 @@ class FakeBucket {
     const bytes = entry.bytes.slice();
     return {
       key,
-      httpEtag: `"etag-${key.length}"`,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
       httpMetadata: entry.contentType ? { contentType: entry.contentType } : undefined,
       text: async () => decoder.decode(bytes),
       json: async () => JSON.parse(decoder.decode(bytes)),
@@ -81,10 +101,21 @@ class FakeBucket {
   async head(key) {
     const entry = this.objects.get(key);
     if (!entry) return null;
-    return { key, size: entry.bytes.byteLength, httpEtag: `"etag-${key.length}"` };
+    return { key, size: entry.bytes.byteLength, etag: entry.etag, httpEtag: `"${entry.etag}"` };
   }
 
   async put(key, value, options) {
+    const existing = this.objects.get(key);
+    const onlyIf = options?.onlyIf;
+    if (onlyIf && typeof onlyIf === "object") {
+      if (typeof onlyIf.etagMatches === "string") {
+        if (!existing || existing.etag !== onlyIf.etagMatches) return null;
+      }
+      if (typeof onlyIf.etagDoesNotMatch === "string") {
+        if (onlyIf.etagDoesNotMatch === "*" && existing) return null;
+        if (existing && existing.etag === onlyIf.etagDoesNotMatch) return null;
+      }
+    }
     let bytes;
     if (typeof value === "string") bytes = encoder.encode(value);
     else if (value instanceof Uint8Array) bytes = value.slice();
@@ -96,11 +127,13 @@ class FakeBucket {
     } else {
       throw new Error("FakeBucket.put: unsupported value");
     }
+    const etag = this._nextEtag(key);
     this.objects.set(key, {
       bytes,
-      contentType: options?.httpMetadata?.contentType
+      contentType: options?.httpMetadata?.contentType,
+      etag
     });
-    return { key, httpEtag: `"etag-${key.length}"` };
+    return { key, etag, httpEtag: `"${etag}"` };
   }
 
   async delete(key) {
@@ -113,11 +146,15 @@ class FakeBucket {
     const slice = keys.slice(start, start + limit);
     const next = start + limit;
     return {
-      objects: slice.map((key) => ({
-        key,
-        size: this.objects.get(key).bytes.byteLength,
-        httpEtag: `"etag-${key.length}"`
-      })),
+      objects: slice.map((key) => {
+        const entry = this.objects.get(key);
+        return {
+          key,
+          size: entry.bytes.byteLength,
+          etag: entry.etag,
+          httpEtag: `"${entry.etag}"`
+        };
+      }),
       truncated: next < keys.length,
       cursor: next < keys.length ? String(next) : undefined
     };
@@ -327,8 +364,8 @@ function makeWorkerEnv(bucket, overrides = {}) {
   };
 }
 
-async function callWorker(env, path, init = {}) {
-  const res = await worker.fetch(new Request(`https://pwa.test${path}`, init), env);
+async function callWorker(env, path, init = {}, ctx = undefined) {
+  const res = await worker.fetch(new Request(`https://pwa.test${path}`, init), env, ctx);
   const text = await res.text();
   let body = null;
   try {
@@ -1811,4 +1848,405 @@ test("PWA request hardening: same-origin CSRF, invalid percent escapes, and body
     body: "{}"
   });
   assert.equal(smallLogin.res.status, 200); // auth disabled config returns early
+});
+
+// ---------------------------------------------------------------------------
+// 8. Batch 1 (v0.6.0): Historical image stripping, rolling summary, cloud sessions, R2 CAS
+// ---------------------------------------------------------------------------
+
+test("Batch 1: historical image stripping keeps last 3 user turns, fills asset summaries, and eliminates >16-image 400", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const vault = makeVault({
+    assets: [
+      {
+        id: "ast-xmas-1",
+        personaId: "luna",
+        sha256: "a".repeat(64),
+        filename: "XmsB1.jpg",
+        mimeType: "image/jpeg",
+        size: 12345,
+        summary: "白洲月圣诞限定立绘",
+        tags: ["立绘"],
+        linkedMemoryIds: [],
+        createdAt: "2026-12-24T00:00:00.000Z",
+        updatedAt: "2026-12-24T00:00:00.000Z",
+        deviceId: "desktop",
+        archived: false
+      }
+    ]
+  });
+  const dataUrl = `data:image/png;base64,${Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]).toString("base64")}`;
+
+  // 5 user turns × 4 images = 20 images total (previously triggered 400 >16 images).
+  const messages = [];
+  for (let turn = 1; turn <= 5; turn += 1) {
+    messages.push({
+      id: `u-${turn}`,
+      role: "user",
+      content: `第 ${turn} 轮图片`,
+      images:
+        turn === 1
+          ? [
+              { dataUrl, assetId: "ast-xmas-1", name: "XmsB1.jpg" },
+              { dataUrl, name: "temp-1.jpg" },
+              { dataUrl, name: "temp-2.jpg" },
+              { dataUrl, name: "temp-3.jpg" }
+            ]
+          : Array.from({ length: 4 }, (_, idx) => ({ dataUrl, name: `t${turn}-${idx}.jpg` }))
+    });
+    if (turn < 5) {
+      messages.push({ id: `a-${turn}`, role: "assistant", content: `收到第 ${turn} 轮` });
+    }
+  }
+
+  await withMockFetch(
+    () => sseResponse(["全都看到了"]),
+    async (calls) => {
+      const res = await streamCompatibleChat(config, vault, { messages });
+      assert.equal(res.status, 200);
+      await res.text();
+
+      const sent = calls[0].body.messages;
+      const userMsgs = sent.filter((m) => m.role === "user");
+      assert.equal(userMsgs.length, 5);
+
+      // Turns 1 & 2 must be downgraded to pure text with semantic placeholders (no image_url).
+      assert.equal(typeof userMsgs[0].content, "string");
+      assert.ok(userMsgs[0].content.includes("[历史图片：白洲月圣诞限定立绘 XmsB1.jpg]"));
+      assert.ok(userMsgs[0].content.includes("[历史图片，已按上下文策略省略原图]"));
+      assert.equal(typeof userMsgs[1].content, "string");
+      assert.ok(userMsgs[1].content.includes("[历史图片，已按上下文策略省略原图]"));
+
+      // Turns 3, 4, 5 retain their raw image_url parts (3 × 4 = 12 image_url parts total).
+      for (const idx of [2, 3, 4]) {
+        assert.ok(Array.isArray(userMsgs[idx].content));
+        const imgParts = userMsgs[idx].content.filter((part) => part.type === "image_url");
+        assert.equal(imgParts.length, 4);
+      }
+    }
+  );
+
+  // Direct unit check on stripHistoricalImages helper.
+  const unit = stripHistoricalImages(
+    [
+      { role: "user", content: "old", images: [{ dataUrl, assetId: "ast-xmas-1" }] },
+      { role: "assistant", content: "ok", images: [] },
+      { role: "user", content: "new1", images: [{ dataUrl }] },
+      { role: "user", content: "new2", images: [{ dataUrl }] },
+      { role: "user", content: "new3", images: [{ dataUrl }] }
+    ],
+    vault.assets,
+    { keepRecentUserTurns: 3 }
+  );
+  assert.equal(unit.strippedCount, 1);
+  assert.equal(unit.retainedImageCount, 3);
+  assert.equal(unit.messages[0].images.length, 0);
+  assert.ok(unit.messages[0].content.includes("白洲月圣诞限定立绘 XmsB1.jpg"));
+});
+
+test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil writeback, and prompt injection", async () => {
+  resetLlmRouterState();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    summaryEndpointId: "summary-fast",
+    llm: {
+      ...makeConfig().llm,
+      fallbacks: [
+        ...makeConfig().llm.fallbacks,
+        {
+          id: "summary-fast",
+          name: "轻量摘要模型",
+          baseUrl: "https://summary.test/v1",
+          apiKey: "SUMMARY-SECRET",
+          model: "gemini-flash-lite",
+          enabled: true
+        }
+      ]
+    }
+  });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  clearRuntimeConfigCache();
+  const env = makeWorkerEnv(bucket);
+
+  // Endpoint preference: explicit summaryEndpointId -> fallbacks -> primary.
+  assert.equal(orderSummaryEndpoints(config)[0].id, "summary-fast");
+  const withoutExplicit = makeConfig({ summaryEndpointId: undefined });
+  assert.equal(orderSummaryEndpoints(withoutExplicit)[0].id, "fallback-1");
+  assert.equal(orderSummaryEndpoints(withoutExplicit)[1].id, "primary");
+
+  // Pure unit checks for window selection & summary planning.
+  const history25 = Array.from({ length: 25 }, (_, i) => ({
+    id: `m-${i + 1}`,
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: `消息 ${i + 1}`,
+    images: []
+  }));
+  const noPlan = planRollingSummary(history25.slice(0, 24));
+  assert.equal(noPlan.shouldSummarize, false);
+  const yesPlan = planRollingSummary(history25);
+  assert.equal(yesPlan.shouldSummarize, true);
+  assert.equal(yesPlan.chunk.length, 12);
+  assert.equal(yesPlan.nextSummarizedCount, 12);
+  assert.equal(yesPlan.nextSummarizedUpToMessageId, "m-12");
+
+  const windowAfter = selectActiveContextWindow(history25, {
+    rollingSummary: "前 12 条聊了星云手账。",
+    summarizedCount: 12,
+    summarizedUpToMessageId: "m-12"
+  });
+  assert.equal(windowAfter.effectiveSummarizedCount, 12);
+  assert.equal(windowAfter.windowMessages.length, 13);
+  assert.equal(windowAfter.windowMessages[0].id, "m-13");
+
+  // Save initial 24-message session to R2, then send message #25 via POST /api/chat
+  // (24 + user #25 + assistant #26 = 26 > 24 -> schedules async rolling summary).
+  const initialMessages = history25.slice(0, 24).map((m, i) => ({ ...m, ts: 1000 + i }));
+  const putRes = await callWorker(
+    env,
+    "/api/sessions/sess-long",
+    jsonInit("PUT", {
+      personaId: "luna",
+      session: {
+        title: "超长对话",
+        createdAt: 1000,
+        updatedAt: 2000,
+        messages: initialMessages
+      }
+    })
+  );
+  assert.equal(putRes.res.status, 200);
+
+  const waitUntilPromises = [];
+  const mockCtx = { waitUntil: (p) => waitUntilPromises.push(p) };
+
+  await withMockFetch(
+    (url) => {
+      if (url.includes("summary.test")) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "前情：双方讨论了星云手账与深夜计划。" } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return sseResponse(["这是第 26 条回复。"]);
+    },
+    async (calls) => {
+      const chatRes = await callWorker(
+        env,
+        "/api/chat",
+        jsonInit("POST", {
+          personaId: "luna",
+          sessionId: "sess-long",
+          sessionTitle: "超长对话",
+          assistantMessageId: "m-26",
+          messages: [...initialMessages, { id: "m-25", role: "user", content: "第 25 条问题" }]
+        }),
+        mockCtx
+      );
+      assert.equal(chatRes.res.status, 200);
+      const events = parseSse(chatRes.text);
+      const done = events.find((e) => e.type === "done");
+      assert.ok(done);
+      assert.equal(done.rollingSummaryScheduled, true);
+
+      assert.equal(waitUntilPromises.length, 1);
+      await Promise.all(waitUntilPromises);
+
+      // Summary call went to summaryEndpointId ("summary.test").
+      const summaryCall = calls.find((c) => c.url.includes("summary.test"));
+      assert.ok(summaryCall, "rolling summary should use configured summaryEndpointId");
+      assert.equal(summaryCall.body.model, "gemini-flash-lite");
+
+      // R2 session & index now carry the persisted rolling summary.
+      const saved = await loadSession(bucket, "cloud-soul", "luna", "sess-long");
+      assert.ok(saved);
+      assert.equal(saved.rollingSummary, "前情：双方讨论了星云手账与深夜计划。");
+      assert.equal(saved.summarizedCount, 12);
+      assert.equal(saved.summarizedUpToMessageId, "m-12");
+      assert.ok(saved.rollingSummaryUpdatedAt);
+
+      const index = await listSessions(bucket, "cloud-soul", "luna", { includeArchived: true });
+      assert.equal(index.sessions[0].rollingSummaryUpdatedAt, saved.rollingSummaryUpdatedAt);
+
+      // Next turn through /api/chat automatically injects rollingSummary into System Prompt
+      // and trims messages prior to m-12!
+      const nextTurn = await callWorker(
+        env,
+        "/api/chat",
+        jsonInit("POST", {
+          personaId: "luna",
+          sessionId: "sess-long",
+          messages: [
+            ...initialMessages,
+            { id: "m-25", role: "user", content: "第 25 条问题" },
+            { id: "m-26", role: "assistant", content: "这是第 26 条回复。" },
+            { id: "m-27", role: "user", content: "接着聊第 27 条" }
+          ]
+        })
+      );
+      assert.equal(nextTurn.res.status, 200);
+      const latestPrimaryCall = calls.filter((c) => c.url.includes("primary.test")).pop();
+      assert.ok(latestPrimaryCall);
+      assert.ok(
+        latestPrimaryCall.body.messages[0].content.includes("## 本次会话前情摘要\n前情：双方讨论了星云手账与深夜计划。")
+      );
+      // Only messages m-13..m-27 (15 messages) + 1 system message = 16 messages sent upstream.
+      assert.equal(latestPrimaryCall.body.messages.length, 16);
+      assert.equal(latestPrimaryCall.body.messages[1].content, "消息 13");
+    }
+  );
+});
+
+test("Batch 1: cloud session CRUD strips base64, preserves server rollingSummary, enforces 30 active cap, and deletes cleanly", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  const bigDataUrl = `data:image/jpeg;base64,${"A".repeat(4096)}`;
+  const put1 = await callWorker(
+    env,
+    "/api/sessions/sess-sync-1",
+    jsonInit("PUT", {
+      personaId: "luna",
+      session: {
+        title: "跨设备测试",
+        createdAt: 10000,
+        updatedAt: 20000,
+        rollingSummary: "已有云端摘要",
+        rollingSummaryUpdatedAt: "2026-12-26T05:00:00.000Z",
+        summarizedCount: 1,
+        summarizedUpToMessageId: "u1",
+        messages: [
+          {
+            id: "u1",
+            role: "user",
+            content: "看两张图",
+            ts: 10001,
+            images: [
+              { dataUrl: bigDataUrl, assetId: "ast-1", sha256: "b".repeat(64), name: "saved.jpg" },
+              { dataUrl: bigDataUrl, name: "temp.jpg" }
+            ]
+          },
+          { id: "a1", role: "assistant", content: "收到啦", ts: 10002 }
+        ]
+      }
+    })
+  );
+  assert.equal(put1.res.status, 200);
+  const rawStored = bucket.text("cloud-soul/pwa/sessions/luna/sess-sync-1.json");
+  assert.equal(rawStored.includes("data:image/"), false, "R2 session JSON must never store raw base64");
+  assert.equal(put1.body.session.messages[0].images[0].assetId, "ast-1");
+  assert.equal(put1.body.session.messages[0].images[0].sha256, "b".repeat(64));
+  assert.equal(put1.body.session.messages[0].images[1].omitted, true);
+
+  // Client with stale state (missing rollingSummary) PUTting a new message preserves server's summary.
+  const put2 = await callWorker(
+    env,
+    "/api/sessions/sess-sync-1",
+    jsonInit("PUT", {
+      personaId: "luna",
+      session: {
+        title: "跨设备测试",
+        createdAt: 10000,
+        updatedAt: 25000,
+        messages: [
+          { id: "u1", role: "user", content: "看两张图", ts: 10001 },
+          { id: "a1", role: "assistant", content: "收到啦", ts: 10002 },
+          { id: "u2", role: "user", content: "继续聊", ts: 25000 }
+        ]
+      }
+    })
+  );
+  assert.equal(put2.res.status, 200);
+  assert.equal(put2.body.session.rollingSummary, "已有云端摘要");
+  assert.equal(put2.body.session.summarizedUpToMessageId, "u1");
+
+  // GET /api/sessions and GET /api/sessions/:id return consistent data for a second device.
+  const listRes = await callWorker(env, "/api/sessions?personaId=luna");
+  assert.equal(listRes.res.status, 200);
+  assert.equal(listRes.body.sessions.length, 1);
+  assert.equal(listRes.body.sessions[0].title, "跨设备测试");
+  assert.equal(listRes.body.sessions[0].messageCount, 3);
+  assert.equal(listRes.body.sessions[0].lastPreview, "继续聊");
+
+  const getRes = await callWorker(env, "/api/sessions/sess-sync-1?personaId=luna");
+  assert.equal(getRes.res.status, 200);
+  assert.equal(getRes.body.session.messages.length, 3);
+
+  // Active session cap (30): creating 31 active sessions auto-archives the oldest one.
+  for (let i = 2; i <= 31; i += 1) {
+    await saveSession(bucket, "cloud-soul", "luna", `sess-cap-${i}`, {
+      title: `会话 ${i}`,
+      createdAt: 30000 + i,
+      updatedAt: 30000 + i,
+      messages: [{ id: `m-${i}`, role: "user", content: `hi ${i}`, ts: 30000 + i }]
+    });
+  }
+  const activeOnly = await callWorker(env, "/api/sessions?personaId=luna");
+  assert.equal(activeOnly.body.sessions.length, 30);
+  assert.equal(activeOnly.body.sessions.some((s) => s.id === "sess-sync-1"), false);
+  const withArchived = await callWorker(env, "/api/sessions?personaId=luna&includeArchived=1");
+  assert.equal(withArchived.body.sessions.length, 31);
+  assert.equal(withArchived.body.sessions.find((s) => s.id === "sess-sync-1")?.archived, true);
+
+  // DELETE /api/sessions/:id removes both object and index entry.
+  const delRes = await callWorker(env, "/api/sessions/sess-sync-1?personaId=luna", {
+    method: "DELETE"
+  });
+  assert.equal(delRes.res.status, 200);
+  assert.equal(delRes.body.deleted, true);
+  const afterDel = await callWorker(env, "/api/sessions/sess-sync-1?personaId=luna");
+  assert.equal(afterDel.res.status, 404);
+});
+
+test("Batch 1: R2 ETag CAS retries preserve every concurrent event append and session index update", async () => {
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+
+  // Inject an artificial async yield inside get() so concurrent callers intentionally read
+  // the same ETag and collide on the first conditional put(), exercising CAS retry logic.
+  const origGet = bucket.get.bind(bucket);
+  bucket.get = async (key) => {
+    const res = await origGet(key);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return res;
+  };
+
+  // 5 concurrent memory saves to the same monthly JSONL shard must lose zero events.
+  await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      saveMemory(bucket, "cloud-soul", {
+        personaId: "luna",
+        deviceId: "mobile-pwa",
+        title: `并发记忆 ${i + 1}`,
+        content: `正文 ${i + 1}`
+      })
+    )
+  );
+  const hydrated = await loadPersonaVault(bucket, "cloud-soul", "luna");
+  assert.equal(hydrated.memories.length, 5);
+
+  // 5 concurrent session saves must lose zero entries in index.json.
+  await Promise.all(
+    Array.from({ length: 5 }, (_, i) =>
+      saveSession(bucket, "cloud-soul", "luna", `sess-concurrent-${i + 1}`, {
+        title: `并发会话 ${i + 1}`,
+        createdAt: 50000 + i,
+        updatedAt: 50000 + i,
+        messages: [{ id: `cm-${i}`, role: "user", content: `并发消息 ${i + 1}`, ts: 50000 + i }]
+      })
+    )
+  );
+  const idx = await listSessions(bucket, "cloud-soul", "luna", { includeArchived: true });
+  assert.equal(idx.sessions.length, 5);
 });

@@ -7,6 +7,9 @@ import {
 } from "./auth.ts";
 import {
   ChatError,
+  generateRollingSummary,
+  planRollingSummary,
+  sanitizeChatMessages,
   streamCompatibleChat,
   summarizeHandoffFromChat,
   summarizeMemory,
@@ -28,19 +31,24 @@ import {
   MAX_ASSET_BYTES,
   MAX_THUMB_BYTES,
   VaultError,
+  applySessionRollingSummary,
   cancelApproval,
   cleanStringList,
   createApproval,
+  deleteSession,
   fetchAssetMedia,
   isValidId,
   listApprovals,
   listPersonas,
+  listSessions,
   loadPersonaVault,
+  loadSession,
   parseTagsInput,
   readHandoff,
   safeRasterImageMime,
   saveHandoff,
   saveMemory,
+  saveSession,
   sniffRasterImageMime,
   updateAsset,
   updateHandoffStatus,
@@ -217,7 +225,12 @@ function sanitizePersonaPayload(raw: Record<string, unknown>): Record<string, un
   return payload;
 }
 
-async function handleRequest(request: Request, env: Env, url: URL): Promise<Response> {
+async function handleRequest(
+  request: Request,
+  env: Env,
+  url: URL,
+  ctx?: ExecutionContext
+): Promise<Response> {
   const { pathname } = url;
 
   // Same-origin CSRF guard for every state-changing /api/* request.
@@ -255,6 +268,7 @@ async function handleRequest(request: Request, env: Env, url: URL): Promise<Resp
             configUpdatedByDevice: config.updatedByDevice,
             authVersion: config.auth.authVersion,
             allowClientModelSwitch: config.llm.allowClientModelSwitch,
+            summaryEndpointId: config.summaryEndpointId ?? null,
             features: config.features,
             endpoints: listEndpointSummaries(config),
             vaultPrefix: env.VAULT_PREFIX || "cloud-soul",
@@ -306,6 +320,7 @@ async function handleRequest(request: Request, env: Env, url: URL): Promise<Resp
             authEnabled: config.auth.enabled === true,
             authVersion: config.auth.authVersion,
             allowClientModelSwitch: config.llm.allowClientModelSwitch,
+            summaryEndpointId: config.summaryEndpointId ?? null,
             features: config.features,
             endpoints: listEndpointSummaries(config),
             updatedAt: config.updatedAt,
@@ -387,11 +402,145 @@ async function handleRequest(request: Request, env: Env, url: URL): Promise<Resp
               handoff,
               approvals,
               endpoints: listEndpointSummaries(config),
+              summaryEndpointId: config.summaryEndpointId ?? null,
               features: config.features,
               allowClientModelSwitch: config.llm.allowClientModelSwitch,
               configSource: resolved.source
             }
           });
+        }
+
+        // GET /api/sessions?personaId=<id>&includeArchived=0|1
+        if (pathname === "/api/sessions" && request.method === "GET") {
+          const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+          if ("response" in persona) return persona.response;
+          const includeArchivedParam = url.searchParams.get("includeArchived");
+          const includeArchived = includeArchivedParam === "1" || includeArchivedParam === "true";
+          try {
+            const index = await listSessions(bucket, prefix, persona.id, { includeArchived });
+            return json({
+              ok: true,
+              personaId: index.personaId,
+              updatedAt: index.updatedAt,
+              sessions: index.sessions
+            });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+
+        // POST /api/sessions/:id/summarize — explicitly fold older turns into rollingSummary
+        const sessionSummarizeMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/summarize$/);
+        if (sessionSummarizeMatch && request.method === "POST") {
+          const sessionId = decodePathSegment(sessionSummarizeMatch[1]);
+          if (sessionId === null || !isValidId(sessionId)) {
+            return json({ ok: false, error: "无效的会话 ID" }, 400);
+          }
+          const body = (await parseJsonObject(request)) ?? {};
+          const persona = await resolvePersonaId(
+            bucket,
+            prefix,
+            body.personaId ?? url.searchParams.get("personaId")
+          );
+          if ("response" in persona) return persona.response;
+          const [vault, session, resolved] = await Promise.all([
+            loadPersonaVault(bucket, prefix, persona.id),
+            loadSession(bucket, prefix, persona.id, sessionId),
+            loadRuntimeConfig(env)
+          ]);
+          if (!vault) {
+            return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
+          }
+          if (!session) {
+            return json({ ok: false, error: "云端未找到该会话" }, 404);
+          }
+          const sanitized = sanitizeChatMessages(session.messages);
+          const plan = planRollingSummary(sanitized.messages, {
+            rollingSummary: session.rollingSummary,
+            summarizedCount: session.summarizedCount,
+            summarizedUpToMessageId: session.summarizedUpToMessageId,
+            ...(body.force === true ? { triggerThreshold: 6, chunkSize: 6 } : {})
+          });
+          if (!plan.shouldSummarize) {
+            return json({ ok: true, summarized: false, session });
+          }
+          const generated = await generateRollingSummary(resolved.config, vault, {
+            previousSummary: plan.previousSummary,
+            chunk: plan.chunk,
+            localTime: typeof body.localTime === "string" ? body.localTime : undefined
+          });
+          const updated = await applySessionRollingSummary(bucket, prefix, {
+            personaId: persona.id,
+            sessionId,
+            rollingSummary: generated.rollingSummary,
+            summarizedCount: plan.nextSummarizedCount,
+            summarizedUpToMessageId: plan.nextSummarizedUpToMessageId
+          });
+          return json({
+            ok: true,
+            summarized: true,
+            session: updated ?? session,
+            endpointId: generated.endpointId,
+            endpointName: generated.endpointName,
+            model: generated.model
+          });
+        }
+
+        // GET / PUT / DELETE /api/sessions/:id
+        const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+        if (sessionMatch) {
+          const sessionId = decodePathSegment(sessionMatch[1]);
+          if (sessionId === null || !isValidId(sessionId)) {
+            return json({ ok: false, error: "无效的会话 ID" }, 400);
+          }
+          if (request.method === "GET") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            const session = await loadSession(bucket, prefix, persona.id, sessionId);
+            if (!session) {
+              return json({ ok: false, error: "云端未找到该会话" }, 404);
+            }
+            return json({ ok: true, session });
+          }
+          if (request.method === "PUT") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            const sessionPayload = isRecord(body.session) ? body.session : body;
+            const persona = await resolvePersonaId(
+              bucket,
+              prefix,
+              body.personaId ?? sessionPayload.personaId ?? url.searchParams.get("personaId")
+            );
+            if ("response" in persona) return persona.response;
+            try {
+              const result = await saveSession(
+                bucket,
+                prefix,
+                persona.id,
+                sessionId,
+                sessionPayload
+              );
+              return json({
+                ok: true,
+                session: result.session,
+                entry: result.entry,
+                activeCount: result.activeCount,
+                totalCount: result.totalCount
+              });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+          if (request.method === "DELETE") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            try {
+              const result = await deleteSession(bucket, prefix, persona.id, sessionId);
+              return json({ ok: true, deleted: result.deleted });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
         }
 
         // POST /api/chat (SSE streaming via resilient multi-endpoint router)
@@ -401,13 +550,74 @@ async function handleRequest(request: Request, env: Env, url: URL): Promise<Resp
           const chatBody = body as ChatRequestBody;
           const persona = await resolvePersonaId(bucket, prefix, chatBody.personaId);
           if ("response" in persona) return persona.response;
-          const vault = await loadPersonaVault(bucket, prefix, persona.id);
+          const sessionId =
+            typeof chatBody.sessionId === "string" && isValidId(chatBody.sessionId.trim())
+              ? chatBody.sessionId.trim()
+              : "";
+          const [vault, existingSession, resolved] = await Promise.all([
+            loadPersonaVault(bucket, prefix, persona.id),
+            sessionId ? loadSession(bucket, prefix, persona.id, sessionId) : Promise.resolve(null),
+            loadRuntimeConfig(env)
+          ]);
           if (!vault) {
             return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
           }
-          const resolved = await loadRuntimeConfig(env);
           return streamCompatibleChat(resolved.config, vault, { ...chatBody, personaId: persona.id }, {
-            signal: request.signal
+            signal: request.signal,
+            session: existingSession,
+            onCompleted: sessionId
+              ? (turn) => {
+                  if (!turn.rollingSummaryPlan.shouldSummarize) return;
+                  const task = (async () => {
+                    try {
+                      const generated = await generateRollingSummary(resolved.config, vault, {
+                        previousSummary: turn.rollingSummaryPlan.previousSummary,
+                        chunk: turn.rollingSummaryPlan.chunk,
+                        localTime: chatBody.localTime
+                      });
+                      const nowMs = Date.now();
+                      await applySessionRollingSummary(bucket, prefix, {
+                        personaId: persona.id,
+                        sessionId,
+                        rollingSummary: generated.rollingSummary,
+                        summarizedCount: turn.rollingSummaryPlan.nextSummarizedCount,
+                        summarizedUpToMessageId: turn.rollingSummaryPlan.nextSummarizedUpToMessageId,
+                        fallbackSession: {
+                          title: chatBody.sessionTitle || existingSession?.title || "新对话",
+                          createdAt: existingSession?.createdAt || nowMs,
+                          updatedAt: nowMs,
+                          messages: turn.fullHistory.map((m, idx) => ({
+                            id: m.id || `msg-${idx + 1}`,
+                            role: m.role,
+                            content: m.content,
+                            ts: nowMs,
+                            ...(m.images.length > 0
+                              ? {
+                                  images: m.images.map((img) => ({
+                                    ...(img.name ? { name: img.name } : {}),
+                                    ...(img.assetId ? { assetId: img.assetId } : {}),
+                                    ...(img.sha256 ? { sha256: img.sha256 } : {}),
+                                    ...(img.summary ? { summary: img.summary } : {}),
+                                    ...(img.omitted || (!img.assetId && !img.sha256)
+                                      ? { omitted: true }
+                                      : {})
+                                  }))
+                                }
+                              : {})
+                          }))
+                        }
+                      });
+                    } catch (err) {
+                      console.error("rolling summary background update failed", err);
+                    }
+                  })();
+                  if (ctx && typeof ctx.waitUntil === "function") {
+                    ctx.waitUntil(task);
+                  } else {
+                    void task;
+                  }
+                }
+              : undefined
           });
         }
 
@@ -908,10 +1118,10 @@ async function handleRequest(request: Request, env: Env, url: URL): Promise<Resp
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     try {
-      const response = await handleRequest(request, env, url);
+      const response = await handleRequest(request, env, url, ctx);
       return applyApiSecurityHeaders(url.pathname, response);
     } catch (err) {
       return applyApiSecurityHeaders(url.pathname, errorResponse(err));

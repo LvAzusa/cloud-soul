@@ -138,6 +138,11 @@ export class VaultError extends Error {
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
+const R2_READ_CONCURRENCY = 8;
+export const PWA_SESSIONS_PREFIX = "pwa/sessions";
+export const MAX_ACTIVE_SESSIONS = 30;
+export const MAX_TOTAL_SESSIONS = 60;
+export const MAX_SESSION_MESSAGES = 400;
 export const MAX_ASSET_BYTES = 15 * 1024 * 1024;
 export const MAX_THUMB_BYTES = 2 * 1024 * 1024;
 export const RASTER_IMAGE_MIME_TYPES = [
@@ -226,6 +231,70 @@ async function listAllKeys(bucket: R2Bucket, prefix: string): Promise<string[]> 
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return keys;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let cursor = 0;
+  async function run(): Promise<void> {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => run()));
+  return results;
+}
+
+function extractObjectEtag(obj: R2Object | null | undefined): string | null {
+  if (!obj) return null;
+  if (typeof obj.etag === "string" && obj.etag) return obj.etag;
+  if (typeof obj.httpEtag === "string" && obj.httpEtag) {
+    return obj.httpEtag.replace(/^W\//i, "").replace(/^"|"$/g, "");
+  }
+  return null;
+}
+
+/**
+ * Optimistic concurrency (ETag CAS) read-modify-write helper for R2 objects.
+ * Prevents concurrent writes (e.g. parallel event appends, index updates, or async
+ * rolling-summary writebacks) from silently clobbering each other.
+ */
+async function casWriteObject<T>(
+  bucket: R2Bucket,
+  key: string,
+  buildNext: (currentText: string | null) => { body: string; result: T } | null,
+  options: { contentType: string; maxRetries?: number }
+): Promise<T> {
+  const maxRetries = options.maxRetries ?? 6;
+  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+    const existing = await bucket.get(key);
+    const currentText = existing ? await existing.text() : null;
+    const built = buildNext(currentText);
+    if (!built) {
+      throw new VaultError("云端状态已变更，请重试", 409, "WRITE_CONFLICT");
+    }
+    const etag = extractObjectEtag(existing);
+    const onlyIf: R2Conditional = etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" };
+    const written = await bucket.put(key, built.body, {
+      httpMetadata: { contentType: options.contentType },
+      onlyIf
+    });
+    if (written !== null) {
+      return built.result;
+    }
+    const delayMs = Math.min(180, 10 * Math.pow(2, attempt)) + Math.floor(Math.random() * 10);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new VaultError("云端并发写入冲突，请稍后重试", 409, "WRITE_CONFLICT");
 }
 
 function basenameFilename(name: string): string {
@@ -334,17 +403,15 @@ export async function listPersonas(bucket: R2Bucket, rawPrefix?: string): Promis
     return /^[^/]+\/profile\.json$/.test(rel);
   });
 
-  const cards = await Promise.all(
-    profileKeys.map(async (key) => {
-      const obj = await bucket.get(key);
-      if (!obj) return null;
-      try {
-        return (await obj.json()) as PersonaCard;
-      } catch {
-        return null;
-      }
-    })
-  );
+  const cards = await mapWithConcurrency(profileKeys, R2_READ_CONCURRENCY, async (key) => {
+    const obj = await bucket.get(key);
+    if (!obj) return null;
+    try {
+      return (await obj.json()) as PersonaCard;
+    } catch {
+      return null;
+    }
+  });
 
   return cards
     .filter((card): card is PersonaCard => Boolean(card && !card.deleted))
@@ -410,12 +477,10 @@ export async function loadPersonaVault(
   const eventKeys = (await listAllKeys(bucket, eventsBase)).filter((k) => k.endsWith(".jsonl"));
 
   const allEvents: VaultEvent[] = [];
-  const rawFiles = await Promise.all(
-    eventKeys.map(async (key) => {
-      const obj = await bucket.get(key);
-      return obj ? obj.text() : "";
-    })
-  );
+  const rawFiles = await mapWithConcurrency(eventKeys, R2_READ_CONCURRENCY, async (key) => {
+    const obj = await bucket.get(key);
+    return obj ? obj.text() : "";
+  });
 
   for (const text of rawFiles) {
     for (const line of text.split(/\r?\n/)) {
@@ -558,14 +623,17 @@ async function appendVaultEvent(
     `${utcMonthKey(now)}.jsonl`
   );
 
-  const existing = await bucket.get(eventKey);
-  const prevText = existing ? await existing.text() : "";
-  const separator = prevText.length > 0 && !prevText.endsWith("\n") ? "\n" : "";
-  const nextBody = `${prevText}${separator}${JSON.stringify(event)}\n`;
-
-  await bucket.put(eventKey, nextBody, {
-    httpMetadata: { contentType: "application/x-ndjson; charset=utf-8" }
-  });
+  const line = `${JSON.stringify(event)}\n`;
+  await casWriteObject(
+    bucket,
+    eventKey,
+    (currentText) => {
+      const prevText = currentText ?? "";
+      const separator = prevText.length > 0 && !prevText.endsWith("\n") ? "\n" : "";
+      return { body: `${prevText}${separator}${line}`, result: undefined };
+    },
+    { contentType: "application/x-ndjson; charset=utf-8" }
+  );
 
   return { event, eventKey };
 }
@@ -1175,18 +1243,16 @@ export async function listApprovals(
     const rel = key.slice(base.length);
     return APPROVAL_FILE_RE.test(rel);
   });
-  const loaded = await Promise.all(
-    keys.map(async (key) => {
-      const obj = await bucket.get(key);
-      if (!obj) return null;
-      try {
-        const expected = key.slice(base.length).replace(/\.json$/i, "");
-        return parseApproval(await obj.json(), expected);
-      } catch {
-        return null;
-      }
-    })
-  );
+  const loaded = await mapWithConcurrency(keys, R2_READ_CONCURRENCY, async (key) => {
+    const obj = await bucket.get(key);
+    if (!obj) return null;
+    try {
+      const expected = key.slice(base.length).replace(/\.json$/i, "");
+      return parseApproval(await obj.json(), expected);
+    } catch {
+      return null;
+    }
+  });
   return loaded
     .filter((item): item is PwaApprovalRequest => Boolean(item))
     .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
@@ -1310,4 +1376,694 @@ export async function cancelApproval(
   };
   await writeApproval(bucket, rawPrefix, cancelled);
   return cancelled;
+}
+
+// ---------------------------------------------------------------------------
+// Cloud chat sessions (<prefix>/pwa/sessions/<personaId>/index.json & <sessionId>.json)
+// ---------------------------------------------------------------------------
+
+export interface PwaSessionImageRef {
+  name?: string;
+  assetId?: string;
+  sha256?: string;
+  summary?: string;
+  /** True when a transient image had its raw dataUrl stripped for cloud/storage safety. */
+  omitted?: boolean;
+}
+
+export interface PwaSessionMemoryProposalHolder {
+  proposal: {
+    title: string;
+    mood: string;
+    tags: string[];
+    importance: number;
+    content: string;
+  };
+  state: "pending" | "saved" | "ignored";
+}
+
+export interface PwaSessionMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  ts: number;
+  images?: PwaSessionImageRef[];
+  reasoning?: string;
+  reasoningMs?: number;
+  partial?: boolean;
+  error?: string;
+  endpointId?: string;
+  endpointName?: string;
+  model?: string;
+  memoryProposal?: PwaSessionMemoryProposalHolder;
+}
+
+export interface PwaSessionHandoffContext {
+  handoffId: string;
+  text: string;
+  injectedAt: number;
+}
+
+export interface PwaChatSession {
+  schemaVersion: 1;
+  id: string;
+  personaId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  archived?: boolean;
+  rollingSummary?: string;
+  rollingSummaryUpdatedAt?: string;
+  summarizedCount?: number;
+  summarizedUpToMessageId?: string;
+  dismissedHandoffIds?: string[];
+  seededHandoffId?: string;
+  handoffContext?: PwaSessionHandoffContext | null;
+  messages: PwaSessionMessage[];
+}
+
+export interface PwaSessionIndexEntry {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  lastPreview: string;
+  rollingSummaryUpdatedAt?: string;
+  archived?: boolean;
+}
+
+export interface PwaSessionIndex {
+  schemaVersion: 1;
+  personaId: string;
+  updatedAt: string;
+  sessions: PwaSessionIndexEntry[];
+}
+
+export function sessionIndexKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), PWA_SESSIONS_PREFIX, personaId, "index.json");
+}
+
+export function sessionObjectKey(
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string
+): string {
+  return joinKey(normalizePrefix(rawPrefix), PWA_SESSIONS_PREFIX, personaId, `${sessionId}.json`);
+}
+
+function sanitizeSessionImageRef(raw: unknown): PwaSessionImageRef | null {
+  if (!isRecord(raw)) return null;
+  const assetId =
+    typeof raw.assetId === "string" && isValidId(raw.assetId.trim()) ? raw.assetId.trim() : "";
+  const sha256 =
+    typeof raw.sha256 === "string" && isValidSha256(raw.sha256.trim())
+      ? raw.sha256.trim().toLowerCase()
+      : "";
+  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 180) : "";
+  const summary = typeof raw.summary === "string" ? raw.summary.trim().slice(0, 400) : "";
+  const hadRawDataUrl = typeof raw.dataUrl === "string" && raw.dataUrl.length > 0;
+  const omitted = raw.omitted === true || (!assetId && !sha256 && hadRawDataUrl);
+  if (!assetId && !sha256 && !name && !summary && !omitted) return null;
+  return {
+    ...(name ? { name } : {}),
+    ...(assetId ? { assetId } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(summary ? { summary } : {}),
+    ...(omitted ? { omitted: true } : {})
+  };
+}
+
+function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
+  if (!isRecord(raw)) return null;
+  if (raw.role !== "user" && raw.role !== "assistant") return null;
+  const id =
+    typeof raw.id === "string" && raw.id.trim()
+      ? raw.id.trim().slice(0, 120)
+      : `m-${createUlid().toLowerCase()}`;
+  const content = typeof raw.content === "string" ? raw.content.slice(0, 40000) : "";
+  const tsRaw = Number(raw.ts);
+  const ts = Number.isFinite(tsRaw) && tsRaw > 0 ? Math.round(tsRaw) : Date.now();
+
+  let images: PwaSessionImageRef[] | undefined;
+  if (raw.role === "user" && Array.isArray(raw.images) && raw.images.length > 0) {
+    const cleaned = raw.images
+      .slice(0, 4)
+      .map(sanitizeSessionImageRef)
+      .filter((item): item is PwaSessionImageRef => Boolean(item));
+    if (cleaned.length > 0) images = cleaned;
+  }
+
+  let memoryProposal: PwaSessionMemoryProposalHolder | undefined;
+  if (isRecord(raw.memoryProposal) && isRecord(raw.memoryProposal.proposal)) {
+    const p = raw.memoryProposal.proposal;
+    const pContent = typeof p.content === "string" ? p.content.trim().slice(0, 12000) : "";
+    if (pContent) {
+      const stateRaw = raw.memoryProposal.state;
+      const state: "pending" | "saved" | "ignored" =
+        stateRaw === "saved" || stateRaw === "ignored" ? stateRaw : "pending";
+      const importanceNum = Number(p.importance);
+      memoryProposal = {
+        proposal: {
+          title: typeof p.title === "string" ? p.title.trim().slice(0, 200) : "",
+          mood: typeof p.mood === "string" ? p.mood.trim().slice(0, 80) : "",
+          tags: cleanStringList(p.tags, 8, 40),
+          importance: Number.isFinite(importanceNum)
+            ? Math.max(1, Math.min(5, Math.round(importanceNum)))
+            : 4,
+          content: pContent
+        },
+        state
+      };
+    }
+  }
+
+  const reasoning = typeof raw.reasoning === "string" && raw.reasoning ? raw.reasoning.slice(0, 30000) : "";
+  const reasoningMsRaw = Number(raw.reasoningMs);
+  const reasoningMs = Number.isFinite(reasoningMsRaw) && reasoningMsRaw > 0 ? Math.round(reasoningMsRaw) : 0;
+
+  return {
+    id,
+    role: raw.role,
+    content,
+    ts,
+    ...(images ? { images } : {}),
+    ...(reasoning ? { reasoning } : {}),
+    ...(reasoningMs > 0 ? { reasoningMs } : {}),
+    ...(raw.partial === true ? { partial: true } : {}),
+    ...(typeof raw.error === "string" && raw.error ? { error: raw.error.slice(0, 1000) } : {}),
+    ...(typeof raw.endpointId === "string" && raw.endpointId ? { endpointId: raw.endpointId.slice(0, 120) } : {}),
+    ...(typeof raw.endpointName === "string" && raw.endpointName
+      ? { endpointName: raw.endpointName.slice(0, 120) }
+      : {}),
+    ...(typeof raw.model === "string" && raw.model ? { model: raw.model.slice(0, 160) } : {}),
+    ...(memoryProposal ? { memoryProposal } : {})
+  };
+}
+
+export function normalizeChatSession(
+  personaId: string,
+  sessionId: string,
+  input: unknown
+): PwaChatSession {
+  const raw = isRecord(input) ? input : {};
+  const now = Date.now();
+  const rawTitle =
+    typeof raw.title === "string" && raw.title.trim()
+      ? raw.title.trim()
+      : typeof raw.name === "string" && raw.name.trim()
+        ? raw.name.trim()
+        : "新对话";
+  const createdAtRaw = Number(raw.createdAt);
+  const updatedAtRaw = Number(raw.updatedAt);
+  const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.round(createdAtRaw) : now;
+  const updatedAt = Number.isFinite(updatedAtRaw) && updatedAtRaw > 0 ? Math.round(updatedAtRaw) : now;
+
+  const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
+  const messages = rawMessages
+    .slice(-MAX_SESSION_MESSAGES)
+    .map(sanitizeSessionMessage)
+    .filter((m): m is PwaSessionMessage => Boolean(m));
+
+  const rollingSummary =
+    typeof raw.rollingSummary === "string" ? raw.rollingSummary.trim().slice(0, 8000) : "";
+  const rollingSummaryUpdatedAt =
+    typeof raw.rollingSummaryUpdatedAt === "string" && raw.rollingSummaryUpdatedAt.trim()
+      ? raw.rollingSummaryUpdatedAt.trim().slice(0, 64)
+      : "";
+  const summarizedUpToMessageId =
+    typeof raw.summarizedUpToMessageId === "string" && raw.summarizedUpToMessageId.trim()
+      ? raw.summarizedUpToMessageId.trim().slice(0, 120)
+      : "";
+  let summarizedCount =
+    typeof raw.summarizedCount === "number" && Number.isFinite(raw.summarizedCount)
+      ? Math.max(0, Math.min(messages.length, Math.round(raw.summarizedCount)))
+      : 0;
+  if (summarizedUpToMessageId) {
+    const idx = messages.findIndex((m) => m.id === summarizedUpToMessageId);
+    if (idx >= 0) {
+      summarizedCount = idx + 1;
+    } else if (rollingSummary) {
+      // Summary boundary message was removed (e.g. edit-resend/regenerate); invalidate stale summary.
+      summarizedCount = 0;
+    }
+  }
+  const summaryValid = Boolean(rollingSummary) && (!summarizedUpToMessageId || summarizedCount > 0);
+
+  let handoffContext: PwaSessionHandoffContext | null = null;
+  if (isRecord(raw.handoffContext) && typeof raw.handoffContext.text === "string") {
+    const text = raw.handoffContext.text.trim().slice(0, 12000);
+    if (text) {
+      const injectedAtRaw = Number(raw.handoffContext.injectedAt);
+      handoffContext = {
+        handoffId:
+          typeof raw.handoffContext.handoffId === "string"
+            ? raw.handoffContext.handoffId.trim().slice(0, 120)
+            : "",
+        text,
+        injectedAt: Number.isFinite(injectedAtRaw) && injectedAtRaw > 0 ? Math.round(injectedAtRaw) : now
+      };
+    }
+  }
+
+  const dismissedHandoffIds = cleanStringList(raw.dismissedHandoffIds, 50, 120);
+  const seededHandoffId =
+    typeof raw.seededHandoffId === "string" ? raw.seededHandoffId.trim().slice(0, 120) : "";
+
+  return {
+    schemaVersion: 1,
+    id: sessionId,
+    personaId,
+    title: rawTitle.slice(0, 120),
+    createdAt,
+    updatedAt,
+    ...(raw.archived === true ? { archived: true } : {}),
+    ...(summaryValid ? { rollingSummary } : {}),
+    ...(summaryValid && rollingSummaryUpdatedAt ? { rollingSummaryUpdatedAt } : {}),
+    ...(summaryValid && summarizedCount > 0 ? { summarizedCount } : {}),
+    ...(summaryValid && summarizedUpToMessageId ? { summarizedUpToMessageId } : {}),
+    ...(dismissedHandoffIds.length > 0 ? { dismissedHandoffIds } : {}),
+    ...(seededHandoffId ? { seededHandoffId } : {}),
+    ...(handoffContext ? { handoffContext } : {}),
+    messages
+  };
+}
+
+export function buildSessionIndexEntry(session: PwaChatSession): PwaSessionIndexEntry {
+  let lastPreview = "";
+  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+    const m = session.messages[i];
+    const clean = (m.content || "").replace(/\s+/g, " ").trim();
+    if (clean) {
+      lastPreview = clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
+      break;
+    }
+    if (m.images && m.images.length > 0) {
+      lastPreview = `[图片 × ${m.images.length}]`;
+      break;
+    }
+  }
+  return {
+    id: session.id,
+    title: session.title,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    messageCount: session.messages.length,
+    lastPreview,
+    ...(session.rollingSummaryUpdatedAt
+      ? { rollingSummaryUpdatedAt: session.rollingSummaryUpdatedAt }
+      : {}),
+    ...(session.archived ? { archived: true } : {})
+  };
+}
+
+function parseSessionIndex(
+  rawText: string | null,
+  personaId: string
+): PwaSessionIndex {
+  if (!rawText) {
+    return { schemaVersion: 1, personaId, updatedAt: "", sessions: [] };
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!isRecord(parsed) || !Array.isArray(parsed.sessions)) {
+      return { schemaVersion: 1, personaId, updatedAt: "", sessions: [] };
+    }
+    const entries: PwaSessionIndexEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed.sessions) {
+      if (!isRecord(item) || typeof item.id !== "string" || !isValidId(item.id) || seen.has(item.id)) {
+        continue;
+      }
+      seen.add(item.id);
+      const createdAt = Number(item.createdAt);
+      const updatedAt = Number(item.updatedAt);
+      const messageCount = Number(item.messageCount);
+      entries.push({
+        id: item.id,
+        title: typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 120) : "新对话",
+        createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.round(createdAt) : 0,
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.round(updatedAt) : 0,
+        messageCount: Number.isFinite(messageCount) && messageCount >= 0 ? Math.round(messageCount) : 0,
+        lastPreview: typeof item.lastPreview === "string" ? item.lastPreview.slice(0, 160) : "",
+        ...(typeof item.rollingSummaryUpdatedAt === "string" && item.rollingSummaryUpdatedAt
+          ? { rollingSummaryUpdatedAt: item.rollingSummaryUpdatedAt }
+          : {}),
+        ...(item.archived === true ? { archived: true } : {})
+      });
+    }
+    entries.sort((a, b) => b.updatedAt - a.updatedAt);
+    return {
+      schemaVersion: 1,
+      personaId,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+      sessions: entries
+    };
+  } catch {
+    return { schemaVersion: 1, personaId, updatedAt: "", sessions: [] };
+  }
+}
+
+export async function listSessions(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  options?: { includeArchived?: boolean }
+): Promise<PwaSessionIndex> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  const obj = await bucket.get(sessionIndexKey(rawPrefix, personaId));
+  const index = parseSessionIndex(obj ? await obj.text() : null, personaId);
+  if (options?.includeArchived) return index;
+  return {
+    ...index,
+    sessions: index.sessions.filter((entry) => !entry.archived)
+  };
+}
+
+export async function loadSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string
+): Promise<PwaChatSession | null> {
+  if (!isValidId(personaId) || !isValidId(sessionId)) return null;
+  const obj = await bucket.get(sessionObjectKey(rawPrefix, personaId, sessionId));
+  if (!obj) return null;
+  try {
+    const parsed = (await obj.json()) as unknown;
+    if (!isRecord(parsed)) return null;
+    return normalizeChatSession(personaId, sessionId, parsed);
+  } catch {
+    return null;
+  }
+}
+
+function mergeServerRollingSummary(
+  incoming: PwaChatSession,
+  existing: PwaChatSession | null
+): PwaChatSession {
+  if (!existing || !existing.rollingSummary) return incoming;
+  const existingTs = Date.parse(existing.rollingSummaryUpdatedAt || "") || 0;
+  const incomingTs = Date.parse(incoming.rollingSummaryUpdatedAt || "") || 0;
+  if (incoming.rollingSummary && incomingTs >= existingTs) return incoming;
+
+  // Preserve the server's newer rolling summary as long as its watermark message is still
+  // part of the incoming conversation (not truncated by edit-resend/regenerate).
+  if (existing.summarizedUpToMessageId) {
+    const idx = incoming.messages.findIndex((m) => m.id === existing.summarizedUpToMessageId);
+    if (idx < 0) return incoming;
+    return {
+      ...incoming,
+      rollingSummary: existing.rollingSummary,
+      rollingSummaryUpdatedAt: existing.rollingSummaryUpdatedAt,
+      summarizedCount: idx + 1,
+      summarizedUpToMessageId: existing.summarizedUpToMessageId
+    };
+  }
+  const existingCount = existing.summarizedCount ?? 0;
+  if (existingCount > 0 && incoming.messages.length >= existingCount) {
+    return {
+      ...incoming,
+      rollingSummary: existing.rollingSummary,
+      rollingSummaryUpdatedAt: existing.rollingSummaryUpdatedAt,
+      summarizedCount: existingCount
+    };
+  }
+  return incoming;
+}
+
+export interface SaveSessionResult {
+  session: PwaChatSession;
+  entry: PwaSessionIndexEntry;
+  activeCount: number;
+  totalCount: number;
+  evictedIds: string[];
+}
+
+export async function saveSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string,
+  input: unknown
+): Promise<SaveSessionResult> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const normalized = normalizeChatSession(personaId, sessionId, input);
+  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
+
+  const savedSession = await casWriteObject(
+    bucket,
+    objKey,
+    (currentText) => {
+      let existing: PwaChatSession | null = null;
+      if (currentText) {
+        try {
+          existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText));
+        } catch {
+          existing = null;
+        }
+      }
+      const merged = mergeServerRollingSummary(normalized, existing);
+      return {
+        body: JSON.stringify(merged, null, 2) + "\n",
+        result: merged
+      };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  );
+
+  const entry = buildSessionIndexEntry(savedSession);
+  const idxKey = sessionIndexKey(rawPrefix, personaId);
+  const { activeCount, totalCount, evictedIds, autoArchivedIds } = await casWriteObject(
+    bucket,
+    idxKey,
+    (currentText) => {
+      const index = parseSessionIndex(currentText, personaId);
+      const nextList = index.sessions.filter((s) => s.id !== sessionId);
+      nextList.push(entry);
+      nextList.sort((a, b) => b.updatedAt - a.updatedAt);
+
+      // Enforce MAX_ACTIVE_SESSIONS by auto-archiving the oldest active sessions beyond the cap.
+      const autoArchived: string[] = [];
+      let seenActive = 0;
+      for (const item of nextList) {
+        if (item.archived) continue;
+        seenActive += 1;
+        if (seenActive > MAX_ACTIVE_SESSIONS && item.id !== sessionId) {
+          item.archived = true;
+          autoArchived.push(item.id);
+        }
+      }
+
+      // Enforce MAX_TOTAL_SESSIONS by pruning the oldest archived sessions beyond the total cap.
+      const evicted: string[] = [];
+      while (nextList.length > MAX_TOTAL_SESSIONS) {
+        let dropIdx = -1;
+        for (let i = nextList.length - 1; i >= 0; i -= 1) {
+          if (nextList[i].id !== sessionId && nextList[i].archived) {
+            dropIdx = i;
+            break;
+          }
+        }
+        if (dropIdx === -1) {
+          dropIdx = nextList.length - 1;
+          if (nextList[dropIdx].id === sessionId) break;
+        }
+        const [removed] = nextList.splice(dropIdx, 1);
+        if (removed) evicted.push(removed.id);
+      }
+
+      const nextIndex: PwaSessionIndex = {
+        schemaVersion: 1,
+        personaId,
+        updatedAt: new Date().toISOString(),
+        sessions: nextList
+      };
+      return {
+        body: JSON.stringify(nextIndex, null, 2) + "\n",
+        result: {
+          activeCount: nextList.filter((s) => !s.archived).length,
+          totalCount: nextList.length,
+          evictedIds: evicted,
+          autoArchivedIds: autoArchived
+        }
+      };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  );
+
+  // Best-effort cleanup of evicted session blobs and archiving flag sync on auto-archived blobs.
+  if (evictedIds.length > 0) {
+    await Promise.all(
+      evictedIds.map((oldId) =>
+        bucket.delete(sessionObjectKey(rawPrefix, personaId, oldId)).catch(() => undefined)
+      )
+    );
+  }
+  if (autoArchivedIds.length > 0) {
+    await Promise.all(
+      autoArchivedIds.map((archId) =>
+        casWriteObject(
+          bucket,
+          sessionObjectKey(rawPrefix, personaId, archId),
+          (text) => {
+            if (!text) return null;
+            const parsed = normalizeChatSession(personaId, archId, JSON.parse(text));
+            parsed.archived = true;
+            return { body: JSON.stringify(parsed, null, 2) + "\n", result: undefined };
+          },
+          { contentType: "application/json; charset=utf-8", maxRetries: 2 }
+        ).catch(() => undefined)
+      )
+    );
+  }
+
+  return { session: savedSession, entry, activeCount, totalCount, evictedIds };
+}
+
+export interface ApplyRollingSummaryInput {
+  personaId: string;
+  sessionId: string;
+  rollingSummary: string;
+  summarizedCount: number;
+  summarizedUpToMessageId?: string;
+  /** Used only if the session JSON has not been PUT yet by the client. */
+  fallbackSession?: Partial<PwaChatSession>;
+}
+
+/**
+ * Atomically persist a newly generated rolling summary back to the R2 session file and
+ * index without overwriting concurrent user/assistant messages.
+ */
+export async function applySessionRollingSummary(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: ApplyRollingSummaryInput
+): Promise<PwaChatSession | null> {
+  if (!isValidId(input.personaId) || !isValidId(input.sessionId)) return null;
+  const cleanSummary = (input.rollingSummary || "").trim().slice(0, 8000);
+  if (!cleanSummary) return null;
+  const nowIso = new Date().toISOString();
+  const objKey = sessionObjectKey(rawPrefix, input.personaId, input.sessionId);
+
+  const updated = await casWriteObject(
+    bucket,
+    objKey,
+    (currentText) => {
+      let base: PwaChatSession | null = null;
+      if (currentText) {
+        try {
+          base = normalizeChatSession(input.personaId, input.sessionId, JSON.parse(currentText));
+        } catch {
+          base = null;
+        }
+      }
+      if (!base) {
+        if (!input.fallbackSession) return null;
+        base = normalizeChatSession(input.personaId, input.sessionId, input.fallbackSession);
+      }
+
+      let nextCount = Math.max(0, Math.min(base.messages.length, Math.round(input.summarizedCount)));
+      let nextUpToId = input.summarizedUpToMessageId?.trim() || "";
+      if (nextUpToId) {
+        const idx = base.messages.findIndex((m) => m.id === nextUpToId);
+        if (idx >= 0) {
+          nextCount = idx + 1;
+        } else if (base.messages.length > 0 && nextCount > 0) {
+          // Fallback to positional watermark when ids were generated transiently.
+          nextUpToId = base.messages[Math.min(nextCount, base.messages.length) - 1].id;
+        } else {
+          return { body: JSON.stringify(base, null, 2) + "\n", result: base };
+        }
+      } else if (nextCount > 0 && base.messages[nextCount - 1]) {
+        nextUpToId = base.messages[nextCount - 1].id;
+      }
+
+      // Do not regress an already further-advanced summary.
+      if ((base.summarizedCount ?? 0) > nextCount && base.rollingSummary) {
+        return { body: JSON.stringify(base, null, 2) + "\n", result: base };
+      }
+
+      const nextSession: PwaChatSession = {
+        ...base,
+        rollingSummary: cleanSummary,
+        rollingSummaryUpdatedAt: nowIso,
+        summarizedCount: nextCount,
+        ...(nextUpToId ? { summarizedUpToMessageId: nextUpToId } : {})
+      };
+      return {
+        body: JSON.stringify(nextSession, null, 2) + "\n",
+        result: nextSession
+      };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  );
+
+  // Sync rollingSummaryUpdatedAt into index.json.
+  const idxKey = sessionIndexKey(rawPrefix, input.personaId);
+  const entry = buildSessionIndexEntry(updated);
+  await casWriteObject(
+    bucket,
+    idxKey,
+    (currentText) => {
+      const index = parseSessionIndex(currentText, input.personaId);
+      const pos = index.sessions.findIndex((s) => s.id === input.sessionId);
+      if (pos >= 0) {
+        index.sessions[pos] = {
+          ...index.sessions[pos],
+          rollingSummaryUpdatedAt: updated.rollingSummaryUpdatedAt,
+          messageCount: Math.max(index.sessions[pos].messageCount, entry.messageCount),
+          lastPreview: entry.lastPreview || index.sessions[pos].lastPreview
+        };
+      } else {
+        index.sessions.push(entry);
+        index.sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+      }
+      index.updatedAt = nowIso;
+      return { body: JSON.stringify(index, null, 2) + "\n", result: undefined };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  ).catch(() => undefined);
+
+  return updated;
+}
+
+export async function deleteSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string
+): Promise<{ deleted: boolean }> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+
+  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
+  const existed = Boolean(await bucket.head(objKey));
+  await bucket.delete(objKey);
+
+  const idxKey = sessionIndexKey(rawPrefix, personaId);
+  const idxHead = await bucket.head(idxKey);
+  if (idxHead) {
+    await casWriteObject(
+      bucket,
+      idxKey,
+      (currentText) => {
+        const index = parseSessionIndex(currentText, personaId);
+        const filtered = index.sessions.filter((s) => s.id !== sessionId);
+        const nextIndex: PwaSessionIndex = {
+          schemaVersion: 1,
+          personaId,
+          updatedAt: new Date().toISOString(),
+          sessions: filtered
+        };
+        return { body: JSON.stringify(nextIndex, null, 2) + "\n", result: undefined };
+      },
+      { contentType: "application/json; charset=utf-8" }
+    );
+  }
+  return { deleted: existed };
 }

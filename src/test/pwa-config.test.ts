@@ -1007,3 +1007,35 @@ test("wrangler helpers read and synchronize R2 literals while preserving JSONC c
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("summaryEndpointId round-trips through encrypted config, partial updates, and redaction", () => {
+  const existing = sampleRuntimeConfig();
+  const withSummary = buildUpdatedPwaRuntimeConfig(
+    { summaryEndpointId: "  fallback-one  " },
+    existing,
+    { deviceId: "desktop-test", now: "2026-01-04T00:00:00.000Z" }
+  );
+  assert.equal(withSummary.summaryEndpointId, "fallback-one");
+
+  const envelope = encryptPwaRuntimeConfig(withSummary, "summary-test-master-key");
+  const decrypted = decryptPwaRuntimeConfig(envelope, "summary-test-master-key");
+  assert.equal(decrypted.summaryEndpointId, "fallback-one");
+  assert.equal(redactPwaRuntimeConfig(decrypted).summaryEndpointId, "fallback-one");
+
+  // Unrelated partial update preserves summaryEndpointId.
+  const preserved = buildUpdatedPwaRuntimeConfig(
+    { features: { allowHandoffWrite: false } },
+    withSummary,
+    { deviceId: "desktop-test", now: "2026-01-04T00:01:00.000Z" }
+  );
+  assert.equal(preserved.summaryEndpointId, "fallback-one");
+
+  // Explicit null or empty string clears summaryEndpointId.
+  const cleared = buildUpdatedPwaRuntimeConfig(
+    { summaryEndpointId: null },
+    preserved,
+    { deviceId: "desktop-test", now: "2026-01-04T00:02:00.000Z" }
+  );
+  assert.equal(cleared.summaryEndpointId, undefined);
+  assert.equal(redactPwaRuntimeConfig(cleared).summaryEndpointId, undefined);
+});

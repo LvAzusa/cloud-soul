@@ -66,6 +66,7 @@ export interface PwaFeaturesConfig {
 export interface PwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
+  summaryEndpointId?: string;
   auth: PwaAuthConfig;
   llm: {
     primary: PwaLlmEndpoint;
@@ -117,6 +118,7 @@ export interface PwaLlmEndpointUpdate extends Partial<Omit<PwaLlmEndpoint, "apiK
 
 export interface PwaRuntimeConfigUpdate {
   pwaUrl?: string | null;
+  summaryEndpointId?: string | null;
   auth?: {
     enabled?: boolean;
   };
@@ -151,6 +153,7 @@ export interface RedactedPwaLlmEndpoint {
 export interface RedactedPwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
+  summaryEndpointId?: string;
   auth: {
     enabled: boolean;
     hasPassword: boolean;
@@ -711,9 +714,17 @@ export function buildUpdatedPwaRuntimeConfig(
     existingRetryPolicy
   );
 
+  let summaryEndpointId: string | undefined;
+  if (hasOwn(update, "summaryEndpointId")) {
+    summaryEndpointId = optionalText(update.summaryEndpointId, 120);
+  } else {
+    summaryEndpointId = optionalText(existing.summaryEndpointId, 120);
+  }
+
   const config: PwaRuntimeConfig = {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
+    ...(summaryEndpointId ? { summaryEndpointId } : {}),
     auth,
     llm: {
       primary,
@@ -753,9 +764,11 @@ function redactEndpoint(endpoint: PwaLlmEndpoint): RedactedPwaLlmEndpoint {
 export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRuntimeConfig {
   const primary = config.llm?.primary ?? createDefaultPwaRuntimeConfig().llm.primary;
   const fallbacks = Array.isArray(config.llm?.fallbacks) ? config.llm.fallbacks : [];
+  const summaryEndpointId = optionalText(config.summaryEndpointId, 120);
   return {
     schemaVersion: 1,
     ...(optionalText(config.pwaUrl) ? { pwaUrl: optionalText(config.pwaUrl) } : {}),
+    ...(summaryEndpointId ? { summaryEndpointId } : {}),
     auth: {
       enabled: Boolean(config.auth?.enabled),
       hasPassword: Boolean(config.auth?.passwordSalt && config.auth?.passwordHash),

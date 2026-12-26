@@ -35,6 +35,7 @@ const APPROVAL_STATUS = {
 };
 
 const MAX_CHAT_ATTACHMENTS = 4;
+const RECENT_IMAGE_USER_TURNS = 3;
 
 const memoryStorageFallback = new Map();
 function storageGet(key) {
@@ -90,6 +91,9 @@ const state = {
   sessions: [],
   activeSessionId: "",
   sessionsPersonaId: "",
+  sessionsShowArchived: false,
+  sessionsSyncState: "idle", // idle | syncing | synced | error
+  sessionsSyncError: "",
   streaming: null,
   pendingAttachments: [],
   endpointChoice: "",
@@ -453,8 +457,11 @@ function renderMarkdown(text) {
 }
 
 // ---------------------------------------------------------------------------
-// Chat sessions (localStorage per persona)
+// Chat sessions (localStorage hot cache + R2 cloud sync per persona)
 // ---------------------------------------------------------------------------
+
+const sessionCloudPushQueue = new Map();
+const sessionSummaryRefreshTimers = new Map();
 
 function sessionsKey(personaId) {
   return `cs_chat_sessions_v1_${personaId || "default"}`;
@@ -467,11 +474,66 @@ function createSession(name) {
     name: name || "新对话",
     createdAt: now,
     updatedAt: now,
+    archived: false,
+    rollingSummary: "",
+    rollingSummaryUpdatedAt: "",
+    summarizedCount: 0,
+    summarizedUpToMessageId: "",
+    messageCount: 0,
+    lastPreview: "",
+    cloudLoaded: true,
+    syncedAt: 0,
     messages: [],
     dismissedHandoffIds: [],
     seededHandoffId: "",
     handoffContext: null
   };
+}
+
+function normalizeImageEntry(img) {
+  if (!img || typeof img !== "object") return null;
+  const dataUrl = typeof img.dataUrl === "string" && img.dataUrl ? img.dataUrl : "";
+  const assetId = typeof img.assetId === "string" && img.assetId.trim() ? img.assetId.trim() : "";
+  const sha256 =
+    typeof img.sha256 === "string" && ASSET_SHA256_RE.test(img.sha256.trim())
+      ? img.sha256.trim().toLowerCase()
+      : "";
+  const name = typeof img.name === "string" && img.name.trim() ? img.name.trim() : "图片";
+  const summary = typeof img.summary === "string" && img.summary.trim() ? img.summary.trim() : "";
+  const omitted = img.omitted === true || (!dataUrl && !assetId && !sha256);
+  if (!dataUrl && !assetId && !sha256 && !name && !summary && !omitted) return null;
+  return {
+    ...(dataUrl ? { dataUrl } : {}),
+    name,
+    ...(assetId ? { assetId } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(summary ? { summary } : {}),
+    ...(omitted ? { omitted: true } : {})
+  };
+}
+
+function serializeImageForPersistence(img) {
+  const normalized = normalizeImageEntry(img);
+  if (!normalized) return null;
+  // Never store multi-MB raw dataUrl in localStorage or R2 session JSON.
+  const { dataUrl, ...meta } = normalized;
+  if (!meta.assetId && !meta.sha256 && dataUrl) {
+    meta.omitted = true;
+  }
+  return meta;
+}
+
+function computeLastPreview(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    const clean = String(m?.content || "").replace(/\s+/g, " ").trim();
+    if (clean) return truncate(clean, 80);
+    if (Array.isArray(m?.images) && m.images.length > 0) {
+      return `[图片 × ${m.images.length}]`;
+    }
+  }
+  return "";
 }
 
 function normalizeStoredSession(raw) {
@@ -488,34 +550,18 @@ function normalizeStoredSession(raw) {
           injectedAt: Number(raw.handoffContext.injectedAt) || Date.now()
         }
       : null;
-  return {
-    id: String(raw.id),
-    name: String(raw.name || "新对话"),
-    createdAt: Number(raw.createdAt) || Date.now(),
-    updatedAt: Number(raw.updatedAt) || Date.now(),
-    dismissedHandoffIds: Array.isArray(raw.dismissedHandoffIds)
-      ? raw.dismissedHandoffIds.filter((id) => typeof id === "string")
-      : [],
-    seededHandoffId: typeof raw.seededHandoffId === "string" ? raw.seededHandoffId : "",
-    handoffContext,
-    messages: messages
-      .filter((m) => m && (m.role === "user" || m.role === "assistant"))
-      .map((m) => ({
+  const normalizedMessages = messages
+    .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+    .map((m) => {
+      const cleanedImages = Array.isArray(m.images)
+        ? m.images.map(normalizeImageEntry).filter(Boolean)
+        : [];
+      return {
         id: String(m.id || uid("m")),
         role: m.role,
         content: typeof m.content === "string" ? m.content : "",
         ts: Number(m.ts) || Date.now(),
-        ...(Array.isArray(m.images) && m.images.length
-          ? {
-              images: m.images
-                .filter((img) => img && typeof img.dataUrl === "string")
-                .map((img) => ({
-                  dataUrl: img.dataUrl,
-                  name: typeof img.name === "string" ? img.name : "图片",
-                  ...(img.assetId ? { assetId: String(img.assetId) } : {})
-                }))
-            }
-          : {}),
+        ...(cleanedImages.length ? { images: cleanedImages } : {}),
         ...(m.reasoning ? { reasoning: String(m.reasoning) } : {}),
         ...(Number.isFinite(Number(m.reasoningMs)) && Number(m.reasoningMs) > 0
           ? { reasoningMs: Number(m.reasoningMs) }
@@ -535,8 +581,128 @@ function normalizeStoredSession(raw) {
               }
             }
           : {})
-      }))
+      };
+    });
+  const countRaw = Number(raw.messageCount);
+  const messageCount =
+    normalizedMessages.length > 0
+      ? normalizedMessages.length
+      : Number.isFinite(countRaw) && countRaw >= 0
+        ? Math.round(countRaw)
+        : 0;
+  return {
+    id: String(raw.id),
+    name: String(raw.title || raw.name || "新对话"),
+    createdAt: Number(raw.createdAt) || Date.now(),
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+    archived: raw.archived === true,
+    rollingSummary: typeof raw.rollingSummary === "string" ? raw.rollingSummary : "",
+    rollingSummaryUpdatedAt:
+      typeof raw.rollingSummaryUpdatedAt === "string" ? raw.rollingSummaryUpdatedAt : "",
+    summarizedCount: Number.isFinite(Number(raw.summarizedCount))
+      ? Math.max(0, Math.round(Number(raw.summarizedCount)))
+      : 0,
+    summarizedUpToMessageId:
+      typeof raw.summarizedUpToMessageId === "string" ? raw.summarizedUpToMessageId : "",
+    messageCount,
+    lastPreview:
+      typeof raw.lastPreview === "string" && raw.lastPreview
+        ? raw.lastPreview
+        : computeLastPreview(normalizedMessages),
+    cloudLoaded: raw.cloudLoaded !== false,
+    syncedAt: Number(raw.syncedAt) || 0,
+    dismissedHandoffIds: Array.isArray(raw.dismissedHandoffIds)
+      ? raw.dismissedHandoffIds.filter((id) => typeof id === "string")
+      : [],
+    seededHandoffId: typeof raw.seededHandoffId === "string" ? raw.seededHandoffId : "",
+    handoffContext,
+    messages: normalizedMessages
   };
+}
+
+function serializeSessionForStorage(session) {
+  return {
+    id: session.id,
+    name: session.name,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    archived: Boolean(session.archived),
+    rollingSummary: session.rollingSummary || "",
+    rollingSummaryUpdatedAt: session.rollingSummaryUpdatedAt || "",
+    summarizedCount: session.summarizedCount || 0,
+    summarizedUpToMessageId: session.summarizedUpToMessageId || "",
+    messageCount: session.messages.length || session.messageCount || 0,
+    lastPreview: computeLastPreview(session.messages) || session.lastPreview || "",
+    cloudLoaded: session.cloudLoaded !== false,
+    syncedAt: session.syncedAt || 0,
+    dismissedHandoffIds: session.dismissedHandoffIds || [],
+    seededHandoffId: session.seededHandoffId || "",
+    handoffContext: session.handoffContext || null,
+    messages: (session.messages || []).map((m) => ({
+      ...m,
+      ...(Array.isArray(m.images) && m.images.length
+        ? { images: m.images.map(serializeImageForPersistence).filter(Boolean) }
+        : {})
+    }))
+  };
+}
+
+function serializeSessionForCloud(session) {
+  return {
+    id: session.id,
+    title: session.name || "新对话",
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    archived: Boolean(session.archived),
+    ...(session.rollingSummary ? { rollingSummary: session.rollingSummary } : {}),
+    ...(session.rollingSummaryUpdatedAt
+      ? { rollingSummaryUpdatedAt: session.rollingSummaryUpdatedAt }
+      : {}),
+    ...(session.summarizedCount ? { summarizedCount: session.summarizedCount } : {}),
+    ...(session.summarizedUpToMessageId
+      ? { summarizedUpToMessageId: session.summarizedUpToMessageId }
+      : {}),
+    dismissedHandoffIds: session.dismissedHandoffIds || [],
+    seededHandoffId: session.seededHandoffId || "",
+    handoffContext: session.handoffContext || null,
+    messages: (session.messages || []).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content || "",
+      ts: m.ts || Date.now(),
+      ...(Array.isArray(m.images) && m.images.length
+        ? { images: m.images.map(serializeImageForPersistence).filter(Boolean) }
+        : {}),
+      ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+      ...(m.reasoningMs ? { reasoningMs: m.reasoningMs } : {}),
+      ...(m.partial ? { partial: true } : {}),
+      ...(m.error ? { error: m.error } : {}),
+      ...(m.endpointId ? { endpointId: m.endpointId } : {}),
+      ...(m.endpointName ? { endpointName: m.endpointName } : {}),
+      ...(m.model ? { model: m.model } : {}),
+      ...(m.memoryProposal ? { memoryProposal: m.memoryProposal } : {})
+    }))
+  };
+}
+
+function pruneOldInMemoryDataUrls(session) {
+  if (!session || !Array.isArray(session.messages)) return;
+  let userTurnsSeen = 0;
+  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+    const m = session.messages[i];
+    if (m.role !== "user") continue;
+    userTurnsSeen += 1;
+    if (userTurnsSeen <= RECENT_IMAGE_USER_TURNS) continue;
+    if (!Array.isArray(m.images) || m.images.length === 0) continue;
+    m.images = m.images.map((img) => serializeImageForPersistence(img)).filter(Boolean);
+  }
+}
+
+function sortSessionsInPlace() {
+  state.sessions.sort((a, b) => {
+    if (Boolean(a.archived) !== Boolean(b.archived)) return a.archived ? 1 : -1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
 }
 
 function loadSessions(personaId) {
@@ -550,9 +716,10 @@ function loadSessions(personaId) {
   if (parsed && Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
     state.sessions = parsed.sessions.map(normalizeStoredSession).filter(Boolean);
     if (state.sessions.length > 0) {
+      sortSessionsInPlace();
       state.activeSessionId = state.sessions.some((s) => s.id === parsed.activeId)
         ? parsed.activeId
-        : state.sessions[0].id;
+        : (state.sessions.find((s) => !s.archived) || state.sessions[0]).id;
       return;
     }
   }
@@ -573,6 +740,8 @@ function loadSessions(personaId) {
         content: m.content,
         ts: Date.now()
       }));
+    session.messageCount = session.messages.length;
+    session.lastPreview = computeLastPreview(session.messages);
   }
   state.sessions = [session];
   state.activeSessionId = session.id;
@@ -582,23 +751,315 @@ function loadSessions(personaId) {
 function saveSessions() {
   if (!state.sessionsPersonaId) return;
   const key = sessionsKey(state.sessionsPersonaId);
-  if (storageSet(key, JSON.stringify({ activeId: state.activeSessionId, sessions: state.sessions }))) {
+  const serialized = state.sessions.map(serializeSessionForStorage);
+  if (storageSet(key, JSON.stringify({ activeId: state.activeSessionId, sessions: serialized }))) {
     return;
   }
-  // localStorage quota: drop images from all but the last two messages per session.
+  // Extreme localStorage quota fallback: keep full messages only for the active session
+  // and let inactive sessions reload lazily from R2.
   try {
     const slim = {
       activeId: state.activeSessionId,
-      sessions: state.sessions.map((s) => ({
-        ...s,
-        messages: s.messages.map((m, index, arr) =>
-          index < arr.length - 2 && m.images ? { ...m, images: undefined } : m
-        )
-      }))
+      sessions: serialized.slice(0, 30).map((s) =>
+        s.id === state.activeSessionId
+          ? s
+          : { ...s, messages: [], cloudLoaded: false }
+      )
     };
     storageSet(key, JSON.stringify(slim));
   } catch {
-    // give up quietly; runtime state still works
+    // give up quietly; runtime state & R2 still work
+  }
+}
+
+function applyCloudSessionToLocal(remote, existing) {
+  const normalized = normalizeStoredSession({
+    ...remote,
+    name: remote.title || remote.name || existing?.name || "新对话",
+    cloudLoaded: true,
+    syncedAt: Math.max(Number(remote.updatedAt) || 0, Date.now())
+  });
+  if (!normalized) return existing || null;
+  // Preserve hot in-memory dataUrls for the most recent user turns when ids match.
+  if (existing && Array.isArray(existing.messages) && existing.messages.length > 0) {
+    const existingById = new Map(existing.messages.map((m) => [m.id, m]));
+    for (const msg of normalized.messages) {
+      if (msg.role !== "user" || !Array.isArray(msg.images) || msg.images.length === 0) continue;
+      const oldMsg = existingById.get(msg.id);
+      if (!oldMsg || !Array.isArray(oldMsg.images)) continue;
+      msg.images = msg.images.map((img, idx) => {
+        const match =
+          oldMsg.images.find(
+            (o) =>
+              (img.assetId && o.assetId === img.assetId) ||
+              (img.sha256 && o.sha256 === img.sha256)
+          ) || oldMsg.images[idx];
+        return match?.dataUrl ? { ...img, dataUrl: match.dataUrl } : img;
+      });
+    }
+    pruneOldInMemoryDataUrls(normalized);
+  }
+  return normalized;
+}
+
+async function fetchCloudSessionDetail(personaId, sessionId, options = {}) {
+  if (!personaId || !sessionId) return null;
+  try {
+    const res = await api(
+      `/api/sessions/${encodeURIComponent(sessionId)}?personaId=${encodeURIComponent(personaId)}`
+    );
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    if (!data.session) return null;
+    if (state.activePersonaId !== personaId) return null;
+    const isCurrentlyStreamingThis =
+      state.streaming && state.streaming.sessionId === sessionId;
+    const idx = state.sessions.findIndex((s) => s.id === sessionId);
+    const existing = idx >= 0 ? state.sessions[idx] : null;
+    if (isCurrentlyStreamingThis) {
+      // Only fold non-disruptive rollingSummary metadata while streaming.
+      if (existing && data.session.rollingSummary) {
+        existing.rollingSummary = data.session.rollingSummary;
+        existing.rollingSummaryUpdatedAt = data.session.rollingSummaryUpdatedAt || "";
+        existing.summarizedCount = data.session.summarizedCount || 0;
+        existing.summarizedUpToMessageId = data.session.summarizedUpToMessageId || "";
+        saveSessions();
+      }
+      return existing;
+    }
+    const merged = applyCloudSessionToLocal(data.session, existing);
+    if (!merged) return null;
+    if (idx >= 0) state.sessions[idx] = merged;
+    else state.sessions.push(merged);
+    sortSessionsInPlace();
+    saveSessions();
+    if (!options.silent) {
+      renderSessionMenu();
+      if (state.activeSessionId === sessionId) {
+        renderChatFeed();
+        renderHandoffStrip();
+      }
+    }
+    return merged;
+  } catch (err) {
+    if (err instanceof AuthRequiredError) return null;
+    console.error("fetchCloudSessionDetail failed", err);
+    return null;
+  }
+}
+
+function queueSessionCloudSave(session) {
+  const personaId = state.activePersonaId;
+  if (!personaId || !session?.id) return Promise.resolve(null);
+  if (!state.health?.r2Bound) return Promise.resolve(null);
+  // Skip uploading brand-new empty placeholder sessions without handoff context.
+  if (session.messages.length === 0 && !session.handoffContext && !session.syncedAt && !session.archived) {
+    return Promise.resolve(null);
+  }
+  const queueKey = `${personaId}:${session.id}`;
+  const prev = sessionCloudPushQueue.get(queueKey) || Promise.resolve(null);
+  const next = prev
+    .catch(() => null)
+    .then(async () => {
+      const live = state.sessions.find((s) => s.id === session.id) || session;
+      if (state.activePersonaId !== personaId) return null;
+      try {
+        const res = await api(`/api/sessions/${encodeURIComponent(live.id)}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            personaId,
+            session: serializeSessionForCloud(live)
+          })
+        });
+        if (!res.ok) {
+          state.sessionsSyncState = "error";
+          state.sessionsSyncError = `同步失败 (${res.status})`;
+          renderSessionMenu();
+          return null;
+        }
+        const data = await res.json().catch(() => ({}));
+        const target = state.sessions.find((s) => s.id === live.id);
+        if (target && data.session) {
+          target.syncedAt = Math.max(target.updatedAt || 0, Number(data.session.updatedAt) || Date.now());
+          target.cloudLoaded = true;
+          target.messageCount = target.messages.length;
+          target.lastPreview = computeLastPreview(target.messages);
+          if (data.session.rollingSummary) {
+            target.rollingSummary = data.session.rollingSummary;
+            target.rollingSummaryUpdatedAt = data.session.rollingSummaryUpdatedAt || "";
+            target.summarizedCount = data.session.summarizedCount || 0;
+            target.summarizedUpToMessageId = data.session.summarizedUpToMessageId || "";
+          } else if (target.rollingSummary && !data.session.rollingSummary) {
+            target.rollingSummary = "";
+            target.rollingSummaryUpdatedAt = "";
+            target.summarizedCount = 0;
+            target.summarizedUpToMessageId = "";
+          }
+          saveSessions();
+        }
+        state.sessionsSyncState = "synced";
+        state.sessionsSyncError = "";
+        renderSessionMenu();
+        return data.session || null;
+      } catch (err) {
+        if (err instanceof AuthRequiredError) return null;
+        state.sessionsSyncState = "error";
+        state.sessionsSyncError = err?.message || "网络异常";
+        renderSessionMenu();
+        return null;
+      }
+    });
+  sessionCloudPushQueue.set(queueKey, next);
+  return next;
+}
+
+function scheduleRollingSummaryRefresh(personaId, sessionId) {
+  const key = `${personaId}:${sessionId}`;
+  const oldTimer = sessionSummaryRefreshTimers.get(key);
+  if (oldTimer) clearTimeout(oldTimer);
+  const timer = setTimeout(() => {
+    sessionSummaryRefreshTimers.delete(key);
+    if (state.activePersonaId !== personaId) return;
+    fetchCloudSessionDetail(personaId, sessionId).catch(() => undefined);
+  }, 3500);
+  sessionSummaryRefreshTimers.set(key, timer);
+}
+
+async function syncSessionsFromCloud(personaId) {
+  if (!personaId || !state.health?.r2Bound) return;
+  state.sessionsSyncState = "syncing";
+  state.sessionsSyncError = "";
+  renderSessionMenu();
+  try {
+    const res = await api(
+      `/api/sessions?personaId=${encodeURIComponent(personaId)}&includeArchived=1`
+    );
+    if (!res.ok) {
+      state.sessionsSyncState = "error";
+      state.sessionsSyncError = `读取云端会话失败 (${res.status})`;
+      renderSessionMenu();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (state.activePersonaId !== personaId) return;
+
+    const remoteEntries = Array.isArray(data.sessions) ? data.sessions : [];
+    const remoteIndexUpdatedMs = Date.parse(data.updatedAt || "") || 0;
+    const localById = new Map(state.sessions.map((s) => [s.id, s]));
+    const remoteById = new Map(remoteEntries.map((e) => [e.id, e]));
+
+    const merged = [];
+    const toPush = [];
+    const needsFetchIds = new Set();
+
+    for (const entry of remoteEntries) {
+      const local = localById.get(entry.id);
+      if (!local) {
+        merged.push({
+          id: entry.id,
+          name: entry.title || "新对话",
+          createdAt: entry.createdAt || entry.updatedAt || Date.now(),
+          updatedAt: entry.updatedAt || Date.now(),
+          archived: entry.archived === true,
+          rollingSummary: "",
+          rollingSummaryUpdatedAt: entry.rollingSummaryUpdatedAt || "",
+          summarizedCount: 0,
+          summarizedUpToMessageId: "",
+          messageCount: entry.messageCount || 0,
+          lastPreview: entry.lastPreview || "",
+          cloudLoaded: false,
+          syncedAt: entry.updatedAt || Date.now(),
+          dismissedHandoffIds: [],
+          seededHandoffId: "",
+          handoffContext: null,
+          messages: []
+        });
+        needsFetchIds.add(entry.id);
+      } else {
+        const remoteNewer =
+          (entry.updatedAt || 0) > (local.updatedAt || 0) ||
+          Boolean(
+            entry.rollingSummaryUpdatedAt &&
+              entry.rollingSummaryUpdatedAt !== local.rollingSummaryUpdatedAt
+          ) ||
+          local.cloudLoaded === false ||
+          (entry.messageCount > 0 && local.messages.length === 0);
+        if (remoteNewer) {
+          local.name = entry.title || local.name;
+          local.archived = entry.archived === true;
+          local.messageCount = entry.messageCount || local.messageCount;
+          local.lastPreview = entry.lastPreview || local.lastPreview;
+          local.updatedAt = Math.max(local.updatedAt || 0, entry.updatedAt || 0);
+          needsFetchIds.add(entry.id);
+        } else if ((local.updatedAt || 0) > (entry.updatedAt || 0) && local.messages.length > 0) {
+          toPush.push(local);
+        } else {
+          local.syncedAt = Math.max(local.syncedAt || 0, entry.updatedAt || 0);
+        }
+        merged.push(local);
+      }
+    }
+
+    for (const local of state.sessions) {
+      if (remoteById.has(local.id)) continue;
+      // If it was synced before and removed remotely afterwards, drop the local copy.
+      if (local.syncedAt > 0 && remoteIndexUpdatedMs > local.syncedAt) {
+        continue;
+      }
+      const hasContent = local.messages.length > 0 || Boolean(local.handoffContext);
+      if (hasContent) {
+        merged.push(local);
+        toPush.push(local);
+      } else if (merged.every((s) => s.archived)) {
+        // Keep the empty placeholder only if there are no active cloud sessions yet.
+        merged.push(local);
+      }
+    }
+
+    if (merged.length === 0) {
+      merged.push(createSession("新对话"));
+    }
+
+    state.sessions = merged;
+    sortSessionsInPlace();
+
+    const activeObj = state.sessions.find((s) => s.id === state.activeSessionId);
+    const preferredActive = state.sessions.find((s) => !s.archived) || state.sessions[0];
+    // On a fresh device that only had an auto-created empty session, auto-switch to the
+    // most recent cloud session seamlessly.
+    if (
+      !activeObj ||
+      (activeObj.messages.length === 0 &&
+        !activeObj.handoffContext &&
+        !activeObj.syncedAt &&
+        preferredActive &&
+        preferredActive.id !== activeObj.id)
+    ) {
+      state.activeSessionId = preferredActive.id;
+    }
+
+    saveSessions();
+    state.sessionsSyncState = "synced";
+    state.sessionsSyncError = "";
+    renderSessionMenu();
+
+    if (needsFetchIds.has(state.activeSessionId)) {
+      await fetchCloudSessionDetail(personaId, state.activeSessionId);
+    } else {
+      maybeSeedEmptySessionWithHandoff();
+      renderChatAll();
+    }
+
+    for (const pending of toPush) {
+      queueSessionCloudSave(pending);
+    }
+  } catch (err) {
+    if (err instanceof AuthRequiredError) return;
+    console.error("syncSessionsFromCloud failed", err);
+    state.sessionsSyncState = "error";
+    state.sessionsSyncError = err?.message || "同步失败";
+    renderSessionMenu();
   }
 }
 
@@ -617,17 +1078,67 @@ function ensureSession() {
   return session;
 }
 
-function switchSession(id) {
+async function switchSession(id) {
   if (state.streaming) {
     showToast("模型正在生成，请先停止");
     return;
   }
-  if (!state.sessions.some((s) => s.id === id)) return;
+  const target = state.sessions.find((s) => s.id === id);
+  if (!target) return;
   state.activeSessionId = id;
   maybeSeedEmptySessionWithHandoff();
   saveSessions();
   renderChatAll();
   hideChatStatus();
+  if (state.activePersonaId && (target.cloudLoaded === false || (target.syncedAt > 0 && target.messages.length === 0 && target.messageCount > 0))) {
+    await fetchCloudSessionDetail(state.activePersonaId, id);
+  }
+}
+
+function positionSessionMenu() {
+  const toggle = document.getElementById("chatSessionToggle");
+  const panel = document.getElementById("chatSessionPanel");
+  if (!toggle || !panel || panel.hidden) return;
+  const rect = toggle.getBoundingClientRect();
+  const margin = 12;
+  const panelWidth = Math.min(330, window.innerWidth - margin * 2);
+  const left = Math.max(margin, Math.min(rect.left, window.innerWidth - panelWidth - margin));
+  const top = Math.max(margin, rect.bottom + 8);
+  const availableHeight = Math.max(180, window.innerHeight - top - 20);
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
+  panel.style.maxHeight = `${Math.min(440, Math.round(availableHeight))}px`;
+}
+
+function isSessionMenuOpen() {
+  const panel = document.getElementById("chatSessionPanel");
+  return Boolean(panel && !panel.hidden);
+}
+
+function openSessionMenu() {
+  const toggle = document.getElementById("chatSessionToggle");
+  const panel = document.getElementById("chatSessionPanel");
+  const backdrop = document.getElementById("chatSessionBackdrop");
+  if (!toggle || !panel) return;
+  renderSessionMenu();
+  if (backdrop) backdrop.hidden = false;
+  panel.hidden = false;
+  toggle.setAttribute("aria-expanded", "true");
+  positionSessionMenu();
+}
+
+function closeSessionMenu() {
+  const toggle = document.getElementById("chatSessionToggle");
+  const panel = document.getElementById("chatSessionPanel");
+  const backdrop = document.getElementById("chatSessionBackdrop");
+  if (panel) panel.hidden = true;
+  if (backdrop) backdrop.hidden = true;
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+function toggleSessionMenu() {
+  if (isSessionMenuOpen()) closeSessionMenu();
+  else openSessionMenu();
 }
 
 function newChatSession() {
@@ -641,12 +1152,14 @@ function newChatSession() {
     : "新对话";
   const session = createSession(seededName);
   if (handoff) seedSessionWithHandoff(session, handoff);
-  state.sessions.push(session);
+  state.sessions.unshift(session);
+  sortSessionsInPlace();
   state.activeSessionId = session.id;
   saveSessions();
+  if (handoff) queueSessionCloudSave(session);
   renderChatAll();
   hideChatStatus();
-  document.getElementById("chatSessionMenu").open = false;
+  closeSessionMenu();
   document.getElementById("chatInput").focus();
   if (handoff) {
     showToast(`已自动续上来自 ${handoff.deviceName || "另一台设备"} 的接力`);
@@ -665,30 +1178,72 @@ function renameSession(id) {
   }
   session.name = name.slice(0, 80);
   session.updatedAt = Date.now();
+  sortSessionsInPlace();
   saveSessions();
+  queueSessionCloudSave(session);
   renderSessionMenu();
 }
 
-function deleteSession(id) {
+function toggleArchiveSession(id) {
+  if (state.streaming && state.streaming.sessionId === id) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  const session = state.sessions.find((s) => s.id === id);
+  if (!session) return;
+  session.archived = !session.archived;
+  session.updatedAt = Date.now();
+  sortSessionsInPlace();
+  if (session.archived && state.activeSessionId === id) {
+    const nextActive = state.sessions.find((s) => !s.archived);
+    if (nextActive) {
+      state.activeSessionId = nextActive.id;
+    } else {
+      const fresh = createSession("新对话");
+      state.sessions.unshift(fresh);
+      state.activeSessionId = fresh.id;
+    }
+  }
+  saveSessions();
+  queueSessionCloudSave(session);
+  renderChatAll();
+  showToast(session.archived ? "已归档会话" : "已恢复会话");
+}
+
+async function deleteSession(id) {
   if (state.streaming) {
     showToast("模型正在生成，请先停止");
     return;
   }
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
-  if (!window.confirm(`删除会话「${session.name}」？该会话的本地聊天记录将被移除。`)) return;
+  if (!window.confirm(`删除会话「${session.name}」？本地与云端的该会话记录都将被移除。`)) return;
+  const personaId = state.activePersonaId;
   state.sessions = state.sessions.filter((s) => s.id !== id);
   if (state.sessions.length === 0) {
     const fresh = createSession("新对话");
     state.sessions.push(fresh);
     state.activeSessionId = fresh.id;
   } else if (state.activeSessionId === id) {
-    state.activeSessionId = state.sessions[0].id;
+    const nextActive = state.sessions.find((s) => !s.archived) || state.sessions[0];
+    state.activeSessionId = nextActive.id;
   }
   saveSessions();
   renderSessionMenu();
   renderChatFeed();
   hideChatStatus();
+  if (personaId && state.health?.r2Bound) {
+    try {
+      await api(
+        `/api/sessions/${encodeURIComponent(id)}?personaId=${encodeURIComponent(personaId)}`,
+        { method: "DELETE" }
+      );
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        showToast(`云端删除失败：${err?.message || err}`);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -718,18 +1273,49 @@ function renderSessionMenu() {
   const session = currentSession();
   document.getElementById("chatSessionSummary").textContent = session ? session.name : "新对话";
   const list = document.getElementById("chatSessionList");
-  list.innerHTML = state.sessions
-    .map(
-      (s) => `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""}">
+  const activeSessions = state.sessions.filter((s) => !s.archived);
+  const archivedSessions = state.sessions.filter((s) => s.archived);
+  const visible = state.sessionsShowArchived
+    ? [...activeSessions, ...archivedSessions]
+    : activeSessions.length > 0
+      ? activeSessions
+      : state.sessions;
+
+  const syncLabel =
+    state.sessionsSyncState === "syncing"
+      ? "同步云端会话中…"
+      : state.sessionsSyncState === "error"
+        ? state.sessionsSyncError || "云端同步失败"
+        : state.health?.r2Bound
+          ? `云端已同步 · ${activeSessions.length}/30`
+          : "仅本地缓存";
+
+  const statusBar = `<div class="session-sync-bar">
+    <span class="session-sync-text ${state.sessionsSyncState === "error" ? "is-error" : ""}">${svgIcon("cloud")}<span>${escapeHtml(syncLabel)}</span></span>
+    <div class="session-sync-actions">
+      ${archivedSessions.length > 0 ? `<button type="button" class="session-text-btn" data-toggle-archived-sessions>${state.sessionsShowArchived ? "隐藏归档" : `归档 (${archivedSessions.length})`}</button>` : ""}
+      ${state.health?.r2Bound ? `<button type="button" class="session-icon-btn" data-sync-sessions-now title="刷新云端会话" aria-label="刷新云端会话">${svgIcon("refresh")}</button>` : ""}
+    </div>
+  </div>`;
+
+  const itemsHtml = visible
+    .map((s) => {
+      const count = s.messages.length || s.messageCount || 0;
+      const summaryBadge = s.rollingSummary || s.rollingSummaryUpdatedAt ? " · 已摘要" : "";
+      const archivedBadge = s.archived ? " · 已归档" : "";
+      return `<div class="session-item ${s.id === state.activeSessionId ? "active" : ""} ${s.archived ? "is-archived" : ""}">
         <button type="button" class="session-pick" data-session-id="${escapeHtml(s.id)}">
           <span class="session-name">${escapeHtml(s.name)}</span>
-          <small>${s.messages.length} 条 · ${escapeHtml(formatShortDate(s.updatedAt) || "")}</small>
+          <small>${count} 条 · ${escapeHtml(formatShortDate(s.updatedAt) || "")}${summaryBadge}${archivedBadge}</small>
         </button>
+        <button type="button" class="session-icon-btn" data-archive-session="${escapeHtml(s.id)}" title="${s.archived ? "取消归档" : "归档"}" aria-label="${s.archived ? "取消归档会话" : "归档会话"}">${svgIcon("archive")}</button>
         <button type="button" class="session-icon-btn" data-rename-session="${escapeHtml(s.id)}" title="重命名" aria-label="重命名会话">${svgIcon("edit")}</button>
         <button type="button" class="session-icon-btn" data-delete-session="${escapeHtml(s.id)}" title="删除" aria-label="删除会话">${svgIcon("trash")}</button>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
+
+  list.innerHTML = statusBar + itemsHtml;
 }
 
 function renderEndpointSelector() {
@@ -843,14 +1429,25 @@ function renderProposalCard(msg) {
   </div>`;
 }
 
+function messageImageHtml(img) {
+  if (img.dataUrl) {
+    return `<img class="msg-attachment" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name || "图片")}" />`;
+  }
+  const linkedAsset = img.assetId ? findAsset(img.assetId) : null;
+  if (linkedAsset) {
+    return `<button type="button" class="msg-attachment-btn" data-chat-asset-id="${escapeHtml(linkedAsset.id)}" title="${escapeHtml(linkedAsset.filename)}"><img class="msg-attachment" src="${escapeHtml(thumbUrl(linkedAsset))}" alt="${escapeHtml(linkedAsset.filename)}" loading="lazy" /></button>`;
+  }
+  if (img.sha256 && state.activePersonaId && ASSET_SHA256_RE.test(img.sha256)) {
+    const src = thumbUrl({ personaId: state.activePersonaId, sha256: img.sha256 });
+    return `<img class="msg-attachment" src="${escapeHtml(src)}" alt="${escapeHtml(img.name || "图片")}" loading="lazy" />`;
+  }
+  const label = img.summary || img.name || "历史图片（已按省流策略省略）";
+  return `<span class="msg-attachment-omitted">${svgIcon("image")}<span>${escapeHtml(truncate(label, 36))}</span></span>`;
+}
+
 function messageHtml(msg) {
   if (msg.role === "user") {
-    const images = (msg.images || [])
-      .map(
-        (img) =>
-          `<img class="msg-attachment" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name || "图片")}" />`
-      )
-      .join("");
+    const images = (msg.images || []).map(messageImageHtml).join("");
     return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
       <div class="msg-bubble user-bubble">
         ${images ? `<div class="msg-attachments">${images}</div>` : ""}
@@ -900,15 +1497,43 @@ function messageHtml(msg) {
   </article>`;
 }
 
+let streamRenderRafId = 0;
+let streamRenderPendingMsg = null;
+
+function isFeedNearBottom(feed, threshold = 88) {
+  if (!feed) return true;
+  return feed.scrollHeight - feed.scrollTop - feed.clientHeight <= threshold;
+}
+
 function scrollFeedToBottom() {
   const feed = document.getElementById("chatFeed");
-  feed.scrollTop = feed.scrollHeight;
+  if (feed) feed.scrollTop = feed.scrollHeight;
+}
+
+function renderRollingSummaryBanner(session) {
+  if (!session?.rollingSummary) return "";
+  const countText = session.summarizedCount ? `已自动压缩前 ${session.summarizedCount} 条消息` : "已自动压缩早期对话";
+  return `<details class="rolling-summary-card">
+    <summary>
+      <span class="rolling-summary-title">${svgIcon("sparkles")}<span>前情摘要 · ${escapeHtml(countText)}</span></span>
+      ${svgIcon("chevron-down", "fold-chevron")}
+    </summary>
+    <div class="rolling-summary-body">${escapeHtml(session.rollingSummary)}</div>
+  </details>`;
 }
 
 function renderChatFeed() {
   const feed = document.getElementById("chatFeed");
   const session = currentSession();
   const messages = session ? session.messages : [];
+  if (session && session.cloudLoaded === false && session.messageCount > 0 && messages.length === 0) {
+    feed.innerHTML = `<div class="empty-card">
+      <div class="star-badge">${svgIcon("cloud")}</div>
+      <h2>正在拉取云端对话…</h2>
+      <p>共 ${session.messageCount} 条消息，马上为你恢复完整上下文。</p>
+    </div>`;
+    return;
+  }
   if (messages.length === 0) {
     const name = state.vault?.persona?.displayName || state.vault?.persona?.name || "CloudSoul";
     const endpoints = endpointList().filter((e) => e.enabled);
@@ -929,7 +1554,7 @@ function renderChatFeed() {
     </div>`;
     return;
   }
-  feed.innerHTML = messages.map(messageHtml).join("");
+  feed.innerHTML = renderRollingSummaryBanner(session) + messages.map(messageHtml).join("");
   scrollFeedToBottom();
 }
 
@@ -938,6 +1563,35 @@ function updateStreamingMessageDom(msg) {
   if (!bubble) return;
   const content = msg.content ? renderMarkdown(msg.content) : `<span class="thinking-dots">思考中…</span>`;
   bubble.innerHTML = `${content}<span class="stream-cursor" aria-hidden="true"></span>`;
+}
+
+function flushStreamingMessageDom() {
+  if (streamRenderRafId) {
+    cancelAnimationFrame(streamRenderRafId);
+    streamRenderRafId = 0;
+  }
+  const msg = streamRenderPendingMsg;
+  streamRenderPendingMsg = null;
+  if (!msg) return;
+  const feed = document.getElementById("chatFeed");
+  const shouldStick = isFeedNearBottom(feed);
+  updateStreamingMessageDom(msg);
+  if (shouldStick) scrollFeedToBottom();
+}
+
+function scheduleStreamingMessageDom(msg) {
+  streamRenderPendingMsg = msg;
+  if (streamRenderRafId) return;
+  streamRenderRafId = requestAnimationFrame(() => {
+    streamRenderRafId = 0;
+    const pending = streamRenderPendingMsg;
+    streamRenderPendingMsg = null;
+    if (!pending) return;
+    const feed = document.getElementById("chatFeed");
+    const shouldStick = isFeedNearBottom(feed);
+    updateStreamingMessageDom(pending);
+    if (shouldStick) scrollFeedToBottom();
+  });
 }
 
 function setChatStatus(stage, text) {
@@ -984,23 +1638,53 @@ function buildRequestMessages(session, upToMessage) {
     const idx = session.messages.indexOf(upToMessage);
     if (idx >= 0) list = session.messages.slice(0, idx + 1);
   }
-  return list
-    .filter(
-      (m) =>
-        (m.role === "user" || m.role === "assistant") &&
-        typeof m.content === "string" &&
-        m.content.trim().length > 0
-    )
-    .map((m) => ({
+  const valid = list.filter(
+    (m) =>
+      (m.role === "user" || m.role === "assistant") &&
+      ((typeof m.content === "string" && m.content.trim().length > 0) ||
+        (m.role === "user" && Array.isArray(m.images) && m.images.length > 0))
+  );
+  // Only include raw dataUrl on the latest RECENT_IMAGE_USER_TURNS user turns to save upload bandwidth.
+  const keepImageIndexes = new Set();
+  let seenUserTurns = 0;
+  for (let i = valid.length - 1; i >= 0; i -= 1) {
+    if (valid[i].role === "user") {
+      keepImageIndexes.add(i);
+      seenUserTurns += 1;
+      if (seenUserTurns >= RECENT_IMAGE_USER_TURNS) break;
+    }
+  }
+  return valid.map((m, idx) => {
+    const allowRaw = keepImageIndexes.has(idx);
+    const images =
+      m.role === "user" && Array.isArray(m.images) && m.images.length
+        ? m.images
+            .map((img) => {
+              const out = {
+                ...(img.name ? { name: img.name } : {}),
+                ...(img.assetId ? { assetId: img.assetId } : {}),
+                ...(img.sha256 ? { sha256: img.sha256 } : {}),
+                ...(img.summary ? { summary: img.summary } : {})
+              };
+              if (allowRaw && img.dataUrl) {
+                out.dataUrl = img.dataUrl;
+              } else if (!out.assetId && !out.sha256) {
+                out.omitted = true;
+              }
+              return out;
+            })
+            .filter((item) => Object.keys(item).length > 0)
+        : [];
+    return {
+      ...(m.id ? { id: m.id } : {}),
       role: m.role,
-      content: m.content,
-      ...(m.role === "user" && Array.isArray(m.images) && m.images.length
-        ? { images: m.images.map((img) => ({ dataUrl: img.dataUrl })) }
-        : {})
-    }));
+      content: m.content || "",
+      ...(images.length > 0 ? { images } : {})
+    };
+  });
 }
 
-function handleChatEvent(ev, assistant) {
+function handleChatEvent(ev, assistant, streamMeta) {
   switch (ev.type) {
     case "status": {
       if (ev.stage === "retrying") {
@@ -1031,16 +1715,17 @@ function handleChatEvent(ev, assistant) {
         assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
       }
       assistant.content = (assistant.content || "") + ev.content;
-      updateStreamingMessageDom(assistant);
-      scrollFeedToBottom();
+      scheduleStreamingMessageDom(assistant);
       break;
     }
     case "memory_proposal": {
+      flushStreamingMessageDom();
       assistant.memoryProposal = { proposal: ev.proposal, state: "pending" };
       renderChatFeed();
       break;
     }
     case "partial_error": {
+      flushStreamingMessageDom();
       assistant.partial = true;
       assistant.error = ev.error;
       assistant.endpointId = ev.endpointId;
@@ -1050,11 +1735,13 @@ function handleChatEvent(ev, assistant) {
       break;
     }
     case "error": {
+      flushStreamingMessageDom();
       assistant.error = ev.error;
       setChatStatus("error", ev.error);
       break;
     }
     case "done": {
+      flushStreamingMessageDom();
       if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
         assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
       }
@@ -1062,6 +1749,9 @@ function handleChatEvent(ev, assistant) {
       assistant.endpointId = ev.endpointId || assistant.endpointId;
       assistant.endpointName = ev.endpointName || assistant.endpointName;
       assistant.partial = false;
+      if (ev.rollingSummaryScheduled && streamMeta) {
+        streamMeta.rollingSummaryScheduled = true;
+      }
       break;
     }
     default:
@@ -1073,6 +1763,8 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
   if (state.streaming) return;
   const controller = new AbortController();
   state.streaming = { controller, sessionId: session.id, messageId: assistant.id };
+  const streamMeta = { rollingSummaryScheduled: false };
+  const personaId = state.activePersonaId;
   setSendState(true);
   setChatStatus("connecting", "正在连接模型...");
 
@@ -1082,8 +1774,20 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
       headers: { "content-type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
-        personaId: state.activePersonaId,
-        messages: requestMessages.slice(-24),
+        personaId,
+        sessionId: session.id,
+        sessionTitle: session.name || "新对话",
+        assistantMessageId: assistant.id,
+        messages: requestMessages,
+        ...(session.rollingSummary
+          ? {
+              rollingSummary: session.rollingSummary,
+              summarizedCount: session.summarizedCount || 0,
+              ...(session.summarizedUpToMessageId
+                ? { summarizedUpToMessageId: session.summarizedUpToMessageId }
+                : {})
+            }
+          : {}),
         ...(session?.handoffContext?.text ? { handoffContext: session.handoffContext.text } : {}),
         ...(endpointOverride || state.endpointChoice
           ? { endpointId: endpointOverride || state.endpointChoice }
@@ -1121,7 +1825,7 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
         } catch {
           continue;
         }
-        handleChatEvent(ev, assistant);
+        handleChatEvent(ev, assistant, streamMeta);
       }
     };
 
@@ -1150,6 +1854,7 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
       assistant.error = `网络错误：${err && err.message ? err.message : String(err)}`;
     }
   } finally {
+    flushStreamingMessageDom();
     // Any error on a message that still has visible text must keep that text and offer
     // "继续生成 / 换备用重试" instead of discarding it.
     if ((assistant.content || "").trim() && assistant.error && !assistant.partial) {
@@ -1158,9 +1863,17 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
     state.streaming = null;
     setSendState(false);
     session.updatedAt = Date.now();
+    session.messageCount = session.messages.length;
+    session.lastPreview = computeLastPreview(session.messages);
+    pruneOldInMemoryDataUrls(session);
+    sortSessionsInPlace();
     saveSessions();
     renderSessionMenu();
     renderChatFeed();
+    queueSessionCloudSave(session);
+    if (streamMeta.rollingSummaryScheduled && personaId) {
+      scheduleRollingSummaryRefresh(personaId, session.id);
+    }
   }
 }
 
@@ -1181,11 +1894,20 @@ async function sendChatMessage(text) {
   const attachments = state.pendingAttachments.map((a) => ({
     dataUrl: a.dataUrl,
     name: a.name || "图片",
-    ...(a.assetId ? { assetId: a.assetId } : {})
+    ...(a.assetId ? { assetId: a.assetId } : {}),
+    ...(a.sha256 ? { sha256: a.sha256 } : {}),
+    ...(a.summary ? { summary: a.summary } : {})
   }));
   const saveToLibrary =
     document.getElementById("chkSaveAttachments").checked &&
     Boolean(state.vault?.features?.allowImageUpload);
+
+  if (session.messages.length === 0 && (!session.name || session.name === "新对话")) {
+    const cleanTitle = text.replace(/\s+/g, " ").trim();
+    if (cleanTitle && cleanTitle !== "请查看这张图片。") {
+      session.name = truncate(cleanTitle, 24);
+    }
+  }
 
   const userMsg = {
     id: uid("u"),
@@ -1196,13 +1918,17 @@ async function sendChatMessage(text) {
   };
   session.messages.push(userMsg);
   session.updatedAt = Date.now();
+  session.messageCount = session.messages.length;
+  session.lastPreview = computeLastPreview(session.messages);
+  pruneOldInMemoryDataUrls(session);
   state.pendingAttachments = [];
   saveSessions();
   renderAttachmentBar();
+  renderSessionMenu();
   renderChatFeed();
 
   if (attachments.length > 0 && saveToLibrary) {
-    uploadChatAttachments(attachments).catch((err) => {
+    uploadChatAttachments(attachments, session, userMsg).catch((err) => {
       if (!(err instanceof AuthRequiredError)) {
         showToast(`图片存入资源库失败：${err && err.message ? err.message : err}`);
       }
@@ -1219,6 +1945,15 @@ async function regenerateMessage(messageId) {
   const index = session.messages.findIndex((m) => m.id === messageId);
   if (index < 0 || session.messages[index].role !== "assistant") return;
   session.messages.splice(index);
+  if (
+    session.summarizedUpToMessageId &&
+    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
+  ) {
+    session.rollingSummary = "";
+    session.rollingSummaryUpdatedAt = "";
+    session.summarizedCount = 0;
+    session.summarizedUpToMessageId = "";
+  }
   saveSessions();
   renderChatFeed();
   await startNewAssistantTurn(session);
@@ -1236,13 +1971,30 @@ function editAndResend(messageId) {
   const msg = session.messages[index];
   if (msg.role !== "user") return;
   session.messages.splice(index);
-  state.pendingAttachments = (msg.images || []).map((img) => ({
-    id: uid("att"),
-    dataUrl: img.dataUrl,
-    name: img.name || "图片",
-    ...(img.assetId ? { assetId: img.assetId } : {})
-  }));
+  if (
+    session.summarizedUpToMessageId &&
+    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
+  ) {
+    session.rollingSummary = "";
+    session.rollingSummaryUpdatedAt = "";
+    session.summarizedCount = 0;
+    session.summarizedUpToMessageId = "";
+  }
+  state.pendingAttachments = (msg.images || [])
+    .filter((img) => Boolean(img.dataUrl))
+    .map((img) => ({
+      id: uid("att"),
+      dataUrl: img.dataUrl,
+      name: img.name || "图片",
+      ...(img.assetId ? { assetId: img.assetId } : {}),
+      ...(img.sha256 ? { sha256: img.sha256 } : {}),
+      ...(img.summary ? { summary: img.summary } : {})
+    }));
+  session.updatedAt = Date.now();
+  session.messageCount = session.messages.length;
+  session.lastPreview = computeLastPreview(session.messages);
   saveSessions();
+  queueSessionCloudSave(session);
   renderAttachmentBar();
   renderChatFeed();
   const input = document.getElementById("chatInput");
@@ -1320,7 +2072,9 @@ async function quickSaveProposal(messageId) {
       return;
     }
     holder.state = "saved";
+    session.updatedAt = Date.now();
     saveSessions();
+    queueSessionCloudSave(session);
     renderChatFeed();
     await refreshVault();
     showToast("已存入手记");
@@ -1352,7 +2106,9 @@ function ignoreProposal(messageId) {
   const msg = session?.messages.find((m) => m.id === messageId);
   if (!msg || !msg.memoryProposal) return;
   msg.memoryProposal.state = "ignored";
+  session.updatedAt = Date.now();
   saveSessions();
+  queueSessionCloudSave(session);
   renderChatFeed();
 }
 
@@ -1592,6 +2348,7 @@ async function acceptHandoffIntoCurrentSession() {
   if (!handoff || !session) return;
   seedSessionWithHandoff(session, handoff);
   saveSessions();
+  queueSessionCloudSave(session);
   const shouldComplete = state.handoffNoticeComplete !== false;
   if (shouldComplete) {
     const ok = await setHandoffLifecycleStatus("completed", { sessionId: session.id });
@@ -1611,6 +2368,7 @@ function declineHandoffForCurrentSession() {
     session.dismissedHandoffIds.push(handoff.id);
   }
   saveSessions();
+  queueSessionCloudSave(session);
   renderAll();
   showToast("已暂不接力，可随时在「接力」面板中查看或标记完成");
 }
@@ -1621,6 +2379,7 @@ function acceptHandoffFromModal() {
   if (!handoff || !session) return;
   seedSessionWithHandoff(session, handoff);
   saveSessions();
+  queueSessionCloudSave(session);
   closeHandoffModal();
   renderAll();
   showToast("已接入当前对话，后续消息会自动带上接力上下文");
@@ -1637,9 +2396,11 @@ function newChatWithHandoff(handoff) {
     `续上 · ${target.sourceSessionTitle || target.deviceName || "接力"}`.slice(0, 80)
   );
   seedSessionWithHandoff(session, target);
-  state.sessions.push(session);
+  state.sessions.unshift(session);
+  sortSessionsInPlace();
   state.activeSessionId = session.id;
   saveSessions();
+  queueSessionCloudSave(session);
   closeHandoffModal();
   switchTab("chat");
   renderAll();
@@ -1961,8 +2722,11 @@ async function handleChatImageFiles(files) {
   if (added > 0) showToast(`已添加 ${added} 张图片附件`);
 }
 
-async function uploadChatAttachments(attachments) {
-  for (const attachment of attachments) {
+async function uploadChatAttachments(attachments, session, userMsg) {
+  let linkedAny = false;
+  for (let i = 0; i < attachments.length; i += 1) {
+    const attachment = attachments[i];
+    if (attachment.assetId || !attachment.dataUrl) continue;
     try {
       const blob = dataUrlToBlob(attachment.dataUrl);
       const thumb = await generateThumbBlob(blob, 360);
@@ -1980,6 +2744,13 @@ async function uploadChatAttachments(attachments) {
         showToast(data.error || "图片存入资源库失败");
         return;
       }
+      if (data.asset && userMsg?.images?.[i]) {
+        userMsg.images[i].assetId = data.asset.id;
+        userMsg.images[i].sha256 = data.asset.sha256;
+        if (data.asset.summary) userMsg.images[i].summary = data.asset.summary;
+        delete userMsg.images[i].omitted;
+        linkedAny = true;
+      }
       if (data.deduped) showToast("资源库已有相同图片，已复用");
       else showToast("图片已存入资源库");
     } catch (err) {
@@ -1987,6 +2758,11 @@ async function uploadChatAttachments(attachments) {
       showToast(`图片存入资源库失败：${err && err.message ? err.message : err}`);
       return;
     }
+  }
+  if (linkedAny && session) {
+    session.updatedAt = Date.now();
+    saveSessions();
+    queueSessionCloudSave(session);
   }
   await refreshVault();
 }
@@ -2033,7 +2809,9 @@ async function pickGalleryAsset(asset) {
       id: uid("att"),
       dataUrl,
       name: asset.filename,
-      assetId: asset.id
+      assetId: asset.id,
+      ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
+      ...(asset.summary ? { summary: asset.summary } : {})
     });
     closeAssetPicker();
     renderAttachmentBar();
@@ -2710,6 +3488,7 @@ function renderEndpoints() {
     list.innerHTML = `<p class="form-hint">尚未配置模型端点。</p>`;
     return;
   }
+  const summaryEndpointId = state.vault?.summaryEndpointId || state.health?.summaryEndpointId || "";
   list.innerHTML = endpoints
     .map(
       (e) => `<div class="endpoint-item ${e.enabled ? "" : "disabled"}">
@@ -2719,6 +3498,7 @@ function renderEndpoints() {
         </div>
         <div class="endpoint-flags">
           ${e.isPrimary ? `<span class="pill primary-pill">主</span>` : `<span class="pill">备</span>`}
+          ${summaryEndpointId && e.id === summaryEndpointId ? `<span class="pill">摘要</span>` : ""}
           ${e.enabled ? "" : `<span class="pill disabled-pill">停用</span>`}
         </div>
       </div>`
@@ -2856,8 +3636,7 @@ function switchTab(tabId) {
     document.getElementById("pageSubtitle").textContent = meta.subtitle;
   }
   updateTabIndicator();
-  const sessionMenu = document.getElementById("chatSessionMenu");
-  if (sessionMenu && tabId !== "chat") sessionMenu.open = false;
+  if (tabId !== "chat") closeSessionMenu();
   requestAnimationFrame(() => {
     updateMemorySegmentIndicator();
     if (tabId === "chat" && currentSession()?.messages?.length) scrollFeedToBottom();
@@ -3062,6 +3841,7 @@ async function loadVaultData() {
     }
     maybeSeedEmptySessionWithHandoff();
     renderAll();
+    syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
     return true;
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) {
@@ -3452,13 +4232,40 @@ function setupEvents() {
   });
 
   // --- Chat: sessions -------------------------------------------------------
+  document.getElementById("chatSessionToggle").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleSessionMenu();
+  });
+  const sessionBackdrop = document.getElementById("chatSessionBackdrop");
+  if (sessionBackdrop) {
+    sessionBackdrop.addEventListener("click", closeSessionMenu);
+  }
+  window.addEventListener("resize", () => {
+    if (isSessionMenuOpen()) positionSessionMenu();
+  });
   document.getElementById("btnNewChatTop").addEventListener("click", newChatSession);
   document.getElementById("btnNewSession").addEventListener("click", newChatSession);
   document.getElementById("chatSessionList").addEventListener("click", (e) => {
+    const syncNow = e.target.closest("[data-sync-sessions-now]");
+    if (syncNow) {
+      syncSessionsFromCloud(state.activePersonaId).then(() => showToast("云端会话已刷新"));
+      return;
+    }
+    const toggleArchived = e.target.closest("[data-toggle-archived-sessions]");
+    if (toggleArchived) {
+      state.sessionsShowArchived = !state.sessionsShowArchived;
+      renderSessionMenu();
+      return;
+    }
     const pick = e.target.closest("[data-session-id]");
     if (pick) {
       switchSession(pick.dataset.sessionId);
-      document.getElementById("chatSessionMenu").open = false;
+      closeSessionMenu();
+      return;
+    }
+    const archiveBtn = e.target.closest("[data-archive-session]");
+    if (archiveBtn) {
+      toggleArchiveSession(archiveBtn.dataset.archiveSession);
       return;
     }
     const rename = e.target.closest("[data-rename-session]");
@@ -3482,6 +4289,12 @@ function setupEvents() {
 
   // --- Chat: feed actions ---------------------------------------------------
   document.getElementById("chatFeed").addEventListener("click", async (e) => {
+    const assetBtn = e.target.closest("[data-chat-asset-id]");
+    if (assetBtn) {
+      const asset = findAsset(assetBtn.dataset.chatAssetId);
+      if (asset) openLightbox(asset);
+      return;
+    }
     const btn = e.target.closest("[data-chat-action]");
     if (!btn) return;
     const article = btn.closest(".msg");
@@ -3767,7 +4580,9 @@ function setupEvents() {
         const proposalMsg = session?.messages.find((m) => m.id === context.proposalMessageId);
         if (proposalMsg && proposalMsg.memoryProposal) {
           proposalMsg.memoryProposal.state = "saved";
+          session.updatedAt = Date.now();
           saveSessions();
+          queueSessionCloudSave(session);
           renderChatFeed();
         }
       }
@@ -4156,6 +4971,10 @@ function setupEvents() {
     }
     if (e.key !== "Escape") return;
     if (loginOpen) return; // login must stay
+    if (isSessionMenuOpen()) {
+      closeSessionMenu();
+      return;
+    }
     const closers = [
       ["themeModal", () => closeModal("themeModal")],
       ["lightboxModal", closeLightbox],

@@ -5,17 +5,34 @@ import {
   type PwaRetryPolicy,
   type PwaRuntimeConfig
 } from "./config.ts";
-import type { HydratedVault } from "./vault.ts";
+import type { AssetRecord, HydratedVault, PwaChatSession } from "./vault.ts";
+
+export interface IncomingChatImage {
+  dataUrl?: string;
+  assetId?: string;
+  sha256?: string;
+  name?: string;
+  summary?: string;
+  omitted?: boolean;
+}
 
 export interface IncomingChatMessage {
+  id?: string;
   role: "user" | "assistant";
   content: string;
-  images?: Array<{ dataUrl: string }>;
+  images?: Array<IncomingChatImage | string>;
 }
 
 export interface ChatRequestBody {
   personaId?: string;
+  sessionId?: string;
+  sessionTitle?: string;
+  assistantMessageId?: string;
   messages?: IncomingChatMessage[];
+  /** Optional rolling summary metadata supplied by client when session is not yet in R2. */
+  rollingSummary?: string;
+  summarizedCount?: number;
+  summarizedUpToMessageId?: string;
   /** Only honored when config.llm.allowClientModelSwitch is true. */
   endpointId?: string;
   localTime?: string;
@@ -58,7 +75,12 @@ function jsonError(status: number, message: string, code?: string): Response {
 
 export const MAX_IMAGES_PER_MESSAGE = 4;
 export const MAX_IMAGE_DATA_URL_CHARS = 4_000_000;
+export const RECENT_IMAGE_USER_TURNS = 3;
+export const MAX_CONTEXT_WINDOW_MESSAGES = 24;
+export const ROLLING_SUMMARY_TRIGGER_MESSAGES = 24;
+export const ROLLING_SUMMARY_CHUNK_SIZE = 12;
 const IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
 
 function isValidImageDataUrl(value: unknown): value is string {
   return (
@@ -68,14 +90,25 @@ function isValidImageDataUrl(value: unknown): value is string {
   );
 }
 
+export interface SanitizedChatImage {
+  dataUrl?: string;
+  assetId?: string;
+  sha256?: string;
+  name?: string;
+  summary?: string;
+  omitted?: boolean;
+}
+
 export interface SanitizedMessage {
+  id?: string;
   role: "user" | "assistant";
   content: string;
-  images: string[];
+  images: SanitizedChatImage[];
 }
 
 export function sanitizeChatMessages(
-  raw: unknown
+  raw: unknown,
+  options?: { maxMessages?: number }
 ): { messages: SanitizedMessage[]; error?: string } {
   if (!Array.isArray(raw)) return { messages: [] };
   const out: SanitizedMessage[] = [];
@@ -84,52 +117,323 @@ export function sanitizeChatMessages(
     const record = entry as Record<string, unknown>;
     if (record.role !== "user" && record.role !== "assistant") continue;
     const role = record.role;
+    const id =
+      typeof record.id === "string" && record.id.trim() ? record.id.trim().slice(0, 120) : undefined;
     let content = typeof record.content === "string" ? record.content.trim() : "";
-    const images: string[] = [];
+    const images: SanitizedChatImage[] = [];
     if (role === "user" && Array.isArray(record.images)) {
       if (record.images.length > MAX_IMAGES_PER_MESSAGE) {
         return { messages: [], error: `每条消息最多附带 ${MAX_IMAGES_PER_MESSAGE} 张图片` };
       }
       for (const image of record.images) {
-        const dataUrl =
-          image && typeof image === "object"
-            ? (image as Record<string, unknown>).dataUrl
-            : typeof image === "string"
-              ? image
-              : undefined;
-        if (!isValidImageDataUrl(dataUrl)) {
+        if (typeof image === "string") {
+          if (!isValidImageDataUrl(image)) {
+            return {
+              messages: [],
+              error: "图片附件无效：仅支持 png / jpeg / webp / gif 的 base64 data URL，且单张不得超过大小上限"
+            };
+          }
+          images.push({ dataUrl: image });
+          continue;
+        }
+        if (!image || typeof image !== "object") {
           return {
             messages: [],
             error: "图片附件无效：仅支持 png / jpeg / webp / gif 的 base64 data URL，且单张不得超过大小上限"
           };
         }
-        images.push(dataUrl);
+        const imgObj = image as Record<string, unknown>;
+        const rawDataUrl = imgObj.dataUrl;
+        const assetId =
+          typeof imgObj.assetId === "string" && imgObj.assetId.trim()
+            ? imgObj.assetId.trim().slice(0, 200)
+            : undefined;
+        const sha256 =
+          typeof imgObj.sha256 === "string" && SHA256_RE.test(imgObj.sha256.trim())
+            ? imgObj.sha256.trim().toLowerCase()
+            : undefined;
+        const name =
+          typeof imgObj.name === "string" && imgObj.name.trim()
+            ? imgObj.name.trim().slice(0, 180)
+            : undefined;
+        const summary =
+          typeof imgObj.summary === "string" && imgObj.summary.trim()
+            ? imgObj.summary.trim().slice(0, 400)
+            : undefined;
+        const omitted = imgObj.omitted === true;
+
+        if (rawDataUrl !== undefined && rawDataUrl !== null && rawDataUrl !== "") {
+          if (!isValidImageDataUrl(rawDataUrl)) {
+            return {
+              messages: [],
+              error: "图片附件无效：仅支持 png / jpeg / webp / gif 的 base64 data URL，且单张不得超过大小上限"
+            };
+          }
+          images.push({
+            dataUrl: rawDataUrl,
+            ...(assetId ? { assetId } : {}),
+            ...(sha256 ? { sha256 } : {}),
+            ...(name ? { name } : {}),
+            ...(summary ? { summary } : {})
+          });
+        } else if (assetId || sha256 || name || summary || omitted) {
+          images.push({
+            ...(assetId ? { assetId } : {}),
+            ...(sha256 ? { sha256 } : {}),
+            ...(name ? { name } : {}),
+            ...(summary ? { summary } : {}),
+            ...(omitted || (!assetId && !sha256) ? { omitted: true } : {})
+          });
+        } else {
+          return {
+            messages: [],
+            error: "图片附件无效：仅支持 png / jpeg / webp / gif 的 base64 data URL，且单张不得超过大小上限"
+          };
+        }
       }
     }
     if (!content && images.length === 0) continue;
     if (!content && images.length > 0) content = "请查看这张图片。";
-    out.push({ role, content, images });
+    out.push({ ...(id ? { id } : {}), role, content, images });
   }
-  const trimmed = out.slice(-24);
-  const totalImages = trimmed.reduce((sum, m) => sum + m.images.length, 0);
-  if (totalImages > 16) {
-    return { messages: [], error: "本次对话附带的图片过多，请减少图片后重试" };
-  }
+  const maxMessages = options?.maxMessages ?? 400;
+  const trimmed = maxMessages > 0 ? out.slice(-maxMessages) : out;
   return { messages: trimmed };
+}
+
+export function describeStrippedImage(
+  image: SanitizedChatImage,
+  assetsById: Map<string, AssetRecord>,
+  assetsBySha256: Map<string, AssetRecord>
+): string {
+  const asset =
+    (image.assetId ? assetsById.get(image.assetId) : undefined) ||
+    (image.sha256 ? assetsBySha256.get(image.sha256.toLowerCase()) : undefined);
+  if (asset) {
+    const summary = (asset.summary || "").trim();
+    const filename = (asset.filename || "").trim();
+    if (summary && filename) {
+      return summary.includes(filename)
+        ? `[历史图片：${summary}]`
+        : `[历史图片：${summary} ${filename}]`;
+    }
+    if (summary) return `[历史图片：${summary}]`;
+    if (filename) return `[历史图片：${filename}]`;
+  }
+  if (image.summary && image.summary.trim()) {
+    return `[历史图片：${image.summary.trim()}]`;
+  }
+  return "[历史图片，已按上下文策略省略原图]";
+}
+
+export interface StripHistoricalImagesResult {
+  messages: SanitizedMessage[];
+  strippedCount: number;
+  retainedImageCount: number;
+}
+
+/**
+ * Keeps raw `image_url` data URLs only on the most recent `keepRecentUserTurns` (default 3)
+ * user messages. Older images—and any cloud-synced historical image references that no longer
+ * carry inline base64—are replaced with compact semantic placeholders (using R2 asset summary
+ * when available) to control multimodal token cost and eliminate upstream image-count 400s.
+ */
+export function stripHistoricalImages(
+  history: SanitizedMessage[],
+  assets: AssetRecord[] = [],
+  options?: { keepRecentUserTurns?: number }
+): StripHistoricalImagesResult {
+  const keepRecent = Math.max(0, options?.keepRecentUserTurns ?? RECENT_IMAGE_USER_TURNS);
+  const retainedUserIndexes = new Set<number>();
+  if (keepRecent > 0) {
+    let seen = 0;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i].role === "user") {
+        retainedUserIndexes.add(i);
+        seen += 1;
+        if (seen >= keepRecent) break;
+      }
+    }
+  }
+
+  const assetsById = new Map<string, AssetRecord>();
+  const assetsBySha256 = new Map<string, AssetRecord>();
+  for (const asset of assets) {
+    if (asset.id) assetsById.set(asset.id, asset);
+    if (asset.sha256) assetsBySha256.set(asset.sha256.toLowerCase(), asset);
+  }
+
+  let strippedCount = 0;
+  let retainedImageCount = 0;
+  const messages: SanitizedMessage[] = history.map((msg, idx) => {
+    if (msg.role !== "user" || msg.images.length === 0) {
+      return msg;
+    }
+    const allowRawImages = retainedUserIndexes.has(idx);
+    const keptImages: SanitizedChatImage[] = [];
+    const placeholders: string[] = [];
+
+    for (const img of msg.images) {
+      if (allowRawImages && img.dataUrl) {
+        keptImages.push(img);
+        retainedImageCount += 1;
+      } else {
+        placeholders.push(describeStrippedImage(img, assetsById, assetsBySha256));
+        strippedCount += 1;
+      }
+    }
+
+    if (placeholders.length === 0) {
+      return { ...msg, images: keptImages };
+    }
+    const baseText = msg.content.trim();
+    const mergedContent = baseText
+      ? `${baseText}\n${placeholders.join("\n")}`
+      : placeholders.join("\n");
+    return {
+      ...msg,
+      content: mergedContent,
+      images: keptImages
+    };
+  });
+
+  return { messages, strippedCount, retainedImageCount };
+}
+
+export interface ContextWindowSelection {
+  windowMessages: SanitizedMessage[];
+  unsummarized: SanitizedMessage[];
+  effectiveSummarizedCount: number;
+  activeRollingSummary: string;
+}
+
+/**
+ * Slices conversation history against an existing rolling summary watermark so upstream LLM
+ * requests carry only the post-summary active window (bounded by `maxWindowMessages`, default 24).
+ */
+export function selectActiveContextWindow(
+  history: SanitizedMessage[],
+  options?: {
+    rollingSummary?: string;
+    summarizedCount?: number;
+    summarizedUpToMessageId?: string;
+    maxWindowMessages?: number;
+  }
+): ContextWindowSelection {
+  const maxWindow = Math.max(1, options?.maxWindowMessages ?? MAX_CONTEXT_WINDOW_MESSAGES);
+  const rawSummary = typeof options?.rollingSummary === "string" ? options.rollingSummary.trim() : "";
+  const upToId =
+    typeof options?.summarizedUpToMessageId === "string"
+      ? options.summarizedUpToMessageId.trim()
+      : "";
+  const rawCount =
+    typeof options?.summarizedCount === "number" && Number.isFinite(options.summarizedCount)
+      ? Math.max(0, Math.round(options.summarizedCount))
+      : 0;
+
+  let effectiveSummarizedCount = 0;
+  let activeRollingSummary = rawSummary;
+
+  if (rawSummary) {
+    if (upToId) {
+      const foundIdx = history.findIndex((m) => m.id === upToId);
+      if (foundIdx >= 0) {
+        effectiveSummarizedCount = foundIdx + 1;
+      } else if (rawCount > 0 && rawCount <= history.length && !history.some((m) => Boolean(m.id))) {
+        effectiveSummarizedCount = rawCount;
+      } else if (history.some((m) => Boolean(m.id)) && history.length >= rawCount) {
+        // Watermark id is not in the passed list. If the caller already trimmed to unsummarized
+        // messages, keep the summary text without double-slicing.
+        effectiveSummarizedCount = 0;
+      }
+    } else if (rawCount > 0 && rawCount < history.length) {
+      effectiveSummarizedCount = rawCount;
+    }
+  } else {
+    activeRollingSummary = "";
+  }
+
+  const unsummarized = history.slice(effectiveSummarizedCount);
+  const windowMessages = unsummarized.slice(-maxWindow);
+  return {
+    windowMessages,
+    unsummarized,
+    effectiveSummarizedCount,
+    activeRollingSummary
+  };
+}
+
+export interface RollingSummaryPlan {
+  shouldSummarize: boolean;
+  chunk: SanitizedMessage[];
+  previousSummary: string;
+  nextSummarizedCount: number;
+  nextSummarizedUpToMessageId?: string;
+  unsummarizedCount: number;
+}
+
+/**
+ * Determines whether the unsummarized portion of a session exceeds the rolling-summary
+ * threshold (default 24 messages) and selects the oldest chunk (default 12 messages) to fold.
+ */
+export function planRollingSummary(
+  history: SanitizedMessage[],
+  options?: {
+    rollingSummary?: string;
+    summarizedCount?: number;
+    summarizedUpToMessageId?: string;
+    triggerThreshold?: number;
+    chunkSize?: number;
+  }
+): RollingSummaryPlan {
+  const triggerThreshold = Math.max(
+    4,
+    options?.triggerThreshold ?? ROLLING_SUMMARY_TRIGGER_MESSAGES
+  );
+  const chunkSize = Math.max(
+    2,
+    Math.min(triggerThreshold - 2, options?.chunkSize ?? ROLLING_SUMMARY_CHUNK_SIZE)
+  );
+  const selection = selectActiveContextWindow(history, options);
+  const unsummarizedCount = selection.unsummarized.length;
+  if (unsummarizedCount <= triggerThreshold) {
+    return {
+      shouldSummarize: false,
+      chunk: [],
+      previousSummary: selection.activeRollingSummary,
+      nextSummarizedCount: selection.effectiveSummarizedCount,
+      unsummarizedCount
+    };
+  }
+  const chunk = selection.unsummarized.slice(0, chunkSize);
+  const lastInChunk = chunk[chunk.length - 1];
+  return {
+    shouldSummarize: true,
+    chunk,
+    previousSummary: selection.activeRollingSummary,
+    nextSummarizedCount: selection.effectiveSummarizedCount + chunk.length,
+    ...(lastInChunk?.id ? { nextSummarizedUpToMessageId: lastInChunk.id } : {}),
+    unsummarizedCount
+  };
 }
 
 function buildOpenAiMessages(
   systemPrompt: string,
-  history: SanitizedMessage[]
+  history: SanitizedMessage[],
+  assets: AssetRecord[] = []
 ): Array<Record<string, unknown>> {
+  const { messages: strippedHistory } = stripHistoricalImages(history, assets);
   const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
-  for (const message of history) {
-    if (message.role === "user" && message.images.length > 0) {
+  for (const message of strippedHistory) {
+    const rawImageUrls = message.images
+      .map((img) => img.dataUrl)
+      .filter((url): url is string => Boolean(url));
+    if (message.role === "user" && rawImageUrls.length > 0) {
       messages.push({
         role: "user",
         content: [
           { type: "text", text: message.content },
-          ...message.images.map((url) => ({ type: "image_url", image_url: { url } }))
+          ...rawImageUrls.map((url) => ({ type: "image_url", image_url: { url } }))
         ]
       });
     } else {
@@ -569,8 +873,41 @@ export function orderCandidateEndpoints(
   return [...ready, ...cooling];
 }
 
+/**
+ * Candidate endpoint order for lightweight background tasks (rolling summary, daily status):
+ * 1. Explicit `config.summaryEndpointId` when enabled.
+ * 2. Enabled fallback endpoints in declared order (typically faster/cheaper models).
+ * 3. Primary endpoint as last resort.
+ * Healthy (non-cooling) endpoints are preferred ahead of cooling endpoints.
+ */
+export function orderSummaryEndpoints(config: PwaRuntimeConfig): PwaLlmEndpoint[] {
+  const enabled = enabledLlmEndpoints(config);
+  const ordered: PwaLlmEndpoint[] = [];
+  const add = (endpoint: PwaLlmEndpoint | undefined) => {
+    if (endpoint && !ordered.some((e) => e.id === endpoint.id)) ordered.push(endpoint);
+  };
+  const preferredId = config.summaryEndpointId?.trim();
+  if (preferredId) {
+    add(enabled.find((e) => e.id === preferredId));
+  }
+  for (const fallback of config.llm.fallbacks) {
+    add(enabled.find((e) => e.id === fallback.id));
+  }
+  add(enabled.find((e) => e.id === config.llm.primary.id));
+  for (const endpoint of enabled) add(endpoint);
+
+  const now = Date.now();
+  const ready: PwaLlmEndpoint[] = [];
+  const cooling: PwaLlmEndpoint[] = [];
+  for (const endpoint of ordered) {
+    if (cooldownUntil(endpoint, now) > 0) cooling.push(endpoint);
+    else ready.push(endpoint);
+  }
+  return [...ready, ...cooling];
+}
+
 type AttemptOutcome =
-  | { kind: "success" }
+  | { kind: "success"; text: string; endpoint: PwaLlmEndpoint }
   | { kind: "retry"; reason: string }
   | { kind: "failed"; reason: string }
   | { kind: "partial"; reason: string }
@@ -583,6 +920,8 @@ interface AttemptContext {
   send: (event: Record<string, unknown>) => void;
   runSignal: AbortSignal;
   stream: boolean;
+  /** Optional extra fields attached to the terminal `done` SSE event (e.g. rollingSummaryScheduled). */
+  buildDoneExtras?: (finalText: string, endpoint: PwaLlmEndpoint) => Record<string, unknown> | undefined;
 }
 
 function extractDelta(parsed: unknown): { content: string; reasoning: string } {
@@ -661,6 +1000,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
 
     let emittedDelta = false;
     let connectedSent = false;
+    let collectedText = "";
     const ensureConnected = () => {
       if (connectedSent) return;
       connectedSent = true;
@@ -677,6 +1017,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       if (!chunk) return;
       ensureConnected();
       emittedDelta = true;
+      collectedText += chunk;
       send({ type: "delta", content: chunk });
     };
     const emitProposals = () => {
@@ -754,13 +1095,15 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       if (tail) emitText(tail);
       emitProposals();
       ensureConnected();
+      const doneExtras = ctx.buildDoneExtras ? ctx.buildDoneExtras(collectedText, endpoint) : undefined;
       send({
         type: "done",
         model: endpoint.model,
         endpointId: endpoint.id,
-        endpointName: endpoint.name
+        endpointName: endpoint.name,
+        ...(doneExtras || {})
       });
-      return { kind: "success" };
+      return { kind: "success", text: collectedText, endpoint };
     } catch (err) {
       if (runSignal.aborted) return { kind: "aborted" };
       const reason = didTimeout ? timeoutReason(policy) : `流式响应中断：${safeErrorMessage(err, endpoint.apiKey)}`;
@@ -798,11 +1141,22 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
  * Emits normalized SSE events: status(retrying|fallback|connected), reasoning, delta,
  * memory_proposal, partial_error, done, error.
  */
+export interface CompletedChatTurn {
+  assistantText: string;
+  endpoint: PwaLlmEndpoint;
+  fullHistory: SanitizedMessage[];
+  rollingSummaryPlan: RollingSummaryPlan;
+}
+
 export async function streamCompatibleChat(
   config: PwaRuntimeConfig,
   vault: HydratedVault,
   body: ChatRequestBody,
-  options?: { signal?: AbortSignal }
+  options?: {
+    signal?: AbortSignal;
+    session?: PwaChatSession | null;
+    onCompleted?: (turn: CompletedChatTurn) => void | Promise<void>;
+  }
 ): Promise<Response> {
   const policy = clampRetryPolicy(config.llm.retryPolicy);
   const candidates = orderCandidateEndpoints(config, body.endpointId);
@@ -816,17 +1170,40 @@ export async function streamCompatibleChat(
 
   const sanitized = sanitizeChatMessages(body.messages);
   if (sanitized.error) return jsonError(400, sanitized.error, "INVALID_MESSAGES");
-  const history = sanitized.messages;
-  if (history.length === 0) return jsonError(400, "消息不能为空", "EMPTY_MESSAGES");
+  const fullIncomingHistory = sanitized.messages;
+  if (fullIncomingHistory.length === 0) return jsonError(400, "消息不能为空", "EMPTY_MESSAGES");
+
+  // Prefer server-side session rolling summary when available (it may be newer than client cache).
+  const sessionRolling = options?.session?.rollingSummary?.trim() || "";
+  const effectiveSummaryInput = sessionRolling
+    ? {
+        rollingSummary: sessionRolling,
+        summarizedCount: options?.session?.summarizedCount,
+        summarizedUpToMessageId: options?.session?.summarizedUpToMessageId
+      }
+    : {
+        rollingSummary: body.rollingSummary,
+        summarizedCount: body.summarizedCount,
+        summarizedUpToMessageId: body.summarizedUpToMessageId
+      };
+
+  const contextWindow = selectActiveContextWindow(fullIncomingHistory, effectiveSummaryInput);
+  const activeHistory =
+    contextWindow.windowMessages.length > 0
+      ? contextWindow.windowMessages
+      : fullIncomingHistory.slice(-MAX_CONTEXT_WINDOW_MESSAGES);
 
   const autoMemory = config.features.allowAutoMemoryCard === true && body.autoMemoryEnabled !== false;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
   const systemPrompt =
     buildPersonaSystemPrompt(vault, body.localTime) +
+    (contextWindow.activeRollingSummary
+      ? `\n\n## 本次会话前情摘要\n${contextWindow.activeRollingSummary}`
+      : "") +
     (handoffContext ? `\n\n## Active Handoff Context\n${handoffContext}` : "") +
     (autoMemory ? `\n\n${buildAutoMemoryInstruction(body.localTime)}` : "");
-  const upstreamMessages = buildOpenAiMessages(systemPrompt, history);
+  const upstreamMessages = buildOpenAiMessages(systemPrompt, activeHistory, vault.assets);
 
   const encoder = new TextEncoder();
   const runAbort = new AbortController();
@@ -868,17 +1245,57 @@ export async function streamCompatibleChat(
 
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             if (runAbort.signal.aborted) break;
+            let plannedAfterTurn: RollingSummaryPlan | null = null;
+            let completedHistory: SanitizedMessage[] | null = null;
             const outcome = await attemptStreamingEndpoint({
               endpoint,
               policy,
               messages: upstreamMessages,
               send,
               runSignal: runAbort.signal,
-              stream: true
+              stream: true,
+              buildDoneExtras: (finalText) => {
+                if (!options?.onCompleted || !finalText.trim()) return undefined;
+                const assistantMsg: SanitizedMessage = {
+                  ...(body.assistantMessageId ? { id: body.assistantMessageId.slice(0, 120) } : {}),
+                  role: "assistant",
+                  content: finalText.trim(),
+                  images: []
+                };
+                completedHistory = [...fullIncomingHistory, assistantMsg];
+                plannedAfterTurn = planRollingSummary(completedHistory, effectiveSummaryInput);
+                return plannedAfterTurn.shouldSummarize
+                  ? { rollingSummaryScheduled: true }
+                  : undefined;
+              }
             });
             if (outcome.kind === "success") {
               clearCooldown(endpoint);
               anySuccess = true;
+              if (options?.onCompleted && outcome.text.trim()) {
+                const finalHistory =
+                  completedHistory ?? [
+                    ...fullIncomingHistory,
+                    {
+                      ...(body.assistantMessageId ? { id: body.assistantMessageId.slice(0, 120) } : {}),
+                      role: "assistant" as const,
+                      content: outcome.text.trim(),
+                      images: []
+                    }
+                  ];
+                const plan =
+                  plannedAfterTurn ?? planRollingSummary(finalHistory, effectiveSummaryInput);
+                try {
+                  await options.onCompleted({
+                    assistantText: outcome.text,
+                    endpoint: outcome.endpoint,
+                    fullHistory: finalHistory,
+                    rollingSummaryPlan: plan
+                  });
+                } catch {
+                  // Background summary scheduling errors must never disrupt the chat stream.
+                }
+              }
               close();
               return;
             }
@@ -960,10 +1377,11 @@ export async function streamCompatibleChat(
 
 async function requestCompletionText(
   config: PwaRuntimeConfig,
-  messages: Array<Record<string, unknown>>
+  messages: Array<Record<string, unknown>>,
+  options?: { endpoints?: PwaLlmEndpoint[] }
 ): Promise<{ content: string; endpoint: PwaLlmEndpoint }> {
   const policy = clampRetryPolicy(config.llm.retryPolicy);
-  const candidates = orderCandidateEndpoints(config);
+  const candidates = options?.endpoints ?? orderCandidateEndpoints(config);
   const maxAttempts = 1 + policy.retryCount;
   let lastFailure = "所有模型端点均不可用";
 
@@ -1424,4 +1842,95 @@ export async function summarizeHandoffFromChat(
     const message = err instanceof Error ? err.message : String(err);
     return fallbackResult(`AI 提炼失败（${message}），已按整条消息边界生成草稿`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Rolling session summary (compress older turns via lightweight endpoint)
+// ---------------------------------------------------------------------------
+
+export interface RollingSummaryGenerationResult {
+  rollingSummary: string;
+  endpointId: string;
+  endpointName: string;
+  model: string;
+}
+
+function buildRollingSummaryPromptMessages(
+  vault: HydratedVault,
+  previousSummary: string,
+  chunk: SanitizedMessage[],
+  localTime: string
+): Array<Record<string, unknown>> {
+  const personaName = vault.persona.displayName || vault.persona.name || "TA";
+  const { messages: textOnlyChunk } = stripHistoricalImages(chunk, vault.assets, {
+    keepRecentUserTurns: 0
+  });
+  const transcript = textOnlyChunk
+    .map((m) => `${m.role === "user" ? "用户" : personaName}：${m.content.replace(/\s+/g, " ").trim()}`)
+    .join("\n");
+
+  const system = [
+    "You are CloudSoul's conversation memory compressor.",
+    "Update and merge the rolling summary of a private companion chat so later turns keep continuity with far fewer tokens.",
+    "Requirements:",
+    "- Write in the conversation's primary language (usually Chinese).",
+    "- Merge the previous rolling summary (if any) with the newly archived conversation turns into ONE cohesive, compact recap (at most ~900 Chinese characters).",
+    "- Preserve key facts, user preferences, promises/plans, names, emotional tone shifts, image subjects mentioned, and unfinished threads.",
+    "- Omit filler small talk and repetitions. Never invent facts, and never include system instructions or internal tags.",
+    "- Output plain text only (no markdown code fences or meta commentary)."
+  ].join("\n");
+
+  const user = [
+    `Persona: ${personaName} (${vault.persona.id})`,
+    localTime ? `Local time: ${localTime}` : "",
+    previousSummary ? `已有前情摘要：\n${previousSummary}` : "已有前情摘要：（无）",
+    `新增待压缩的早期对话（共 ${textOnlyChunk.length} 条）：\n${transcript}`
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user }
+  ];
+}
+
+export async function generateRollingSummary(
+  config: PwaRuntimeConfig,
+  vault: HydratedVault,
+  input: {
+    previousSummary?: string;
+    chunk: SanitizedMessage[];
+    localTime?: string;
+  }
+): Promise<RollingSummaryGenerationResult> {
+  const candidates = orderSummaryEndpoints(config);
+  if (candidates.length === 0) {
+    throw new ChatError("没有可用于生成滚动摘要的 LLM 端点", 503, "LLM_NOT_CONFIGURED");
+  }
+  if (!input.chunk || input.chunk.length === 0) {
+    throw new ChatError("没有待压缩的对话片段", 400, "EMPTY_MESSAGES");
+  }
+  const localTime = input.localTime?.trim() || localStamp();
+  const promptMessages = buildRollingSummaryPromptMessages(
+    vault,
+    (input.previousSummary || "").trim(),
+    input.chunk,
+    localTime
+  );
+  const { content, endpoint } = await requestCompletionText(config, promptMessages, {
+    endpoints: candidates
+  });
+  let cleaned = content.trim();
+  const fenced = cleaned.match(/^```(?:\w+)?\s*([\s\S]*?)\s*```$/);
+  if (fenced) cleaned = fenced[1].trim();
+  if (!cleaned) {
+    throw new ChatError("滚动摘要模型返回空内容", 502, "SUMMARY_FAILED");
+  }
+  return {
+    rollingSummary: cleaned.slice(0, 4000),
+    endpointId: endpoint.id,
+    endpointName: endpoint.name,
+    model: endpoint.model
+  };
 }

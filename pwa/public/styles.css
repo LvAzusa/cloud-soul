@@ -958,25 +958,12 @@ body.keyboard-open .app-shell::after {
   height: 14px;
 }
 
-.session-menu {
-  position: relative;
-  flex: 0 0 auto;
-}
-
-.session-menu > summary {
-  list-style: none;
+.session-summary {
+  max-width: 186px;
   cursor: pointer;
   color: var(--text);
   -webkit-user-select: none;
   user-select: none;
-}
-
-.session-menu > summary::-webkit-details-marker {
-  display: none;
-}
-
-.session-summary {
-  max-width: 186px;
 }
 
 .session-summary strong {
@@ -998,19 +985,31 @@ body.keyboard-open .app-shell::after {
   transition: transform 0.3s var(--ease-spring);
 }
 
-.session-menu[open] .caret {
+.session-summary[aria-expanded="true"] .caret {
   transform: rotate(180deg);
 }
 
+.session-summary[aria-expanded="true"] {
+  border-color: rgba(var(--accent-rgb), 0.36);
+  background: rgba(var(--accent-rgb), 0.14);
+}
+
+.session-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  background: transparent;
+}
+
 .session-menu-body {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 0;
-  z-index: 30;
+  position: fixed;
+  top: 108px;
+  left: 16px;
+  z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: min(330px, calc(100vw - 32px));
+  width: min(330px, calc(100vw - 24px));
   max-height: min(430px, 64dvh);
   padding: 10px;
   overflow-y: auto;
@@ -1020,12 +1019,86 @@ body.keyboard-open .app-shell::after {
   box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
   -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 4px)) saturate(170%);
   backdrop-filter: blur(calc(var(--glass-blur) + 4px)) saturate(170%);
+  transform-origin: top left;
+  animation: session-menu-pop 0.18s var(--ease-spring);
+}
+
+.session-menu-body[hidden],
+.session-menu-backdrop[hidden] {
+  display: none;
+}
+
+@keyframes session-menu-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .session-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.session-sync-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+}
+
+.session-sync-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.session-sync-text .icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.session-sync-text.is-error {
+  color: var(--danger);
+}
+
+.session-sync-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.session-text-btn {
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.3;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.session-text-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.session-item.is-archived {
+  opacity: 0.72;
 }
 
 .session-item {
@@ -1467,6 +1540,88 @@ body.keyboard-open .app-shell::after {
   max-height: 190px;
   border-radius: 12px;
   object-fit: cover;
+}
+
+.msg-attachment-btn {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 12px;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.msg-attachment-omitted {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  border: 1px dashed rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.1);
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: inherit;
+  opacity: 0.9;
+}
+
+.msg-attachment-omitted .icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+}
+
+.rolling-summary-card {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
+}
+
+.rolling-summary-card > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.rolling-summary-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.rolling-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rolling-summary-title .icon {
+  width: 13px;
+  height: 13px;
+  color: var(--accent-soft);
+}
+
+.rolling-summary-card[open] .fold-chevron {
+  transform: rotate(180deg);
+}
+
+.rolling-summary-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
 }
 
 .msg-actions {

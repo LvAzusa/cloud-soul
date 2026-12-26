@@ -484,6 +484,13 @@
           <span class="switch-track"></span>
           <span>允许手机端在已配置的模型间手动切换</span>
         </label>
+        <div class="pwa-divider"></div>
+        <label class="field">摘要 / 轻量任务端点（滚动摘要、每日状态等）
+          <select id="pwaSummaryEndpointId">
+            <option value="">自动选择（优先首个可用备用模型，否则主模型）</option>
+          </select>
+          <span class="muted" style="font-size:11px;font-weight:400">长对话超过 24 条消息时，后台异步用此端点压缩早期消息为前情摘要，降低上下文 Token 消耗</span>
+        </label>
       </div>
 
       <div class="card">
