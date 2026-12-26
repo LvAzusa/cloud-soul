@@ -456,6 +456,11 @@ test(
           }),
           JSON.stringify({
             type: "PLANNER_RESPONSE",
+            tool_calls: [{ name: "read_file", args: {} }],
+            content: "INTERMEDIATE_TOOL_NARRATION_SHOULD_BE_SKIPPED"
+          }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
             thinking: "internal thought",
             content: "好的，正在把默认来源升级为当前对话框最近 10 条对话 + 最近 5 条手记。"
           })
@@ -496,13 +501,15 @@ test(
         path: "/api/handoff/summarize",
         headers: jsonHeaders,
         body: JSON.stringify({
-          personaId: "luna"
+          personaId: "luna",
+          sourceSessionTitle: "OLD_STALE_BATCH1_TITLE"
         })
       });
       assert.equal(hoCurrent.status, 200, hoCurrent.body);
       const hoCurrentBody = JSON.parse(hoCurrent.body) as {
         source: string;
         summary: string;
+        suggestedTitle?: string;
         sourcesUsed?: {
           chatCount: number;
           journalCount: number;
@@ -511,6 +518,7 @@ test(
         };
       };
       assert.equal(hoCurrentBody.source, "fallback");
+      assert.equal(hoCurrentBody.suggestedTitle, undefined);
       assert.equal(hoCurrentBody.sourcesUsed?.chatCount, 2);
       assert.equal(hoCurrentBody.sourcesUsed?.journalCount, 2);
       assert.equal(hoCurrentBody.sourcesUsed?.conversationId, "conv-test-001");
@@ -518,6 +526,8 @@ test(
       assert.ok(hoCurrentBody.summary.includes("2026-12-26 18:20 · Token 精简优化"));
       assert.ok(!hoCurrentBody.summary.includes("CORE_SECRET_SHOULD_NOT_BE_COUNTED_AS_JOURNAL"));
       assert.ok(!hoCurrentBody.summary.includes("TOOL_NOISE_SHOULD_BE_SKIPPED"));
+      assert.ok(!hoCurrentBody.summary.includes("INTERMEDIATE_TOOL_NARRATION_SHOULD_BE_SKIPPED"));
+      assert.ok(!hoCurrentBody.summary.includes("OLD_STALE_BATCH1_TITLE"));
 
       const hoSummarize = await request(port, {
         method: "POST",

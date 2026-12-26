@@ -164,6 +164,8 @@ export function extractRecentTranscriptMessages(
           extracted.push({ role: "user", content: clean.slice(0, 1800) });
         }
       } else if (rec.type === "PLANNER_RESPONSE" && typeof rec.content === "string") {
+        // Skip intermediate narration attached to tool calls so the budget holds real turns.
+        if (Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0) continue;
         const clean = rec.content.trim();
         if (clean) {
           extracted.push({ role: "assistant", content: clean.slice(0, 1800) });
@@ -210,7 +212,11 @@ function cleanNextSteps(values: unknown, maxItems = 8, maxLen = 400): string[] {
   return out;
 }
 
-function parseHandoffJson(rawText: string): { summary: string; nextSteps: string[] } | null {
+function parseHandoffJson(rawText: string): {
+  summary: string;
+  nextSteps: string[];
+  suggestedTitle?: string;
+} | null {
   let text = rawText.trim();
   if (!text) return null;
   const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -226,9 +232,17 @@ function parseHandoffJson(rawText: string): { summary: string; nextSteps: string
     if (!isRecord(parsed)) return null;
     const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
     if (!summary) return null;
+    const rawTitle =
+      typeof parsed.suggestedTitle === "string"
+        ? parsed.suggestedTitle
+        : typeof parsed.title === "string"
+          ? parsed.title
+          : "";
+    const suggestedTitle = rawTitle.trim().slice(0, 80) || undefined;
     return {
       summary: capAtSentenceBoundary(summary, MAX_HANDOFF_SUMMARY_CHARS),
-      nextSteps: cleanNextSteps(parsed.nextSteps)
+      nextSteps: cleanNextSteps(parsed.nextSteps),
+      ...(suggestedTitle ? { suggestedTitle } : {})
     };
   } catch {
     return null;
@@ -345,7 +359,14 @@ export async function summarizeDesktopHandoff(input: {
   let transcript = "";
   let fallbackSummary = "";
   let fallbackSteps: string[] = [];
-  let suggestedTitle = input.sourceSessionTitle?.trim() || "";
+  let suggestedTitle =
+    input.sourceType === "session" || input.sourceType === "text"
+      ? input.sourceSessionTitle?.trim() || ""
+      : "";
+  const activeExistingSteps =
+    input.existingHandoff?.status === "active"
+      ? (input.existingHandoff.nextSteps?.slice(0, 6) ?? [])
+      : [];
   let sourcesUsed: DesktopHandoffSourcesUsed = {
     chatCount: 0,
     journalCount: 0,
@@ -370,7 +391,7 @@ export async function summarizeDesktopHandoff(input: {
       fbSections.push(`最近手记：\n${capAtSentenceBoundary(journalPart, 1100)}`);
     }
     fallbackSummary = capAtSentenceBoundary(fbSections.join("\n\n"), MAX_HANDOFF_SUMMARY_CHARS);
-    fallbackSteps = steps.length > 0 ? steps : (input.existingHandoff?.nextSteps?.slice(0, 6) ?? []);
+    fallbackSteps = steps.length > 0 ? steps : activeExistingSteps;
     sourcesUsed = {
       chatCount: activeMsgs.length,
       journalCount: latestJournals.length,
@@ -409,7 +430,7 @@ export async function summarizeDesktopHandoff(input: {
     const journalPart = formatJournalsBlock(latestJournals);
     transcript = journalPart ? `最近 ${latestJournals.length} 条手记（按时间最新）：\n${journalPart}` : "";
     fallbackSummary = capAtSentenceBoundary(transcript, MAX_HANDOFF_SUMMARY_CHARS);
-    fallbackSteps = input.existingHandoff?.nextSteps?.slice(0, 6) ?? [];
+    fallbackSteps = activeExistingSteps;
     sourcesUsed = {
       chatCount: 0,
       journalCount: latestJournals.length,
@@ -437,8 +458,10 @@ export async function summarizeDesktopHandoff(input: {
 
   const system = [
     "You are CloudSoul's handoff curator. Distill the recent conversation and latest journals into a clean, structured handoff snapshot as strict JSON.",
-    'Output ONLY one JSON object (no markdown fences): {"summary":"...","nextSteps":["..."]}',
-    "- summary: a complete, self-contained recap prioritizing what was just discussed/decided in the current conversation, supplemented by relevant context from the latest journals. Write in Chinese.",
+    'Output ONLY one JSON object (no markdown fences): {"suggestedTitle":"...","summary":"...","nextSteps":["..."]}',
+    "- suggestedTitle: a concise Chinese title (8-28 chars) summarizing the latest progress.",
+    "- summary: a complete, self-contained recap prioritizing what was just discussed/decided in the current conversation over older journals; only briefly supplement relevant context from the latest journals. Write in Chinese.",
+    "- Do NOT claim older completed tasks are still upcoming when the current conversation shows newer progress.",
     "- Finish every sentence cleanly; never stop mid-sentence.",
     "- nextSteps: 0-8 short, concrete follow-up items (plain text strings without leading bullets).",
     "- Preserve names, plans, decisions, and open questions. Do not invent facts."
@@ -485,10 +508,11 @@ export async function summarizeDesktopHandoff(input: {
         lastErr = "模型返回内容不是有效的接力 JSON";
         continue;
       }
+      const finalTitle = suggestedTitle || parsed.suggestedTitle;
       return {
         summary: parsed.summary,
         nextSteps: parsed.nextSteps,
-        ...(suggestedTitle ? { suggestedTitle } : {}),
+        ...(finalTitle ? { suggestedTitle: finalTitle } : {}),
         source: "llm",
         endpointName: endpoint.name || endpoint.model,
         model: endpoint.model,

@@ -2565,13 +2565,13 @@ function openHandoffModal() {
           <div id="hoDraftHint" class="muted handoff-auto-hint" hidden></div>
           <div class="muted handoff-auto-hint">保存后会生成一条新的「待接力」快照并同步给其他设备；可直接从云端会话、近期手记或粘贴的对话片段一键 AI 提炼。</div>
           <label class="field">来源会话标题（可选）
-            <input id="hoSourceTitle" placeholder="例如：周三晚上 · 海边的约定" value="${esc(h?.sourceSessionTitle || "")}" />
+            <input id="hoSourceTitle" placeholder="例如：周三晚上 · 海边的约定" value="${esc(active ? h?.sourceSessionTitle || "" : "")}" />
           </label>
           <label class="field">当前进度总结 *
-            <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库，或直接粘贴对话片段后点击上方「AI 提炼」...">${esc(h?.summary || "")}</textarea>
+            <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库，或直接粘贴对话片段后点击上方「AI 提炼」...">${esc(active ? h?.summary || "" : "")}</textarea>
           </label>
           <label class="field">下一步计划（每行一条）
-            <textarea id="hoSteps" style="min-height:72px" placeholder="回家在第二台电脑测试配对&#10;体验缩略图懒加载">${esc((h?.nextSteps || []).join("\n"))}</textarea>
+            <textarea id="hoSteps" style="min-height:72px" placeholder="回家在第二台电脑测试配对&#10;体验缩略图懒加载">${esc(active ? (h?.nextSteps || []).join("\n") : "")}</textarea>
           </label>
         </section>
       </div>
@@ -2665,6 +2665,10 @@ function openHandoffModal() {
           if (aiDraftLabel) aiDraftLabel.textContent = "提炼中...";
           if (draftHint) draftHint.hidden = true;
           try {
+            const manualTitle =
+              sourceType === "session" || sourceType === "text"
+                ? body.querySelector("#hoSourceTitle").value.trim() || undefined
+                : undefined;
             const res = await api("/api/handoff/summarize", {
               method: "POST",
               body: JSON.stringify({
@@ -2672,14 +2676,14 @@ function openHandoffModal() {
                 sourceType,
                 ...(sessionId ? { sessionId } : {}),
                 ...(sourceType === "text" ? { rawText } : {}),
-                sourceSessionTitle: body.querySelector("#hoSourceTitle").value.trim() || undefined
+                ...(manualTitle ? { sourceSessionTitle: manualTitle } : {})
               })
             });
             if (typeof res.summary === "string" && res.summary.trim()) {
               body.querySelector("#hoSummary").value = res.summary.trim();
               body.querySelector("#hoSteps").value = (Array.isArray(res.nextSteps) ? res.nextSteps : []).join("\n");
             }
-            if (res.suggestedTitle && !body.querySelector("#hoSourceTitle").value.trim()) {
+            if (res.suggestedTitle && (sourceType === "current" || sourceType === "memories" || !body.querySelector("#hoSourceTitle").value.trim())) {
               body.querySelector("#hoSourceTitle").value = res.suggestedTitle;
             }
             if (draftHint) {
