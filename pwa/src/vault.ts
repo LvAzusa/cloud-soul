@@ -1391,6 +1391,12 @@ export interface PwaSessionImageRef {
   omitted?: boolean;
 }
 
+export interface PwaSessionStickerRef {
+  assetId: string;
+  sha256?: string;
+  label?: string;
+}
+
 export interface PwaSessionMemoryProposalHolder {
   proposal: {
     title: string;
@@ -1408,6 +1414,7 @@ export interface PwaSessionMessage {
   content: string;
   ts: number;
   images?: PwaSessionImageRef[];
+  stickers?: PwaSessionStickerRef[];
   reasoning?: string;
   reasoningMs?: number;
   partial?: boolean;
@@ -1514,6 +1521,28 @@ function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
     if (cleaned.length > 0) images = cleaned;
   }
 
+  let stickers: PwaSessionStickerRef[] | undefined;
+  if (Array.isArray(raw.stickers) && raw.stickers.length > 0) {
+    const cleanedStickers: PwaSessionStickerRef[] = [];
+    for (const s of raw.stickers.slice(0, 4)) {
+      if (!isRecord(s)) continue;
+      const assetId =
+        typeof s.assetId === "string" && isValidId(s.assetId.trim()) ? s.assetId.trim() : "";
+      if (!assetId) continue;
+      const sha256 =
+        typeof s.sha256 === "string" && isValidSha256(s.sha256.trim())
+          ? s.sha256.trim().toLowerCase()
+          : "";
+      const label = typeof s.label === "string" ? s.label.trim().slice(0, 120) : "";
+      cleanedStickers.push({
+        assetId,
+        ...(sha256 ? { sha256 } : {}),
+        ...(label ? { label } : {})
+      });
+    }
+    if (cleanedStickers.length > 0) stickers = cleanedStickers;
+  }
+
   let memoryProposal: PwaSessionMemoryProposalHolder | undefined;
   if (isRecord(raw.memoryProposal) && isRecord(raw.memoryProposal.proposal)) {
     const p = raw.memoryProposal.proposal;
@@ -1548,6 +1577,7 @@ function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
     content,
     ts,
     ...(images ? { images } : {}),
+    ...(stickers ? { stickers } : {}),
     ...(reasoning ? { reasoning } : {}),
     ...(reasoningMs > 0 ? { reasoningMs } : {}),
     ...(raw.partial === true ? { partial: true } : {}),
@@ -1660,6 +1690,10 @@ export function buildSessionIndexEntry(session: PwaChatSession): PwaSessionIndex
     }
     if (m.images && m.images.length > 0) {
       lastPreview = `[图片 × ${m.images.length}]`;
+      break;
+    }
+    if (m.stickers && m.stickers.length > 0) {
+      lastPreview = `[表情包${m.stickers[0].label ? `：${m.stickers[0].label}` : ""}]`;
       break;
     }
   }
@@ -2066,4 +2100,298 @@ export async function deleteSession(
     );
   }
   return { deleted: existed };
+}
+
+// ---------------------------------------------------------------------------
+// Outfit / Wardrobe state (<prefix>/personas/<personaId>/outfit.json)
+// ---------------------------------------------------------------------------
+
+const OUTFIT_THEME_PRESETS = new Set([
+  "ethereal",
+  "studio",
+  "editorial",
+  "neon",
+  "hydrogen",
+  "carbon"
+]);
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export interface PersonaOutfit {
+  schemaVersion: 1;
+  personaId: string;
+  outfitAssetId: string;
+  label: string;
+  description?: string;
+  tags?: string[];
+  themePresetId?: string;
+  accent?: string;
+  secondary?: string;
+  wallpaperAssetId?: string;
+  updatedAt: string;
+  updatedByDevice: string;
+}
+
+export interface SaveOutfitInput {
+  personaId: string;
+  deviceId: string;
+  outfitAssetId: string;
+  label?: string;
+  description?: string;
+  tags?: unknown;
+  themePresetId?: string;
+  accent?: string;
+  secondary?: string;
+  wallpaperAssetId?: string;
+}
+
+function outfitKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), "personas", personaId, "outfit.json");
+}
+
+function cleanHexColor(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+function normalizeOutfit(personaId: string, raw: unknown): PersonaOutfit | null {
+  if (!isRecord(raw)) return null;
+  const outfitAssetId =
+    typeof raw.outfitAssetId === "string" && isValidId(raw.outfitAssetId.trim())
+      ? raw.outfitAssetId.trim()
+      : "";
+  const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 160) : "";
+  if (!outfitAssetId || !label) return null;
+  const description =
+    typeof raw.description === "string" && raw.description.trim()
+      ? raw.description.trim().slice(0, 600)
+      : undefined;
+  const tags = cleanStringList(raw.tags, 12, 40);
+  const presetRaw = typeof raw.themePresetId === "string" ? raw.themePresetId.trim().toLowerCase() : "";
+  const themePresetId = OUTFIT_THEME_PRESETS.has(presetRaw) ? presetRaw : undefined;
+  const accent = cleanHexColor(raw.accent);
+  const secondary = cleanHexColor(raw.secondary);
+  const wallpaperAssetId =
+    typeof raw.wallpaperAssetId === "string" && isValidId(raw.wallpaperAssetId.trim())
+      ? raw.wallpaperAssetId.trim()
+      : undefined;
+
+  return {
+    schemaVersion: 1,
+    personaId,
+    outfitAssetId,
+    label,
+    ...(description ? { description } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(themePresetId ? { themePresetId } : {}),
+    ...(accent ? { accent } : {}),
+    ...(secondary ? { secondary } : {}),
+    ...(wallpaperAssetId ? { wallpaperAssetId } : {}),
+    updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : "",
+    updatedByDevice:
+      typeof raw.updatedByDevice === "string" && raw.updatedByDevice
+        ? raw.updatedByDevice
+        : "mobile-pwa"
+  };
+}
+
+export async function readOutfit(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<PersonaOutfit | null> {
+  if (!isValidId(personaId)) return null;
+  const obj = await bucket.get(outfitKey(rawPrefix, personaId));
+  if (!obj) return null;
+  try {
+    return normalizeOutfit(personaId, await obj.json());
+  } catch {
+    return null;
+  }
+}
+
+export async function saveOutfit(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: SaveOutfitInput
+): Promise<PersonaOutfit> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
+  const outfitAssetId = (input.outfitAssetId || "").trim();
+  if (!outfitAssetId || !isValidId(outfitAssetId)) {
+    throw new VaultError("无效的装扮资源 ID", 400);
+  }
+  const vault = await loadPersonaVault(bucket, rawPrefix, input.personaId, { includeArchived: true });
+  if (!vault) throw new VaultError("R2 金库中尚未找到该人设", 404);
+  const asset = vault.assets.find((a) => a.id === outfitAssetId);
+  if (!asset) throw new VaultError("指定的装扮立绘不存在", 404);
+  if (asset.archived) throw new VaultError("已归档的资源不能设为当前装扮", 409);
+
+  const label =
+    (input.label || "").trim().slice(0, 160) ||
+    asset.summary.trim().slice(0, 80) ||
+    asset.filename.replace(/\.[^.]+$/, "").slice(0, 80) ||
+    "当前装扮";
+  const description = (input.description ?? asset.summary ?? "").trim().slice(0, 600);
+  const tags =
+    input.tags !== undefined ? parseTagsInput(input.tags, 12) : cleanStringList(asset.tags, 12, 40);
+  const presetRaw = (input.themePresetId || "").trim().toLowerCase();
+  const themePresetId = OUTFIT_THEME_PRESETS.has(presetRaw) ? presetRaw : undefined;
+  const accent = cleanHexColor(input.accent);
+  const secondary = cleanHexColor(input.secondary);
+  const wallpaperRaw = (input.wallpaperAssetId ?? outfitAssetId).trim();
+  const wallpaperAssetId = wallpaperRaw && isValidId(wallpaperRaw) ? wallpaperRaw : undefined;
+
+  const outfit: PersonaOutfit = {
+    schemaVersion: 1,
+    personaId: input.personaId,
+    outfitAssetId,
+    label,
+    ...(description ? { description } : {}),
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(themePresetId ? { themePresetId } : {}),
+    ...(accent ? { accent } : {}),
+    ...(secondary ? { secondary } : {}),
+    ...(wallpaperAssetId ? { wallpaperAssetId } : {}),
+    updatedAt: new Date().toISOString(),
+    updatedByDevice: input.deviceId
+  };
+
+  await bucket.put(outfitKey(rawPrefix, input.personaId), JSON.stringify(outfit, null, 2) + "\n", {
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
+  });
+  return outfit;
+}
+
+export async function clearOutfit(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<boolean> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  const key = outfitKey(rawPrefix, personaId);
+  const existed = Boolean(await bucket.head(key));
+  await bucket.delete(key);
+  return existed;
+}
+
+// ---------------------------------------------------------------------------
+// Daily status / lightweight schedule (<prefix>/personas/<personaId>/daily-status.json)
+// ---------------------------------------------------------------------------
+
+export type DailyStatusSlotKey = "morning" | "afternoon" | "evening" | "night";
+
+export interface PersonaDailyStatusSlots {
+  morning: string;
+  afternoon: string;
+  evening: string;
+  night: string;
+}
+
+export interface PersonaDailyStatus {
+  schemaVersion: 1;
+  personaId: string;
+  date: string;
+  timezoneOffsetMinutes: number;
+  slots: PersonaDailyStatusSlots;
+  generatedAt: string;
+  source: "llm" | "fallback";
+  endpointId?: string;
+  model?: string;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function dailyStatusKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), "personas", personaId, "daily-status.json");
+}
+
+export function clampTimezoneOffsetMinutes(value: unknown, fallback = 480): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(-720, Math.min(840, Math.round(num)));
+}
+
+/** Calendar date YYYY-MM-DD at the given UTC offset (default +480 = UTC+8). */
+export function formatDateAtOffset(nowMs = Date.now(), offsetMinutes = 480): string {
+  const shifted = new Date(nowMs + offsetMinutes * 60_000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+/** Current day slot key for the given UTC offset (default UTC+8). */
+export function resolveDailySlotKey(nowMs = Date.now(), offsetMinutes = 480): DailyStatusSlotKey {
+  const shifted = new Date(nowMs + offsetMinutes * 60_000);
+  const hour = shifted.getUTCHours();
+  if (hour >= 5 && hour < 12) return "morning";
+  if (hour >= 12 && hour < 18) return "afternoon";
+  if (hour >= 18 && hour < 23) return "evening";
+  return "night";
+}
+
+export const DAILY_SLOT_LABELS: Record<DailyStatusSlotKey, string> = {
+  morning: "上午",
+  afternoon: "午后",
+  evening: "夜晚",
+  night: "深夜"
+};
+
+function normalizeDailyStatus(personaId: string, raw: unknown): PersonaDailyStatus | null {
+  if (!isRecord(raw)) return null;
+  const date = typeof raw.date === "string" && ISO_DATE_RE.test(raw.date.trim()) ? raw.date.trim() : "";
+  if (!date || !isRecord(raw.slots)) return null;
+  const morning = typeof raw.slots.morning === "string" ? raw.slots.morning.trim().slice(0, 120) : "";
+  const afternoon =
+    typeof raw.slots.afternoon === "string" ? raw.slots.afternoon.trim().slice(0, 120) : "";
+  const evening = typeof raw.slots.evening === "string" ? raw.slots.evening.trim().slice(0, 120) : "";
+  const night = typeof raw.slots.night === "string" ? raw.slots.night.trim().slice(0, 120) : "";
+  if (!morning || !afternoon || !evening || !night) return null;
+
+  return {
+    schemaVersion: 1,
+    personaId,
+    date,
+    timezoneOffsetMinutes: clampTimezoneOffsetMinutes(raw.timezoneOffsetMinutes, 480),
+    slots: { morning, afternoon, evening, night },
+    generatedAt:
+      typeof raw.generatedAt === "string" && raw.generatedAt
+        ? raw.generatedAt
+        : new Date().toISOString(),
+    source: raw.source === "llm" ? "llm" : "fallback",
+    ...(typeof raw.endpointId === "string" && raw.endpointId ? { endpointId: raw.endpointId } : {}),
+    ...(typeof raw.model === "string" && raw.model ? { model: raw.model } : {})
+  };
+}
+
+export async function readDailyStatus(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<PersonaDailyStatus | null> {
+  if (!isValidId(personaId)) return null;
+  const obj = await bucket.get(dailyStatusKey(rawPrefix, personaId));
+  if (!obj) return null;
+  try {
+    return normalizeDailyStatus(personaId, await obj.json());
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDailyStatus(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  status: PersonaDailyStatus
+): Promise<PersonaDailyStatus> {
+  if (!isValidId(status.personaId)) throw new VaultError("无效的人设 ID", 400);
+  const normalized = normalizeDailyStatus(status.personaId, status);
+  if (!normalized) throw new VaultError("每日状态格式无效", 400);
+  await bucket.put(
+    dailyStatusKey(rawPrefix, status.personaId),
+    JSON.stringify(normalized, null, 2) + "\n",
+    { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+  );
+  return normalized;
 }

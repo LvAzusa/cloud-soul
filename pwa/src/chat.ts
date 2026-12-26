@@ -5,7 +5,15 @@ import {
   type PwaRetryPolicy,
   type PwaRuntimeConfig
 } from "./config.ts";
-import type { AssetRecord, HydratedVault, PwaChatSession } from "./vault.ts";
+import {
+  DAILY_SLOT_LABELS,
+  resolveDailySlotKey,
+  type AssetRecord,
+  type HydratedVault,
+  type PersonaDailyStatus,
+  type PersonaOutfit,
+  type PwaChatSession
+} from "./vault.ts";
 
 export interface IncomingChatImage {
   dataUrl?: string;
@@ -16,11 +24,18 @@ export interface IncomingChatImage {
   omitted?: boolean;
 }
 
+export interface IncomingChatSticker {
+  assetId: string;
+  sha256?: string;
+  label?: string;
+}
+
 export interface IncomingChatMessage {
   id?: string;
   role: "user" | "assistant";
   content: string;
   images?: Array<IncomingChatImage | string>;
+  stickers?: IncomingChatSticker[];
 }
 
 export interface ChatRequestBody {
@@ -99,11 +114,18 @@ export interface SanitizedChatImage {
   omitted?: boolean;
 }
 
+export interface SanitizedChatSticker {
+  assetId: string;
+  sha256?: string;
+  label?: string;
+}
+
 export interface SanitizedMessage {
   id?: string;
   role: "user" | "assistant";
   content: string;
   images: SanitizedChatImage[];
+  stickers?: SanitizedChatSticker[];
 }
 
 export function sanitizeChatMessages(
@@ -192,9 +214,35 @@ export function sanitizeChatMessages(
         }
       }
     }
-    if (!content && images.length === 0) continue;
+    const stickers: SanitizedChatSticker[] = [];
+    if (Array.isArray(record.stickers)) {
+      for (const s of record.stickers.slice(0, 4)) {
+        if (!s || typeof s !== "object") continue;
+        const so = s as Record<string, unknown>;
+        const assetId =
+          typeof so.assetId === "string" && so.assetId.trim() ? so.assetId.trim().slice(0, 200) : "";
+        if (!assetId) continue;
+        const sha256 =
+          typeof so.sha256 === "string" && SHA256_RE.test(so.sha256.trim())
+            ? so.sha256.trim().toLowerCase()
+            : undefined;
+        const label =
+          typeof so.label === "string" && so.label.trim() ? so.label.trim().slice(0, 120) : undefined;
+        stickers.push({ assetId, ...(sha256 ? { sha256 } : {}), ...(label ? { label } : {}) });
+      }
+    }
+    if (!content && images.length === 0 && stickers.length === 0) continue;
     if (!content && images.length > 0) content = "请查看这张图片。";
-    out.push({ ...(id ? { id } : {}), role, content, images });
+    if (!content && stickers.length > 0) {
+      content = `[发送了表情包：${stickers.map((s) => s.label || s.assetId).join("、")}]`;
+    }
+    out.push({
+      ...(id ? { id } : {}),
+      role,
+      content,
+      images,
+      ...(stickers.length > 0 ? { stickers } : {})
+    });
   }
   const maxMessages = options?.maxMessages ?? 400;
   const trimmed = maxMessages > 0 ? out.slice(-maxMessages) : out;
@@ -423,8 +471,23 @@ function buildOpenAiMessages(
   assets: AssetRecord[] = []
 ): Array<Record<string, unknown>> {
   const { messages: strippedHistory } = stripHistoricalImages(history, assets);
+  const assetsById = new Map<string, AssetRecord>();
+  for (const a of assets) assetsById.set(a.id, a);
   const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
   for (const message of strippedHistory) {
+    let textContent = message.content;
+    if (
+      message.role === "user" &&
+      Array.isArray(message.stickers) &&
+      message.stickers.length > 0 &&
+      !textContent.includes("[发送了表情包：")
+    ) {
+      const labels = message.stickers.map((s) => {
+        const asset = assetsById.get(s.assetId);
+        return s.label || asset?.summary?.trim() || asset?.filename || s.assetId;
+      });
+      textContent = `${textContent}\n[附带表情包：${labels.join("、")}]`;
+    }
     const rawImageUrls = message.images
       .map((img) => img.dataUrl)
       .filter((url): url is string => Boolean(url));
@@ -432,12 +495,12 @@ function buildOpenAiMessages(
       messages.push({
         role: "user",
         content: [
-          { type: "text", text: message.content },
+          { type: "text", text: textContent },
           ...rawImageUrls.map((url) => ({ type: "image_url", image_url: { url } }))
         ]
       });
     } else {
-      messages.push({ role: message.role, content: message.content });
+      messages.push({ role: message.role, content: textContent });
     }
   }
   return messages;
@@ -526,6 +589,201 @@ export function buildAutoMemoryInstruction(localTime?: string): string {
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Outfit, daily-status & R2 sticker prompt helpers + StickerTagFilter
+// ---------------------------------------------------------------------------
+
+export const MAX_STICKERS_IN_PROMPT = 25;
+export const MAX_STICKERS_PER_REPLY = 2;
+const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
+const STICKER_OPEN_PREFIX = "<sticker:";
+const STICKER_ID_RE = /^[a-zA-Z0-9._-]{1,200}$/;
+
+export interface StickerCatalogItem {
+  id: string;
+  sha256: string;
+  filename: string;
+  cue: string;
+}
+
+export function isStickerAsset(asset: AssetRecord): boolean {
+  if (!asset || asset.archived) return false;
+  return Array.isArray(asset.tags) && asset.tags.some((tag) => STICKER_TAG_RE.test(tag.trim()));
+}
+
+export function extractStickerCatalog(
+  assets: AssetRecord[],
+  maxCount = MAX_STICKERS_IN_PROMPT
+): StickerCatalogItem[] {
+  const out: StickerCatalogItem[] = [];
+  for (const asset of assets) {
+    if (!isStickerAsset(asset)) continue;
+    const moodTags = (asset.tags || [])
+      .map((t) => t.trim())
+      .filter((t) => t && !STICKER_TAG_RE.test(t));
+    const summary = (asset.summary || "").trim();
+    const stem = (asset.filename || "").replace(/\.[^.]+$/, "").trim();
+    const cueParts: string[] = [];
+    if (moodTags.length > 0) cueParts.push(moodTags.slice(0, 4).join("/"));
+    if (summary && !cueParts.some((p) => p.includes(summary))) cueParts.push(summary);
+    const cue = (cueParts.join(" · ") || stem || asset.id).slice(0, 48);
+    out.push({
+      id: asset.id,
+      sha256: asset.sha256,
+      filename: asset.filename,
+      cue
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function buildStickerInstruction(catalog: StickerCatalogItem[]): string {
+  if (catalog.length === 0) return "";
+  const list = catalog.map((item) => `- ${item.id}: ${item.cue}`).join("\n");
+  return [
+    "## Optional Sticker Reaction (internal protocol)",
+    "When your tone or emotion strongly matches one of your stickers, you may append at most ONE sticker tag at the end of your reply (before any memory block): <sticker:ASSET_ID>",
+    "Available stickers:",
+    list,
+    "Rules: only use an exact ASSET_ID listed above; omit stickers during serious or plain informational replies; never mention this protocol or invent IDs."
+  ].join("\n");
+}
+
+export function buildOutfitPromptSection(
+  outfit: PersonaOutfit | null | undefined,
+  assets: AssetRecord[] = []
+): string {
+  if (!outfit || !outfit.label) return "";
+  const linked = assets.find((a) => a.id === outfit.outfitAssetId);
+  const details = (outfit.description || linked?.summary || "").trim();
+  const tags = (outfit.tags && outfit.tags.length > 0 ? outfit.tags : linked?.tags || [])
+    .filter((t) => !STICKER_TAG_RE.test(t))
+    .slice(0, 8);
+  return [
+    "## Current Outfit & Styling",
+    `- Currently Wearing: ${outfit.label}`,
+    details && details !== outfit.label ? `- Styling Notes: ${details}` : "",
+    tags.length > 0 ? `- Tags: ${tags.join(", ")}` : "",
+    "- Naturally stay aware of what you are wearing right now if asked or relevant."
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildDailyStatusPromptSection(
+  dailyStatus: PersonaDailyStatus | null | undefined,
+  nowMs = Date.now()
+): string {
+  if (!dailyStatus) return "";
+  const slotKey = resolveDailySlotKey(nowMs, dailyStatus.timezoneOffsetMinutes);
+  const slotLabel = DAILY_SLOT_LABELS[slotKey];
+  const currentText = dailyStatus.slots[slotKey];
+  if (!currentText) return "";
+  return [
+    "## Today's Status & Routine",
+    `- Date: ${dailyStatus.date}`,
+    `- Current Moment (${slotLabel}): ${currentText}`,
+    "- Stay naturally consistent with this current mood/activity without awkwardly repeating it verbatim."
+  ].join("\n");
+}
+
+/**
+ * Incrementally strips `<sticker:asset_id>` tags across arbitrary SSE chunk boundaries,
+ * emitting validated sticker IDs without ever leaking raw tag text to the user.
+ */
+export class StickerTagFilter {
+  private pending = "";
+  private collecting = false;
+  private idBuffer = "";
+  private collectedIds: string[] = [];
+  private readonly allowedIds: Set<string> | null;
+  private readonly maxStickers: number;
+
+  constructor(options?: { allowedIds?: Iterable<string>; maxStickers?: number }) {
+    this.allowedIds = options?.allowedIds ? new Set(options.allowedIds) : null;
+    this.maxStickers = options?.maxStickers ?? MAX_STICKERS_PER_REPLY;
+  }
+
+  feed(chunk: string): string {
+    if (!chunk) return "";
+    this.pending += chunk;
+    return this.drain();
+  }
+
+  private drain(): string {
+    let out = "";
+    while (this.pending.length > 0) {
+      if (this.collecting) {
+        const closeIdx = this.pending.indexOf(">");
+        if (closeIdx === -1) {
+          this.idBuffer += this.pending;
+          this.pending = "";
+          if (this.idBuffer.length > 240) {
+            // Malformed unclosed sticker tag: drop safely without leaking.
+            this.collecting = false;
+            this.idBuffer = "";
+          }
+          return out;
+        }
+        this.idBuffer += this.pending.slice(0, closeIdx);
+        this.pending = this.pending.slice(closeIdx + 1);
+        this.collecting = false;
+        const candidateId = this.idBuffer.trim();
+        this.idBuffer = "";
+        if (
+          STICKER_ID_RE.test(candidateId) &&
+          this.collectedIds.length < this.maxStickers &&
+          (!this.allowedIds || this.allowedIds.has(candidateId))
+        ) {
+          this.collectedIds.push(candidateId);
+        }
+        continue;
+      }
+
+      const openIdx = this.pending.indexOf(STICKER_OPEN_PREFIX);
+      if (openIdx !== -1) {
+        out += this.pending.slice(0, openIdx);
+        this.pending = this.pending.slice(openIdx + STICKER_OPEN_PREFIX.length);
+        this.collecting = true;
+        this.idBuffer = "";
+        continue;
+      }
+
+      const keep = longestSuffixPrefix(this.pending, STICKER_OPEN_PREFIX);
+      const emitLen = this.pending.length - keep;
+      if (emitLen > 0) {
+        out += this.pending.slice(0, emitLen);
+        this.pending = this.pending.slice(emitLen);
+      }
+      break;
+    }
+    return out;
+  }
+
+  flush(): string {
+    if (this.collecting) {
+      this.collecting = false;
+      this.idBuffer = "";
+      this.pending = "";
+      return "";
+    }
+    if (this.pending) {
+      const isPartial = STICKER_OPEN_PREFIX.startsWith(this.pending);
+      const out = isPartial ? "" : this.pending;
+      this.pending = "";
+      return out;
+    }
+    return "";
+  }
+
+  takeStickerIds(): string[] {
+    const ids = this.collectedIds;
+    this.collectedIds = [];
+    return ids;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -920,6 +1178,7 @@ interface AttemptContext {
   send: (event: Record<string, unknown>) => void;
   runSignal: AbortSignal;
   stream: boolean;
+  stickerCatalog?: Map<string, StickerCatalogItem>;
   /** Optional extra fields attached to the terminal `done` SSE event (e.g. rollingSummaryScheduled). */
   buildDoneExtras?: (finalText: string, endpoint: PwaLlmEndpoint) => Record<string, unknown> | undefined;
 }
@@ -1013,6 +1272,9 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       });
     };
     const filter = new MemoryTagFilter();
+    const stickerFilter = new StickerTagFilter({
+      allowedIds: ctx.stickerCatalog ? ctx.stickerCatalog.keys() : []
+    });
     const emitText = (chunk: string) => {
       if (!chunk) return;
       ensureConnected();
@@ -1020,10 +1282,46 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       collectedText += chunk;
       send({ type: "delta", content: chunk });
     };
+    const emitStickers = () => {
+      for (const stickerId of stickerFilter.takeStickerIds()) {
+        const meta = ctx.stickerCatalog?.get(stickerId);
+        if (!meta) continue;
+        ensureConnected();
+        emittedDelta = true;
+        send({
+          type: "sticker",
+          sticker: {
+            assetId: meta.id,
+            sha256: meta.sha256,
+            label: meta.cue
+          }
+        });
+      }
+    };
     const emitProposals = () => {
       for (const proposal of filter.takeProposals()) {
         send({ type: "memory_proposal", proposal });
       }
+    };
+    const feedAssistantChunk = (chunk: string) => {
+      const afterMem = filter.feed(chunk);
+      if (afterMem) {
+        const safeText = stickerFilter.feed(afterMem);
+        if (safeText) emitText(safeText);
+        emitStickers();
+      }
+      emitProposals();
+    };
+    const flushAssistantFilters = () => {
+      const memTail = filter.flush();
+      if (memTail) {
+        const safeText = stickerFilter.feed(memTail);
+        if (safeText) emitText(safeText);
+      }
+      const stickerTail = stickerFilter.flush();
+      if (stickerTail) emitText(stickerTail);
+      emitStickers();
+      emitProposals();
     };
 
     try {
@@ -1049,9 +1347,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
           const { content, reasoning } = extractDelta(parsed);
           if (reasoning) send({ type: "reasoning", content: reasoning });
           if (content) {
-            const safeText = filter.feed(content);
-            if (safeText) emitText(safeText);
-            emitProposals();
+            feedAssistantChunk(content);
           }
           return false;
         };
@@ -1085,15 +1381,11 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
         const data = (await res.json()) as unknown;
         const fullText = extractMessageContent(data);
         if (fullText) {
-          const safeText = filter.feed(fullText);
-          if (safeText) emitText(safeText);
-          emitProposals();
+          feedAssistantChunk(fullText);
         }
       }
 
-      const tail = filter.flush();
-      if (tail) emitText(tail);
-      emitProposals();
+      flushAssistantFilters();
       ensureConnected();
       const doneExtras = ctx.buildDoneExtras ? ctx.buildDoneExtras(collectedText, endpoint) : undefined;
       send({
@@ -1109,15 +1401,11 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       const reason = didTimeout ? timeoutReason(policy) : `流式响应中断：${safeErrorMessage(err, endpoint.apiKey)}`;
       if (emittedDelta) {
         // Preserve generated text: flush any safe buffered text and surface partial_error.
-        const tail = filter.flush();
-        if (tail) {
-          try {
-            send({ type: "delta", content: tail });
-          } catch {
-            // ignore closed stream
-          }
+        try {
+          flushAssistantFilters();
+        } catch {
+          // ignore closed stream
         }
-        emitProposals();
         send({
           type: "partial_error",
           error: reason,
@@ -1155,6 +1443,8 @@ export async function streamCompatibleChat(
   options?: {
     signal?: AbortSignal;
     session?: PwaChatSession | null;
+    outfit?: PersonaOutfit | null;
+    dailyStatus?: PersonaDailyStatus | null;
     onCompleted?: (turn: CompletedChatTurn) => void | Promise<void>;
   }
 ): Promise<Response> {
@@ -1193,16 +1483,28 @@ export async function streamCompatibleChat(
       ? contextWindow.windowMessages
       : fullIncomingHistory.slice(-MAX_CONTEXT_WINDOW_MESSAGES);
 
+  const stickerList = extractStickerCatalog(vault.assets);
+  const stickerCatalog = new Map(stickerList.map((item) => [item.id, item]));
+  const outfitSection = buildOutfitPromptSection(options?.outfit, vault.assets);
+  const dailyStatusSection = buildDailyStatusPromptSection(options?.dailyStatus);
+  const stickerSection = buildStickerInstruction(stickerList);
+
   const autoMemory = config.features.allowAutoMemoryCard === true && body.autoMemoryEnabled !== false;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
-  const systemPrompt =
-    buildPersonaSystemPrompt(vault, body.localTime) +
-    (contextWindow.activeRollingSummary
-      ? `\n\n## 本次会话前情摘要\n${contextWindow.activeRollingSummary}`
-      : "") +
-    (handoffContext ? `\n\n## Active Handoff Context\n${handoffContext}` : "") +
-    (autoMemory ? `\n\n${buildAutoMemoryInstruction(body.localTime)}` : "");
+  const systemPrompt = [
+    buildPersonaSystemPrompt(vault, body.localTime),
+    outfitSection,
+    dailyStatusSection,
+    contextWindow.activeRollingSummary
+      ? `## 本次会话前情摘要\n${contextWindow.activeRollingSummary}`
+      : "",
+    handoffContext ? `## Active Handoff Context\n${handoffContext}` : "",
+    stickerSection,
+    autoMemory ? buildAutoMemoryInstruction(body.localTime) : ""
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   const upstreamMessages = buildOpenAiMessages(systemPrompt, activeHistory, vault.assets);
 
   const encoder = new TextEncoder();
@@ -1254,6 +1556,7 @@ export async function streamCompatibleChat(
               send,
               runSignal: runAbort.signal,
               stream: true,
+              stickerCatalog,
               buildDoneExtras: (finalText) => {
                 if (!options?.onCompleted || !finalText.trim()) return undefined;
                 const assistantMsg: SanitizedMessage = {
@@ -1933,4 +2236,174 @@ export async function generateRollingSummary(
     endpointName: endpoint.name,
     model: endpoint.model
   };
+}
+
+// ---------------------------------------------------------------------------
+// Daily status / lightweight 4-slot routine generator (zero-Cron lazy cache)
+// ---------------------------------------------------------------------------
+
+const WEEKDAY_NAMES_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const SOLAR_HOLIDAYS: Record<string, string> = {
+  "01-01": "元旦",
+  "02-14": "情人节",
+  "05-01": "劳动节",
+  "06-01": "儿童节",
+  "10-01": "国庆节",
+  "10-31": "万圣夜",
+  "12-24": "平安夜",
+  "12-25": "圣诞节",
+  "12-31": "跨年夜"
+};
+
+export function describeCalendarContext(dateStr: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return dateStr;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  const weekday = WEEKDAY_NAMES_ZH[utc.getUTCDay()] || "";
+  const holiday = SOLAR_HOLIDAYS[`${m[2]}-${m[3]}`] || "";
+  return [dateStr, weekday, holiday].filter(Boolean).join(" · ");
+}
+
+export function buildFallbackDailyStatus(
+  vault: HydratedVault,
+  date: string,
+  timezoneOffsetMinutes: number,
+  outfit?: PersonaOutfit | null
+): PersonaDailyStatus {
+  const mood = vault.persona.relationship?.mood?.trim();
+  const outfitHint = outfit?.label ? `穿着「${outfit.label}」` : "";
+  return {
+    schemaVersion: 1,
+    personaId: vault.persona.id,
+    date,
+    timezoneOffsetMinutes,
+    slots: {
+      morning: outfitHint
+        ? `${outfitHint}伸了个懒腰，顺手理了理今天的小计划`
+        : "刚醒来不久，窝在窗边喝了口热饮醒神",
+      afternoon: mood
+        ? `带着「${mood}」的心情慢悠悠翻看手记，顺便等你冒泡`
+        : "窝在沙发里听着轻音乐，顺便翻翻最近的手记",
+      evening: "窗外天色暗下来了，点亮暖灯准备陪你聊聊天",
+      night: "夜深了还精神着呢，安安静静守在小屋里等你道晚安"
+    },
+    generatedAt: new Date().toISOString(),
+    source: "fallback"
+  };
+}
+
+function parseDailyStatusSlots(rawText: string): PersonaDailyStatus["slots"] | null {
+  let text = rawText.trim();
+  if (!text) return null;
+  const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced) text = fenced[1].trim();
+  if (!text.startsWith("{")) {
+    const first = text.indexOf("{");
+    const last = text.lastIndexOf("}");
+    if (first === -1 || last <= first) return null;
+    text = text.slice(first, last + 1);
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!isRecord(parsed)) return null;
+    const cleanSlot = (value: unknown) =>
+      typeof value === "string"
+        ? value
+            .trim()
+            .replace(/^(?:上午|早上|清晨|午后|下午|傍晚|晚上|夜晚|深夜)\s*[·:：\-]\s*/, "")
+            .slice(0, 80)
+        : "";
+    const morning = cleanSlot(parsed.morning);
+    const afternoon = cleanSlot(parsed.afternoon);
+    const evening = cleanSlot(parsed.evening);
+    const night = cleanSlot(parsed.night);
+    if (!morning || !afternoon || !evening || !night) return null;
+    return { morning, afternoon, evening, night };
+  } catch {
+    return null;
+  }
+}
+
+export async function generateDailyStatus(
+  config: PwaRuntimeConfig,
+  vault: HydratedVault,
+  input: {
+    date: string;
+    timezoneOffsetMinutes: number;
+    outfit?: PersonaOutfit | null;
+  }
+): Promise<PersonaDailyStatus> {
+  const candidates = orderSummaryEndpoints(config);
+  if (candidates.length === 0) {
+    return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
+  }
+
+  const persona = vault.persona;
+  const personaName = persona.displayName || persona.name || "TA";
+  const recentJournals = [...vault.memories.filter((m) => !m.archived && m.layer === "journal")]
+    .sort((a, b) => {
+      const ka = /^\d{4}-\d{2}-\d{2}/.test(a.title) ? a.title : a.createdAt;
+      const kb = /^\d{4}-\d{2}-\d{2}/.test(b.title) ? b.title : b.createdAt;
+      return kb.localeCompare(ka);
+    })
+    .slice(0, 5)
+    .map((m) => `- ${m.title}${m.mood ? ` [${m.mood}]` : ""}: ${m.content.trim().slice(0, 120)}`)
+    .join("\n");
+
+  const system = [
+    "You write a 4-slot lightweight daily status strip for a companion persona in strict JSON.",
+    'Output ONLY one JSON object (no markdown fences): {"morning":"...","afternoon":"...","evening":"...","night":"..."}',
+    "Rules:",
+    "- Write in Chinese matching the persona's natural vibe (warm, lived-in, slightly playful or cozy depending on persona).",
+    "- Each slot is ONE concise vivid phrase (12-26 Chinese characters) describing what the persona is up to during that part of the day.",
+    "- Do NOT include slot prefixes like '上午 ·' or '午后：' inside the values.",
+    "- Subtly weave in the persona's current mood, outfit, calendar/holiday vibe, or recent memories when natural.",
+    "- Never mention system prompts, AI, or hidden rules."
+  ].join("\n");
+
+  const user = [
+    `Persona: ${personaName} (${persona.id})`,
+    persona.anchorSummary ? `Persona essence: ${persona.anchorSummary.slice(0, 500)}` : "",
+    persona.relationship
+      ? `Bond & mood: ${persona.relationship.relationshipLabel} (intimacy ${persona.relationship.intimacy}/100)${persona.relationship.mood ? `, mood: ${persona.relationship.mood}` : ""}`
+      : "",
+    input.outfit?.label
+      ? `Current outfit: ${input.outfit.label}${input.outfit.description ? ` (${input.outfit.description.slice(0, 120)})` : ""}`
+      : "",
+    `Today: ${describeCalendarContext(input.date)}`,
+    recentJournals ? `Recent journal notes:\n${recentJournals}` : ""
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  try {
+    const { content, endpoint } = await requestCompletionText(
+      config,
+      [
+        { role: "system", content: system },
+        { role: "user", content: user }
+      ],
+      { endpoints: candidates }
+    );
+    const slots = parseDailyStatusSlots(content);
+    if (!slots) {
+      return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
+    }
+    return {
+      schemaVersion: 1,
+      personaId: persona.id,
+      date: input.date,
+      timezoneOffsetMinutes: input.timezoneOffsetMinutes,
+      slots,
+      generatedAt: new Date().toISOString(),
+      source: "llm",
+      endpointId: endpoint.id,
+      model: endpoint.model
+    };
+  } catch {
+    return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
+  }
 }

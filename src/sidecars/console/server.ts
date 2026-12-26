@@ -941,6 +941,30 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, downloaded, exportedPath });
   }
 
+  const assetBlobMatch = pathname.match(/^\/api\/assets\/([^/]+)\/blob$/);
+  if (method === "GET" && assetBlobMatch) {
+    const id = decodePathSegment(assetBlobMatch[1], "asset id");
+    const asset = store.getAsset(id);
+    if (!asset) return sendError(res, 404, "Asset not found.");
+    if (!store.isBlobCached(asset.sha256, asset.personaId)) {
+      if (!store.getConfig().s3) {
+        return sendError(res, 404, "Asset original blob is not cached locally.");
+      }
+      await CloudSyncEngine.fromStore(store).fetchAssetBlob(id);
+    }
+    const blobPath = store.getBlobPath(asset.sha256, asset.personaId);
+    const buf = fs.readFileSync(blobPath);
+    res.writeHead(200, {
+      "Content-Type": safeInertRasterMime(asset.mimeType),
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
+      "Cache-Control": "private, max-age=86400"
+    });
+    res.end(buf);
+    return;
+  }
+
   const assetDownloadMatch = pathname.match(/^\/api\/assets\/([^/]+)\/download$/);
   if (method === "GET" && assetDownloadMatch) {
     const id = decodePathSegment(assetDownloadMatch[1], "asset id");

@@ -7,6 +7,7 @@ import {
 } from "./auth.ts";
 import {
   ChatError,
+  generateDailyStatus,
   generateRollingSummary,
   planRollingSummary,
   sanitizeChatMessages,
@@ -28,15 +29,19 @@ import {
   type PwaApprovalRequest
 } from "./config.ts";
 import {
+  DAILY_SLOT_LABELS,
   MAX_ASSET_BYTES,
   MAX_THUMB_BYTES,
   VaultError,
   applySessionRollingSummary,
   cancelApproval,
+  clampTimezoneOffsetMinutes,
   cleanStringList,
+  clearOutfit,
   createApproval,
   deleteSession,
   fetchAssetMedia,
+  formatDateAtOffset,
   isValidId,
   listApprovals,
   listPersonas,
@@ -44,10 +49,15 @@ import {
   loadPersonaVault,
   loadSession,
   parseTagsInput,
+  readDailyStatus,
   readHandoff,
+  readOutfit,
+  resolveDailySlotKey,
   safeRasterImageMime,
+  saveDailyStatus,
   saveHandoff,
   saveMemory,
+  saveOutfit,
   saveSession,
   sniffRasterImageMime,
   updateAsset,
@@ -381,8 +391,10 @@ async function handleRequest(
             return json({ ok: false, error: `Persona "${targetId}" not found in R2` }, 404);
           }
 
-          const [handoff, allApprovals, resolved] = await Promise.all([
+          const [handoff, outfit, dailyStatus, allApprovals, resolved] = await Promise.all([
             readHandoff(bucket, prefix, targetId),
+            readOutfit(bucket, prefix, targetId),
+            readDailyStatus(bucket, prefix, targetId),
             listApprovals(bucket, prefix),
             loadRuntimeConfig(env)
           ]);
@@ -400,6 +412,8 @@ async function handleRequest(
                 approvalsPending: approvals.filter((item) => item.status === "pending").length
               },
               handoff,
+              outfit,
+              dailyStatus,
               approvals,
               endpoints: listEndpointSummaries(config),
               summaryEndpointId: config.summaryEndpointId ?? null,
@@ -407,6 +421,100 @@ async function handleRequest(
               allowClientModelSwitch: config.llm.allowClientModelSwitch,
               configSource: resolved.source
             }
+          });
+        }
+
+        // GET / PUT / DELETE /api/outfit — wardrobe outfit linkage
+        if (pathname === "/api/outfit") {
+          if (request.method === "GET") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            const outfit = await readOutfit(bucket, prefix, persona.id);
+            return json({ ok: true, outfit });
+          }
+          if (request.method === "PUT") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            const persona = await resolvePersonaId(
+              bucket,
+              prefix,
+              body.personaId ?? url.searchParams.get("personaId")
+            );
+            if ("response" in persona) return persona.response;
+            try {
+              const outfit = await saveOutfit(bucket, prefix, {
+                personaId: persona.id,
+                deviceId,
+                outfitAssetId: typeof body.outfitAssetId === "string" ? body.outfitAssetId : "",
+                label: typeof body.label === "string" ? body.label : undefined,
+                description: typeof body.description === "string" ? body.description : undefined,
+                tags: body.tags,
+                themePresetId: typeof body.themePresetId === "string" ? body.themePresetId : undefined,
+                accent: typeof body.accent === "string" ? body.accent : undefined,
+                secondary: typeof body.secondary === "string" ? body.secondary : undefined,
+                wallpaperAssetId:
+                  typeof body.wallpaperAssetId === "string" ? body.wallpaperAssetId : undefined
+              });
+              return json({ ok: true, outfit });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+          if (request.method === "DELETE") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            const cleared = await clearOutfit(bucket, prefix, persona.id);
+            return json({ ok: true, cleared });
+          }
+        }
+
+        // GET /api/daily-status?personaId=<id>&tzOffset=480&refresh=0|1
+        if (pathname === "/api/daily-status" && request.method === "GET") {
+          const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+          if ("response" in persona) return persona.response;
+          const tzOffset = clampTimezoneOffsetMinutes(url.searchParams.get("tzOffset"), 480);
+          const refreshParam = url.searchParams.get("refresh");
+          const forceRefresh = refreshParam === "1" || refreshParam === "true";
+          const nowMs = Date.now();
+          const today = formatDateAtOffset(nowMs, tzOffset);
+          const currentSlot = resolveDailySlotKey(nowMs, tzOffset);
+
+          if (!forceRefresh) {
+            const cached = await readDailyStatus(bucket, prefix, persona.id);
+            if (cached && cached.date === today) {
+              return json({
+                ok: true,
+                dailyStatus: cached,
+                cached: true,
+                currentSlot,
+                currentLabel: DAILY_SLOT_LABELS[currentSlot],
+                currentText: cached.slots[currentSlot]
+              });
+            }
+          }
+
+          const [vault, outfit, resolved] = await Promise.all([
+            loadPersonaVault(bucket, prefix, persona.id),
+            readOutfit(bucket, prefix, persona.id),
+            loadRuntimeConfig(env)
+          ]);
+          if (!vault) {
+            return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
+          }
+
+          const generated = await generateDailyStatus(resolved.config, vault, {
+            date: today,
+            timezoneOffsetMinutes: tzOffset,
+            outfit
+          });
+          const saved = await saveDailyStatus(bucket, prefix, generated);
+          return json({
+            ok: true,
+            dailyStatus: saved,
+            cached: false,
+            currentSlot,
+            currentLabel: DAILY_SLOT_LABELS[currentSlot],
+            currentText: saved.slots[currentSlot]
           });
         }
 
@@ -554,17 +662,26 @@ async function handleRequest(
             typeof chatBody.sessionId === "string" && isValidId(chatBody.sessionId.trim())
               ? chatBody.sessionId.trim()
               : "";
-          const [vault, existingSession, resolved] = await Promise.all([
+          const [vault, existingSession, outfit, dailyStatus, resolved] = await Promise.all([
             loadPersonaVault(bucket, prefix, persona.id),
             sessionId ? loadSession(bucket, prefix, persona.id, sessionId) : Promise.resolve(null),
+            readOutfit(bucket, prefix, persona.id),
+            readDailyStatus(bucket, prefix, persona.id),
             loadRuntimeConfig(env)
           ]);
           if (!vault) {
             return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
           }
+          const validDailyStatus =
+            dailyStatus &&
+            dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
+              ? dailyStatus
+              : null;
           return streamCompatibleChat(resolved.config, vault, { ...chatBody, personaId: persona.id }, {
             signal: request.signal,
             session: existingSession,
+            outfit,
+            dailyStatus: validDailyStatus,
             onCompleted: sessionId
               ? (turn) => {
                   if (!turn.rollingSummaryPlan.shouldSummarize) return;

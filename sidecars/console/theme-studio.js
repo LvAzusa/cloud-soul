@@ -293,7 +293,7 @@ function saveLocalTheme(settings) {
   }
 }
 
-function applyThemeSettings(settings, resolveWallpaperUrl) {
+function applyThemeSettings(settings, resolveWallpaperUrl, resolveWallpaperThumbUrl) {
   const merged = { ...buildDefaultTheme(settings?.presetId || "ethereal"), ...(settings || {}) };
   const preset = getPresetById(merged.presetId);
   const pal = preset.palette;
@@ -393,14 +393,29 @@ function applyThemeSettings(settings, resolveWallpaperUrl) {
     root.style.setProperty(k, v);
   }
 
-  // Optional custom wallpaper layer
+  // Optional custom wallpaper layer (full-res original on top, optional cached thumb underneath for instant paint)
   const wpEl = document.getElementById("wallpaperLayer");
   if (wpEl) {
     if (merged.wallpaperAssetId && typeof resolveWallpaperUrl === "function") {
-      wpEl.style.backgroundImage = `url("${resolveWallpaperUrl(merged.wallpaperAssetId)}")`;
-      wpEl.style.opacity = String(Math.min(0.48, Math.max(0.04, Number(merged.wallpaperOpacity ?? 16) / 100)));
-      wpEl.style.filter = `blur(${Math.min(20, Math.max(0, Number(merged.wallpaperBlur ?? 6)))}px) scale(1.06)`;
-      wpEl.style.display = "block";
+      const fullUrl = resolveWallpaperUrl(merged.wallpaperAssetId);
+      const thumbFallback =
+        typeof resolveWallpaperThumbUrl === "function"
+          ? resolveWallpaperThumbUrl(merged.wallpaperAssetId)
+          : "";
+      const layers = [];
+      if (fullUrl) layers.push(`url("${String(fullUrl).replace(/"/g, "%22")}")`);
+      if (thumbFallback && thumbFallback !== fullUrl) {
+        layers.push(`url("${String(thumbFallback).replace(/"/g, "%22")}")`);
+      }
+      if (layers.length > 0) {
+        wpEl.style.backgroundImage = layers.join(", ");
+        wpEl.style.opacity = String(Math.min(0.48, Math.max(0.04, Number(merged.wallpaperOpacity ?? 16) / 100)));
+        wpEl.style.filter = `blur(${Math.min(20, Math.max(0, Number(merged.wallpaperBlur ?? 6)))}px) scale(1.06)`;
+        wpEl.style.display = "block";
+      } else {
+        wpEl.style.backgroundImage = "none";
+        wpEl.style.display = "none";
+      }
     } else {
       wpEl.style.backgroundImage = "none";
       wpEl.style.display = "none";

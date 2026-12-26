@@ -201,6 +201,11 @@ function assetDownloadUrl(assetId) {
     (urlToken ? `?token=${encodeURIComponent(urlToken)}` : "");
 }
 
+function assetBlobUrl(assetId) {
+  return `./api/assets/${encodeURIComponent(assetId)}/blob` +
+    (urlToken ? `?token=${encodeURIComponent(urlToken)}` : "");
+}
+
 function assetThumbUrl(assetId) {
   return `./api/assets/${encodeURIComponent(assetId)}/thumb` +
     (urlToken ? `?token=${encodeURIComponent(urlToken)}` : "");
@@ -679,7 +684,7 @@ const persistThemeToServer = debounce(async (settings) => {
 }, 400);
 
 function setTheme(next, syncServer = true) {
-  state.theme = applyThemeSettings(next, assetThumbUrl);
+  state.theme = applyThemeSettings(next, assetBlobUrl, assetThumbUrl);
   saveLocalTheme(state.theme);
   if (syncServer) persistThemeToServer(state.theme);
 }

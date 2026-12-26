@@ -5940,6 +5940,377 @@ button.lb-tool:hover {
 }
 
 /* --------------------------------------------------------------------------
+   Batch 2: Wardrobe Outfit, R2 Stickers & Daily Status Routine
+   -------------------------------------------------------------------------- */
+
+.subtitle.is-daily-status {
+  cursor: pointer;
+  color: var(--accent-soft);
+  transition: opacity 0.18s ease;
+}
+
+.subtitle.is-daily-status:hover {
+  opacity: 0.85;
+}
+
+.msg-stickers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.msg-user .msg-stickers {
+  justify-content: flex-end;
+}
+
+.msg-sticker-btn {
+  display: inline-block;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 16px;
+  cursor: pointer;
+  transition: transform 0.2s var(--ease-spring);
+}
+
+.msg-sticker-btn:hover {
+  transform: scale(1.04);
+}
+
+.msg-sticker-img {
+  display: block;
+  max-width: 148px;
+  max-height: 148px;
+  width: auto;
+  height: auto;
+  border-radius: 16px;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 14px rgba(5, 4, 18, 0.28));
+}
+
+.sticker-tray {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--surface-hover);
+  box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
+}
+
+.sticker-tray[hidden] {
+  display: none;
+}
+
+.sticker-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.sticker-tray-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sticker-tray-title .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-soft);
+}
+
+.sticker-tray-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sticker-tray-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+  gap: 8px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.sticker-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  transition: transform 0.18s var(--ease-spring), border-color 0.18s ease, background 0.18s ease;
+}
+
+.sticker-tile:hover {
+  transform: translateY(-2px);
+  border-color: rgba(var(--accent-rgb), 0.35);
+  background: var(--surface);
+}
+
+.sticker-tile img {
+  width: 56px;
+  height: 56px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+
+.sticker-tile span {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticker-tray-empty {
+  grid-column: 1 / -1;
+  padding: 12px 6px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.upload-sticker-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.asset-card.is-wearing {
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.72), var(--glass-shadow);
+}
+
+.thumb-flag.wearing {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #ffffff;
+}
+
+.thumb-flag.sticker-flag {
+  background: rgba(20, 17, 35, 0.72);
+  color: var(--accent-soft);
+}
+
+.badge.wearing-pill {
+  background: rgba(var(--accent-rgb), 0.22);
+  color: var(--accent-soft);
+}
+
+.badge.sticker-pill {
+  background: rgba(var(--secondary-rgb), 0.18);
+  color: var(--accent-2);
+}
+
+.lb-tool.is-outfit-cta {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.32), rgba(var(--secondary-rgb), 0.26));
+  color: var(--text);
+}
+
+.lb-tool.is-wearing {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: rgba(var(--accent-rgb), 0.2);
+  color: var(--accent-soft);
+}
+
+.profile-outfit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+  border-radius: var(--radius-sm);
+  background: rgba(var(--accent-rgb), 0.09);
+}
+
+.profile-outfit-row[hidden] {
+  display: none;
+}
+
+.profile-outfit-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.profile-outfit-thumb {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 auto;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid var(--border-strong);
+}
+
+.profile-outfit-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.profile-outfit-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--accent-soft);
+}
+
+.profile-outfit-kicker .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.profile-outfit-copy strong {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-outfit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.daily-status-card {
+  padding: 14px 15px;
+  gap: 10px;
+}
+
+.daily-status-head {
+  gap: 8px;
+}
+
+.daily-status-date {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.daily-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+}
+
+.daily-refresh-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.daily-refresh-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.daily-refresh-btn .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.daily-status-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.daily-slot-item {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius-sm) + 2px);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.daily-slot-item.is-past {
+  opacity: 0.86;
+}
+
+.daily-slot-item.is-current {
+  border-color: rgba(var(--accent-rgb), 0.44);
+  background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.14), rgba(var(--secondary-rgb), 0.08));
+  color: var(--text);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+
+.daily-slot-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 42px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.daily-slot-item.is-current .daily-slot-badge {
+  border-color: transparent;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #ffffff;
+}
+
+.daily-slot-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.daily-status-foot {
+  margin: 2px 2px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: right;
+  opacity: 0.78;
+}
+
+/* --------------------------------------------------------------------------
    Reduced motion (OS setting or Theme Studio toggle)
    -------------------------------------------------------------------------- */
 

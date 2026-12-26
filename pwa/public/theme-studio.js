@@ -571,6 +571,7 @@ function applyThemeToDom(settings) {
   const wallpaper = document.getElementById("wallpaperLayer");
   if (wallpaper) {
     let url = "";
+    let thumbFallback = "";
     if (normalized.wallpaperAssetId && typeof options.resolveWallpaperUrl === "function") {
       try {
         url = options.resolveWallpaperUrl(normalized.wallpaperAssetId) || "";
@@ -578,8 +579,20 @@ function applyThemeToDom(settings) {
         url = "";
       }
     }
-    if (url) {
-      wallpaper.style.backgroundImage = `url("${String(url).replace(/"/g, "%22")}")`;
+    if (normalized.wallpaperAssetId && typeof options.resolveWallpaperThumbUrl === "function") {
+      try {
+        thumbFallback = options.resolveWallpaperThumbUrl(normalized.wallpaperAssetId) || "";
+      } catch {
+        thumbFallback = "";
+      }
+    }
+    const bgLayers = [];
+    if (url) bgLayers.push(`url("${String(url).replace(/"/g, "%22")}")`);
+    if (thumbFallback && thumbFallback !== url) {
+      bgLayers.push(`url("${String(thumbFallback).replace(/"/g, "%22")}")`);
+    }
+    if (bgLayers.length > 0) {
+      wallpaper.style.backgroundImage = bgLayers.join(", ");
       wallpaper.style.opacity = String(
         clamp(Number(normalized.wallpaperOpacity) / 100, 0.04, 0.55).toFixed(2)
       );
@@ -869,9 +882,13 @@ function renderWallpaperStrip(settings) {
     </button>`;
     for (const asset of list) {
       let url = "";
-      if (typeof options.resolveWallpaperUrl === "function") {
+      const thumbResolver =
+        typeof options.resolveWallpaperThumbUrl === "function"
+          ? options.resolveWallpaperThumbUrl
+          : options.resolveWallpaperUrl;
+      if (typeof thumbResolver === "function") {
         try {
-          url = options.resolveWallpaperUrl(asset.id) || "";
+          url = thumbResolver(asset.id) || "";
         } catch {
           url = "";
         }

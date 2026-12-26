@@ -284,6 +284,16 @@ test(
       assert.equal(thumb.headers["x-content-type-options"], "nosniff");
       assert.equal(thumb.headers["content-security-policy"], "sandbox");
 
+      const blob = await request(port, {
+        path: `/api/assets/${encodeURIComponent(asset.id)}/blob`,
+        headers: auth
+      });
+      assert.equal(blob.status, 200);
+      assert.equal(blob.headers["content-type"], "application/octet-stream");
+      assert.equal(blob.headers["content-disposition"], "inline");
+      assert.equal(blob.headers["x-content-type-options"], "nosniff");
+      assert.equal(blob.headers["content-security-policy"], "sandbox");
+
       // S3 test failure surfaces the real error string with a non-2xx status (not "HTTP 200").
       const saveS3 = await request(port, {
         method: "POST",

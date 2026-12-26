@@ -24,6 +24,7 @@ import {
 } from "../src/auth.ts";
 import {
   buildHandoffFallback,
+  extractStickerCatalog,
   generateRollingSummary,
   MemoryTagFilter,
   orderCandidateEndpoints,
@@ -32,6 +33,7 @@ import {
   planRollingSummary,
   resetLlmRouterState,
   selectActiveContextWindow,
+  StickerTagFilter,
   streamCompatibleChat,
   stripHistoricalImages,
   summarizeHandoffFromChat,
@@ -41,10 +43,13 @@ import {
   listSessions,
   loadPersonaVault,
   loadSession,
+  readDailyStatus,
   readHandoff,
+  readOutfit,
   saveMemory,
   saveSession,
-  sniffRasterImageMime
+  sniffRasterImageMime,
+  uploadAsset
 } from "../src/vault.ts";
 import worker from "../src/worker.ts";
 
@@ -2249,4 +2254,279 @@ test("Batch 1: R2 ETag CAS retries preserve every concurrent event append and se
   );
   const idx = await listSessions(bucket, "cloud-soul", "luna", { includeArchived: true });
   assert.equal(idx.sessions.length, 5);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Batch 2 (v0.7.0): Wardrobe outfit, R2 stickers, lazy daily status routine
+// ---------------------------------------------------------------------------
+
+test("Batch 2: outfit PUT/GET/DELETE persists to R2 and injects Current Outfit into chat prompt", async () => {
+  resetLlmRouterState();
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  // Upload an outfit portrait asset (valid PNG magic bytes).
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const uploaded = await uploadAsset(bucket, "cloud-soul", {
+    personaId: "luna",
+    deviceId: "mobile-pwa",
+    filename: "xmas-dress.png",
+    mimeType: "image/png",
+    bytes: pngBytes,
+    summary: "毛茸茸红金圣诞限定小裙子",
+    tags: ["立绘", "新衣服", "圣诞限定"]
+  });
+
+  const putRes = await callWorker(
+    env,
+    "/api/outfit",
+    jsonInit("PUT", {
+      personaId: "luna",
+      outfitAssetId: uploaded.asset.id,
+      label: "圣诞限定红金礼裙",
+      themePresetId: "ethereal",
+      accent: "#fb7185",
+      secondary: "#e8c170"
+    })
+  );
+  assert.equal(putRes.res.status, 200);
+  assert.equal(putRes.body.outfit.outfitAssetId, uploaded.asset.id);
+  assert.equal(putRes.body.outfit.accent, "#fb7185");
+
+  const stored = await readOutfit(bucket, "cloud-soul", "luna");
+  assert.ok(stored);
+  assert.equal(stored.label, "圣诞限定红金礼裙");
+
+  const vaultRes = await callWorker(env, "/api/vault?personaId=luna");
+  assert.equal(vaultRes.body.vault.outfit.label, "圣诞限定红金礼裙");
+
+  await withMockFetch(
+    () => sseResponse(["今天穿的是红金圣诞限定小裙子呀~"]),
+    async (calls) => {
+      const chatRes = await callWorker(
+        env,
+        "/api/chat",
+        jsonInit("POST", {
+          personaId: "luna",
+          messages: [{ role: "user", content: "你今天穿的什么？" }]
+        })
+      );
+      assert.equal(chatRes.res.status, 200);
+      const sysPrompt = calls[0].body.messages[0].content;
+      assert.ok(sysPrompt.includes("## Current Outfit & Styling"));
+      assert.ok(sysPrompt.includes("圣诞限定红金礼裙"));
+      assert.ok(sysPrompt.includes("毛茸茸红金圣诞限定小裙子"));
+    }
+  );
+
+  // Clearing outfit removes personas/luna/outfit.json and stops prompt injection.
+  const delRes = await callWorker(env, "/api/outfit?personaId=luna", { method: "DELETE" });
+  assert.equal(delRes.res.status, 200);
+  assert.equal(delRes.body.cleared, true);
+  assert.equal(await readOutfit(bucket, "cloud-soul", "luna"), null);
+});
+
+test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucination filtering & session persistence", async () => {
+  resetLlmRouterState();
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  const png1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 10, 20, 30, 40]);
+  const png2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 50, 60, 70, 80]);
+  const stickerUp = await uploadAsset(bucket, "cloud-soul", {
+    personaId: "luna",
+    deviceId: "mobile-pwa",
+    filename: "cat-happy.png",
+    mimeType: "image/png",
+    bytes: png1,
+    summary: "开心贴贴",
+    tags: ["sticker", "开心", "贴贴"]
+  });
+  await uploadAsset(bucket, "cloud-soul", {
+    personaId: "luna",
+    deviceId: "mobile-pwa",
+    filename: "normal-photo.png",
+    mimeType: "image/png",
+    bytes: png2,
+    summary: "普通风景照",
+    tags: ["风景"]
+  });
+
+  // Only assets with sticker tag enter catalog.
+  const hydrated = await loadPersonaVault(bucket, "cloud-soul", "luna");
+  const catalog = extractStickerCatalog(hydrated.assets);
+  assert.equal(catalog.length, 1);
+  assert.equal(catalog[0].id, stickerUp.asset.id);
+
+  // Unit check: StickerTagFilter strips split tags and rejects unapproved IDs.
+  const sf = new StickerTagFilter({ allowedIds: [stickerUp.asset.id] });
+  let clean = "";
+  clean += sf.feed("晚安呀~ <sti");
+  clean += sf.feed(`cker:${stickerUp.asset.id}>`);
+  clean += sf.feed("<sticker:invented-hallucination>！");
+  clean += sf.flush();
+  assert.equal(clean, "晚安呀~ ！");
+  assert.deepEqual(sf.takeStickerIds(), [stickerUp.asset.id]);
+
+  // End-to-end streaming test through POST /api/chat with user sticker + assistant sticker + memory card.
+  await withMockFetch(
+    () =>
+      sseResponse([
+        "贴贴！<sti",
+        `cker:${stickerUp.asset.id}><sticker:nonexistent-id>\n<cloud_soul_memory>`,
+        '{"title":"2026-12-26 13:00 贴贴表情包","mood":"开心","tags":["贴纸"],"importance":4,"content":"互发表情包很开心。"}</cloud_soul_memory>'
+      ]),
+    async (calls) => {
+      const res = await callWorker(
+        env,
+        "/api/chat",
+        jsonInit("POST", {
+          personaId: "luna",
+          messages: [
+            {
+              id: "u-stk-1",
+              role: "user",
+              content: "",
+              stickers: [{ assetId: stickerUp.asset.id, sha256: stickerUp.asset.sha256, label: "开心 · 贴贴" }]
+            }
+          ]
+        })
+      );
+      assert.equal(res.res.status, 200);
+      const sentSys = calls[0].body.messages[0].content;
+      assert.ok(sentSys.includes("## Optional Sticker Reaction"));
+      assert.ok(sentSys.includes(stickerUp.asset.id));
+      assert.ok(calls[0].body.messages[1].content.includes("[发送了表情包：开心 · 贴贴]"));
+
+      const events = parseSse(res.text);
+      const deltaText = events.filter((e) => e.type === "delta").map((e) => e.content).join("");
+      assert.equal(deltaText.includes("<sticker:"), false);
+      assert.equal(deltaText.includes("cloud_soul_memory"), false);
+      assert.equal(deltaText.trim(), "贴贴！");
+
+      const stickerEvents = events.filter((e) => e.type === "sticker");
+      assert.equal(stickerEvents.length, 1);
+      assert.equal(stickerEvents[0].sticker.assetId, stickerUp.asset.id);
+      assert.equal(stickerEvents[0].sticker.sha256, stickerUp.asset.sha256);
+
+      const memEvent = events.find((e) => e.type === "memory_proposal");
+      assert.ok(memEvent);
+    }
+  );
+
+  // Stickers round-trip cleanly in R2 cloud sessions.
+  const saveRes = await callWorker(
+    env,
+    "/api/sessions/sess-sticker",
+    jsonInit("PUT", {
+      personaId: "luna",
+      session: {
+        title: "贴纸会话",
+        createdAt: 1000,
+        updatedAt: 2000,
+        messages: [
+          {
+            id: "a-stk-1",
+            role: "assistant",
+            content: "贴贴！",
+            ts: 1001,
+            stickers: [{ assetId: stickerUp.asset.id, sha256: stickerUp.asset.sha256, label: "开心" }]
+          }
+        ]
+      }
+    })
+  );
+  assert.equal(saveRes.res.status, 200);
+  const loaded = await loadSession(bucket, "cloud-soul", "luna", "sess-sticker");
+  assert.equal(loaded.messages[0].stickers.length, 1);
+  assert.equal(loaded.messages[0].stickers[0].assetId, stickerUp.asset.id);
+});
+
+test("Batch 2: daily-status lazily generates once per day, caches in R2 (0 extra LLM calls), and injects into chat", async () => {
+  resetLlmRouterState();
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const vault = makeVault();
+  seedPersona(bucket, vault.persona);
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    summaryEndpointId: "fallback-1"
+  });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  let summaryCalls = 0;
+  await withMockFetch(
+    (url) => {
+      if (url.includes("fallback.test")) {
+        summaryCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    morning: "窝在窗边喝热拿铁顺手记手账",
+                    afternoon: "蜷在沙发上听雨看窗外飘雪",
+                    evening: "点亮暖黄小台灯等你回家聊天",
+                    night: "裹着星夜睡衣数星星等你道晚安"
+                  })
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return sseResponse(["确实正窝在屋里呢~"]);
+    },
+    async (calls) => {
+      // 1st request generates and caches to R2.
+      const first = await callWorker(env, "/api/daily-status?personaId=luna&tzOffset=480");
+      assert.equal(first.res.status, 200);
+      assert.equal(first.body.cached, false);
+      assert.equal(first.body.dailyStatus.source, "llm");
+      assert.equal(first.body.dailyStatus.slots.afternoon, "蜷在沙发上听雨看窗外飘雪");
+      assert.equal(summaryCalls, 1);
+
+      const persisted = await readDailyStatus(bucket, "cloud-soul", "luna");
+      assert.ok(persisted);
+      assert.equal(persisted.slots.night, "裹着星夜睡衣数星星等你道晚安");
+
+      // 2nd request on same calendar date hits R2 cache with ZERO extra LLM calls.
+      const second = await callWorker(env, "/api/daily-status?personaId=luna&tzOffset=480");
+      assert.equal(second.res.status, 200);
+      assert.equal(second.body.cached, true);
+      assert.equal(summaryCalls, 1, "subsequent opens on the same day must use R2 cache");
+
+      // Chat prompt automatically receives Today's Status & Routine.
+      const chatRes = await callWorker(
+        env,
+        "/api/chat",
+        jsonInit("POST", {
+          personaId: "luna",
+          messages: [{ role: "user", content: "你在干嘛呢？" }]
+        })
+      );
+      assert.equal(chatRes.res.status, 200);
+      const chatCall = calls.find((c) => c.url.includes("primary.test"));
+      assert.ok(chatCall.body.messages[0].content.includes("## Today's Status & Routine"));
+
+      // Explicit refresh=1 forces a regeneration.
+      const refreshed = await callWorker(env, "/api/daily-status?personaId=luna&tzOffset=480&refresh=1");
+      assert.equal(refreshed.res.status, 200);
+      assert.equal(refreshed.body.cached, false);
+      assert.equal(summaryCalls, 2);
+    }
+  );
 });

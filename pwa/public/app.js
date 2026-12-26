@@ -36,6 +36,14 @@ const APPROVAL_STATUS = {
 
 const MAX_CHAT_ATTACHMENTS = 4;
 const RECENT_IMAGE_USER_TURNS = 3;
+const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
+const DAILY_SLOT_ORDER = ["morning", "afternoon", "evening", "night"];
+const DAILY_SLOT_LABELS = {
+  morning: "上午",
+  afternoon: "午后",
+  evening: "夜晚",
+  night: "深夜"
+};
 
 const memoryStorageFallback = new Map();
 function storageGet(key) {
@@ -105,7 +113,9 @@ const state = {
   // UI
   currentTab: "chat",
   lightboxAssetId: null,
-  approvalDraft: null
+  approvalDraft: null,
+  dailyStatusLoading: false,
+  outfitSaving: false
 };
 
 const modalCloseTimers = new Map();
@@ -556,12 +566,25 @@ function normalizeStoredSession(raw) {
       const cleanedImages = Array.isArray(m.images)
         ? m.images.map(normalizeImageEntry).filter(Boolean)
         : [];
+      const cleanedStickers = Array.isArray(m.stickers)
+        ? m.stickers
+            .filter((s) => s && typeof s.assetId === "string" && s.assetId.trim())
+            .slice(0, 4)
+            .map((s) => ({
+              assetId: String(s.assetId).trim(),
+              ...(typeof s.sha256 === "string" && ASSET_SHA256_RE.test(s.sha256)
+                ? { sha256: s.sha256.toLowerCase() }
+                : {}),
+              ...(typeof s.label === "string" && s.label.trim() ? { label: s.label.trim() } : {})
+            }))
+        : [];
       return {
         id: String(m.id || uid("m")),
         role: m.role,
         content: typeof m.content === "string" ? m.content : "",
         ts: Number(m.ts) || Date.now(),
         ...(cleanedImages.length ? { images: cleanedImages } : {}),
+        ...(cleanedStickers.length ? { stickers: cleanedStickers } : {}),
         ...(m.reasoning ? { reasoning: String(m.reasoning) } : {}),
         ...(Number.isFinite(Number(m.reasoningMs)) && Number(m.reasoningMs) > 0
           ? { reasoningMs: Number(m.reasoningMs) }
@@ -642,7 +665,8 @@ function serializeSessionForStorage(session) {
       ...m,
       ...(Array.isArray(m.images) && m.images.length
         ? { images: m.images.map(serializeImageForPersistence).filter(Boolean) }
-        : {})
+        : {}),
+      ...(Array.isArray(m.stickers) && m.stickers.length ? { stickers: m.stickers.slice(0, 4) } : {})
     }))
   };
 }
@@ -673,6 +697,7 @@ function serializeSessionForCloud(session) {
       ...(Array.isArray(m.images) && m.images.length
         ? { images: m.images.map(serializeImageForPersistence).filter(Boolean) }
         : {}),
+      ...(Array.isArray(m.stickers) && m.stickers.length ? { stickers: m.stickers.slice(0, 4) } : {}),
       ...(m.reasoning ? { reasoning: m.reasoning } : {}),
       ...(m.reasoningMs ? { reasoningMs: m.reasoningMs } : {}),
       ...(m.partial ? { partial: true } : {}),
@@ -1103,7 +1128,7 @@ function positionSessionMenu() {
   const margin = 12;
   const panelWidth = Math.min(330, window.innerWidth - margin * 2);
   const left = Math.max(margin, Math.min(rect.left, window.innerWidth - panelWidth - margin));
-  const top = Math.max(margin, rect.bottom + 8);
+  const top = Math.max(margin, rect.bottom + 6);
   const availableHeight = Math.max(180, window.innerHeight - top - 20);
   panel.style.left = `${Math.round(left)}px`;
   panel.style.top = `${Math.round(top)}px`;
@@ -1252,6 +1277,342 @@ async function deleteSession(id) {
 
 function findAsset(id) {
   return (state.vault?.assets || []).find((a) => a.id === id) || null;
+}
+
+function isStickerAssetClient(asset) {
+  if (!asset || asset.archived) return false;
+  return Array.isArray(asset.tags) && asset.tags.some((t) => STICKER_TAG_RE.test(String(t || "").trim()));
+}
+
+function getStickerAssets() {
+  return (state.vault?.assets || []).filter(isStickerAssetClient);
+}
+
+function getStickerLabel(asset) {
+  if (!asset) return "贴纸";
+  const moodTags = (asset.tags || [])
+    .map((t) => String(t || "").trim())
+    .filter((t) => t && !STICKER_TAG_RE.test(t));
+  if (moodTags.length > 0) return moodTags.slice(0, 2).join(" · ");
+  if (asset.summary && asset.summary.trim()) return truncate(asset.summary.trim(), 20);
+  return truncate((asset.filename || "贴纸").replace(/\.[^.]+$/, ""), 18);
+}
+
+function suggestOutfitTheme(asset) {
+  const hay = `${asset?.filename || ""} ${asset?.summary || ""} ${(asset?.tags || []).join(" ")}`.toLowerCase();
+  if (/(neon|霓虹|赛博|电光|cyber)/.test(hay)) {
+    return { themePresetId: "neon", accent: "#22d3ee", secondary: "#f43f9e" };
+  }
+  if (/(hydrogen|水光|冰海|琉璃|海洋|蔚蓝|浅蓝)/.test(hay)) {
+    return { themePresetId: "hydrogen", accent: "#0284c7", secondary: "#ec4899" };
+  }
+  if (/(carbon|黑钻|高定|礼服|晚礼|黑金|曜石)/.test(hay)) {
+    return { themePresetId: "carbon", accent: "#e6c27a", secondary: "#c4b5fd" };
+  }
+  if (/(圣诞|xmas|christmas|平安夜|红金|麋鹿)/.test(hay)) {
+    return { themePresetId: "ethereal", accent: "#fb7185", secondary: "#e8c170" };
+  }
+  if (/(helium|氦|烈焰|太阳|暖阳|金焰|火焰)/.test(hay)) {
+    return { themePresetId: "carbon", accent: "#f59e0b", secondary: "#fb7185" };
+  }
+  if (/(睡衣|星夜|晚安|毛茸茸|家居)/.test(hay)) {
+    return { themePresetId: "ethereal", accent: "#8b6eff", secondary: "#ffb1c4" };
+  }
+  return { themePresetId: "ethereal", accent: "#8b6eff", secondary: "#ffb1c4" };
+}
+
+function activeDisplayAvatarAsset() {
+  const vault = state.vault;
+  if (!vault) return null;
+  const assets = vault.assets || [];
+  const outfitAssetId = vault.outfit?.outfitAssetId;
+  if (outfitAssetId) {
+    const outfitAsset = assets.find((a) => a.id === outfitAssetId && !a.archived);
+    if (outfitAsset) return outfitAsset;
+  }
+  const p = vault.persona;
+  return (
+    assets.find((a) => a.id === p?.avatarAssetId) ||
+    assets.find((a) => (a.mimeType || "").startsWith("image/") && !isStickerAssetClient(a)) ||
+    assets.find((a) => (a.mimeType || "").startsWith("image/")) ||
+    null
+  );
+}
+
+function applyOutfitTheme(outfit) {
+  if (!outfit) return;
+  const patch = {
+    followSystem: false,
+    ...(outfit.themePresetId ? { presetId: outfit.themePresetId } : {}),
+    ...(outfit.accent ? { accent: outfit.accent } : {}),
+    ...(outfit.secondary ? { secondary: outfit.secondary } : {}),
+    ...(outfit.wallpaperAssetId || outfit.outfitAssetId
+      ? { wallpaperAssetId: outfit.wallpaperAssetId || outfit.outfitAssetId }
+      : {})
+  };
+  updateThemeSettings(patch);
+}
+
+async function wearOutfitAsset(asset) {
+  if (!asset || state.outfitSaving) return;
+  if (asset.archived) {
+    showToast("已归档的资源不能换上");
+    return;
+  }
+  state.outfitSaving = true;
+  const suggested = suggestOutfitTheme(asset);
+  const label =
+    (asset.summary || "").trim().slice(0, 60) ||
+    (asset.filename || "").replace(/\.[^.]+$/, "").trim() ||
+    "新装扮";
+  const optimistic = {
+    schemaVersion: 1,
+    personaId: state.activePersonaId,
+    outfitAssetId: asset.id,
+    label,
+    description: (asset.summary || "").trim(),
+    tags: asset.tags || [],
+    ...suggested,
+    wallpaperAssetId: asset.id,
+    updatedAt: new Date().toISOString(),
+    updatedByDevice: state.health?.deviceId || "mobile-pwa"
+  };
+
+  if (state.vault) state.vault.outfit = optimistic;
+  applyOutfitTheme(optimistic);
+  renderAll();
+  if (state.lightboxAssetId === asset.id) renderLightboxActions(asset);
+
+  try {
+    const res = await api("/api/outfit", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        personaId: state.activePersonaId,
+        outfitAssetId: asset.id,
+        label,
+        description: optimistic.description,
+        tags: optimistic.tags,
+        themePresetId: suggested.themePresetId,
+        accent: suggested.accent,
+        secondary: suggested.secondary,
+        wallpaperAssetId: asset.id
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.error || "同步装扮失败");
+      return;
+    }
+    if (state.vault && data.outfit) state.vault.outfit = data.outfit;
+    renderAll();
+    if (state.lightboxAssetId === asset.id) renderLightboxActions(asset);
+    showToast(`已换上「${truncate(label, 20)}」，壁纸与主题已同步`);
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`换装同步失败：${err.message}`);
+  } finally {
+    state.outfitSaving = false;
+  }
+}
+
+async function clearCurrentOutfit() {
+  if (!state.activePersonaId || state.outfitSaving) return;
+  state.outfitSaving = true;
+  try {
+    const res = await api(
+      `/api/outfit?personaId=${encodeURIComponent(state.activePersonaId)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      showToast(await errorText(res, "恢复默认装扮失败"));
+      return;
+    }
+    if (state.vault) state.vault.outfit = null;
+    renderAll();
+    if (state.lightboxAssetId) {
+      const asset = findAsset(state.lightboxAssetId);
+      if (asset) renderLightboxActions(asset);
+    }
+    showToast("已恢复默认装扮与头像");
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`操作失败：${err.message}`);
+  } finally {
+    state.outfitSaving = false;
+  }
+}
+
+function localTimezoneOffsetMinutes() {
+  return -new Date().getTimezoneOffset();
+}
+
+function formatLocalIsoDate(offsetMinutes = localTimezoneOffsetMinutes()) {
+  const shifted = new Date(Date.now() + offsetMinutes * 60_000);
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function resolveClientDailySlot(offsetMinutes = localTimezoneOffsetMinutes()) {
+  const shifted = new Date(Date.now() + offsetMinutes * 60_000);
+  const hour = shifted.getUTCHours();
+  if (hour >= 5 && hour < 12) return "morning";
+  if (hour >= 12 && hour < 18) return "afternoon";
+  if (hour >= 18 && hour < 23) return "evening";
+  return "night";
+}
+
+function visibleDailySlotKeys(offsetMinutes = localTimezoneOffsetMinutes()) {
+  const shifted = new Date(Date.now() + offsetMinutes * 60_000);
+  const hour = shifted.getUTCHours();
+  if (hour < 5) return ["night"];
+  if (hour < 12) return ["morning"];
+  if (hour < 18) return ["morning", "afternoon"];
+  if (hour < 23) return ["morning", "afternoon", "evening"];
+  return ["morning", "afternoon", "evening", "night"];
+}
+
+function activeDailyStatusLine() {
+  const ds = state.vault?.dailyStatus;
+  if (!ds || !ds.slots) return "";
+  const today = formatLocalIsoDate(ds.timezoneOffsetMinutes ?? localTimezoneOffsetMinutes());
+  if (ds.date !== today) return "";
+  const slotKey = resolveClientDailySlot(ds.timezoneOffsetMinutes ?? localTimezoneOffsetMinutes());
+  const text = ds.slots[slotKey];
+  if (!text) return "";
+  return `${DAILY_SLOT_LABELS[slotKey] || ""} · ${text}`;
+}
+
+function updateTopBarSubtitle() {
+  const subtitleEl = document.getElementById("pageSubtitle");
+  if (!subtitleEl) return;
+  if (state.currentTab === "chat") {
+    const dailyLine = activeDailyStatusLine();
+    if (dailyLine) {
+      subtitleEl.textContent = dailyLine;
+      subtitleEl.classList.add("is-daily-status");
+      subtitleEl.title = "点击查看今日 4 时段轻日程";
+      return;
+    }
+  }
+  subtitleEl.classList.remove("is-daily-status");
+  subtitleEl.title = "";
+  const meta = TAB_META[state.currentTab];
+  if (meta) subtitleEl.textContent = meta.subtitle;
+}
+
+async function ensureDailyStatus(options = {}) {
+  const personaId = state.activePersonaId;
+  if (!personaId || !state.health?.r2Bound) return;
+  const tzOffset = localTimezoneOffsetMinutes();
+  const today = formatLocalIsoDate(tzOffset);
+  const existing = state.vault?.dailyStatus;
+  if (!options.forceRefresh && existing && existing.date === today) {
+    renderDailyStatusCard();
+    updateTopBarSubtitle();
+    return;
+  }
+  if (state.dailyStatusLoading) return;
+  state.dailyStatusLoading = true;
+  renderDailyStatusCard();
+  try {
+    const res = await api(
+      `/api/daily-status?personaId=${encodeURIComponent(personaId)}&tzOffset=${encodeURIComponent(String(tzOffset))}${options.forceRefresh ? "&refresh=1" : ""}`
+    );
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (state.activePersonaId !== personaId) return;
+    if (state.vault && data.dailyStatus) {
+      state.vault.dailyStatus = data.dailyStatus;
+      updateTopBarSubtitle();
+      renderDailyStatusCard();
+      if (options.forceRefresh) showToast("今日状态已刷新");
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) console.error("ensureDailyStatus failed", err);
+  } finally {
+    state.dailyStatusLoading = false;
+    renderDailyStatusCard();
+  }
+}
+
+function renderDailyStatusCard() {
+  const slotsEl = document.getElementById("dailyStatusSlots");
+  const dateEl = document.getElementById("dailyStatusDate");
+  const btn = document.getElementById("btnRefreshDailyStatus");
+  if (!slotsEl) return;
+  if (btn) btn.disabled = state.dailyStatusLoading;
+  const ds = state.vault?.dailyStatus;
+  if (!ds || !ds.slots) {
+    if (dateEl) dateEl.textContent = state.dailyStatusLoading ? "生成中…" : "今日";
+    slotsEl.innerHTML = `<p class="form-hint">${state.dailyStatusLoading ? "正在感知今日状态…" : "尚未生成今日动态，点击右上角「换一批」即可生成。"}</p>`;
+    return;
+  }
+  const tzOffset = ds.timezoneOffsetMinutes ?? localTimezoneOffsetMinutes();
+  const shortDate = /^\d{4}-\d{2}-\d{2}$/.test(ds.date) ? ds.date.slice(5) : ds.date;
+  if (dateEl) dateEl.textContent = shortDate;
+  const currentSlot = resolveClientDailySlot(tzOffset);
+  const visibleKeys = visibleDailySlotKeys(tzOffset);
+  const remainingCount = DAILY_SLOT_ORDER.length - visibleKeys.length;
+  const rowsHtml = visibleKeys
+    .map((key) => {
+      const active = key === currentSlot;
+      return `<div class="daily-slot-item ${active ? "is-current" : "is-past"}">
+        <span class="daily-slot-badge">${escapeHtml(DAILY_SLOT_LABELS[key])}</span>
+        <span class="daily-slot-text">${escapeHtml(ds.slots[key] || "")}</span>
+      </div>`;
+    })
+    .join("");
+  const footHtml =
+    remainingCount > 0
+      ? `<p class="daily-status-foot">后续时段动态将在对应时间自然解锁</p>`
+      : "";
+  slotsEl.innerHTML = rowsHtml + footHtml;
+}
+
+function renderStickerTray() {
+  const grid = document.getElementById("stickerTrayGrid");
+  if (!grid) return;
+  const stickers = getStickerAssets();
+  if (stickers.length === 0) {
+    grid.innerHTML = `<div class="sticker-tray-empty">
+      <p>还没有表情包贴纸。上传图片时勾选「存为表情包」，就能在这里一键发送，TA 也会在合适语境里发给你哦~</p>
+    </div>`;
+    return;
+  }
+  grid.innerHTML = stickers
+    .map(
+      (a) => `<button type="button" class="sticker-tile" data-send-sticker="${escapeHtml(a.id)}" title="${escapeHtml(getStickerLabel(a))}">
+        <img src="${escapeHtml(thumbUrl(a))}" alt="${escapeHtml(getStickerLabel(a))}" loading="lazy" />
+        <span>${escapeHtml(getStickerLabel(a))}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function closeStickerTray() {
+  const tray = document.getElementById("stickerTray");
+  if (tray) tray.hidden = true;
+}
+
+function toggleStickerTray() {
+  const tray = document.getElementById("stickerTray");
+  if (!tray) return;
+  const willOpen = tray.hidden;
+  if (willOpen) {
+    renderStickerTray();
+    tray.hidden = false;
+    const tools = document.getElementById("composerTools");
+    const addBtn = document.getElementById("btnComposerAdd");
+    if (tools) tools.hidden = true;
+    if (addBtn) {
+      addBtn.classList.remove("is-open");
+      addBtn.setAttribute("aria-expanded", "false");
+    }
+    requestAnimationFrame(() => scrollFeedToBottom());
+  } else {
+    tray.hidden = true;
+  }
 }
 
 function hasPendingApproval(action, targetId) {
@@ -1445,14 +1806,43 @@ function messageImageHtml(img) {
   return `<span class="msg-attachment-omitted">${svgIcon("image")}<span>${escapeHtml(truncate(label, 36))}</span></span>`;
 }
 
+function messageStickersHtml(msg) {
+  const stickers = Array.isArray(msg?.stickers) ? msg.stickers : [];
+  if (stickers.length === 0) return "";
+  const items = stickers
+    .map((s) => {
+      const asset = findAsset(s.assetId);
+      const src = asset
+        ? thumbUrl(asset)
+        : s.sha256 && state.activePersonaId && ASSET_SHA256_RE.test(s.sha256)
+          ? thumbUrl({ personaId: state.activePersonaId, sha256: s.sha256 })
+          : "";
+      if (!src) return "";
+      const label = s.label || (asset ? getStickerLabel(asset) : "贴纸");
+      return `<button type="button" class="msg-sticker-btn" data-chat-asset-id="${escapeHtml(s.assetId)}" title="${escapeHtml(label)}">
+        <img class="msg-sticker-img" src="${escapeHtml(src)}" alt="${escapeHtml(label)}" loading="lazy" />
+      </button>`;
+    })
+    .filter(Boolean)
+    .join("");
+  return items ? `<div class="msg-stickers">${items}</div>` : "";
+}
+
 function messageHtml(msg) {
   if (msg.role === "user") {
     const images = (msg.images || []).map(messageImageHtml).join("");
+    const stickers = messageStickersHtml(msg);
+    const hasBubbleBody = Boolean(images) || Boolean((msg.content || "").trim());
     return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
-      <div class="msg-bubble user-bubble">
+      ${
+        hasBubbleBody
+          ? `<div class="msg-bubble user-bubble">
         ${images ? `<div class="msg-attachments">${images}</div>` : ""}
-        <div class="msg-text">${escapeHtml(msg.content)}</div>
-      </div>
+        ${msg.content ? `<div class="msg-text">${escapeHtml(msg.content)}</div>` : ""}
+      </div>`
+          : ""
+      }
+      ${stickers}
       <div class="msg-actions">
         <button type="button" class="msg-action" data-chat-action="copy">复制</button>
         <button type="button" class="msg-action" data-chat-action="edit-resend">编辑重发</button>
@@ -1484,9 +1874,15 @@ function messageHtml(msg) {
     : "";
   const errorHtml =
     msg.error && !msg.partial ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : "";
+  const stickersHtml = messageStickersHtml(msg);
   return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
     ${reasoningHtml}
-    <div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>
+    ${
+      body || isStreaming
+        ? `<div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>`
+        : ""
+    }
+    ${stickersHtml}
     ${errorHtml}
     ${partialHtml}
     ${renderProposalCard(msg)}
@@ -1642,7 +2038,8 @@ function buildRequestMessages(session, upToMessage) {
     (m) =>
       (m.role === "user" || m.role === "assistant") &&
       ((typeof m.content === "string" && m.content.trim().length > 0) ||
-        (m.role === "user" && Array.isArray(m.images) && m.images.length > 0))
+        (m.role === "user" && Array.isArray(m.images) && m.images.length > 0) ||
+        (Array.isArray(m.stickers) && m.stickers.length > 0))
   );
   // Only include raw dataUrl on the latest RECENT_IMAGE_USER_TURNS user turns to save upload bandwidth.
   const keepImageIndexes = new Set();
@@ -1679,7 +2076,8 @@ function buildRequestMessages(session, upToMessage) {
       ...(m.id ? { id: m.id } : {}),
       role: m.role,
       content: m.content || "",
-      ...(images.length > 0 ? { images } : {})
+      ...(images.length > 0 ? { images } : {}),
+      ...(Array.isArray(m.stickers) && m.stickers.length > 0 ? { stickers: m.stickers } : {})
     };
   });
 }
@@ -1716,6 +2114,21 @@ function handleChatEvent(ev, assistant, streamMeta) {
       }
       assistant.content = (assistant.content || "") + ev.content;
       scheduleStreamingMessageDom(assistant);
+      break;
+    }
+    case "sticker": {
+      flushStreamingMessageDom();
+      if (ev.sticker && ev.sticker.assetId) {
+        if (!Array.isArray(assistant.stickers)) assistant.stickers = [];
+        if (!assistant.stickers.some((s) => s.assetId === ev.sticker.assetId)) {
+          assistant.stickers.push({
+            assetId: String(ev.sticker.assetId),
+            ...(ev.sticker.sha256 ? { sha256: String(ev.sticker.sha256) } : {}),
+            ...(ev.sticker.label ? { label: String(ev.sticker.label) } : {})
+          });
+        }
+        renderChatFeed();
+      }
       break;
     }
     case "memory_proposal": {
@@ -1839,7 +2252,12 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
     }
     if (buffer.trim()) consumeFrame(buffer);
 
-    if (!assistant.content.trim() && !assistant.error && !assistant.partial) {
+    if (
+      !assistant.content.trim() &&
+      !(Array.isArray(assistant.stickers) && assistant.stickers.length > 0) &&
+      !assistant.error &&
+      !assistant.partial
+    ) {
       assistant.error = "模型未返回正文内容，请检查模型名与端点配置。";
     }
   } catch (err) {
@@ -1886,6 +2304,43 @@ async function startNewAssistantTurn(session, opts = {}) {
   renderChatFeed();
   const requestMessages = buildRequestMessages(session, assistant);
   await runAssistantStream(session, assistant, requestMessages, opts.endpointOverride);
+}
+
+async function sendStickerMessage(asset) {
+  if (!asset || state.streaming) return;
+  const session = ensureSession();
+  const input = document.getElementById("chatInput");
+  const extraText = input ? input.value.trim() : "";
+  if (input && extraText) {
+    input.value = "";
+    autoResizeChatInput();
+  }
+  const label = getStickerLabel(asset);
+  if (session.messages.length === 0 && (!session.name || session.name === "新对话")) {
+    session.name = truncate(extraText || `表情包 · ${label}`, 24);
+  }
+  const userMsg = {
+    id: uid("u"),
+    role: "user",
+    content: extraText,
+    ts: Date.now(),
+    stickers: [
+      {
+        assetId: asset.id,
+        ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
+        label
+      }
+    ]
+  };
+  session.messages.push(userMsg);
+  session.updatedAt = Date.now();
+  session.messageCount = session.messages.length;
+  session.lastPreview = computeLastPreview(session.messages);
+  closeStickerTray();
+  saveSessions();
+  renderSessionMenu();
+  renderChatFeed();
+  await startNewAssistantTurn(session);
 }
 
 async function sendChatMessage(text) {
@@ -3068,6 +3523,8 @@ function assetCardHtml(asset) {
   const pending =
     hasPendingApproval("asset.archive", asset.id) ||
     hasPendingApproval("asset.set_avatar", asset.id);
+  const isWearing = state.vault?.outfit?.outfitAssetId === asset.id;
+  const isSticker = isStickerAssetClient(asset);
   const tagLine =
     (asset.tags || [])
       .slice(0, 3)
@@ -3075,10 +3532,19 @@ function assetCardHtml(asset) {
       .join(" · ") ||
     asset.summary ||
     "未添加标签";
-  return `<button class="asset-card" data-asset-id="${escapeHtml(asset.id)}" type="button">
+  const badgeHtml = isWearing
+    ? `<span class="thumb-flag wearing">当前穿着</span>`
+    : pending
+      ? `<span class="thumb-flag">待桌面确认</span>`
+      : asset.archived
+        ? `<span class="thumb-flag archived">已归档</span>`
+        : isSticker
+          ? `<span class="thumb-flag sticker-flag">表情包</span>`
+          : "";
+  return `<button class="asset-card ${isWearing ? "is-wearing" : ""}" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-thumb-wrap">
       <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
-      ${pending ? `<span class="thumb-flag">待桌面确认</span>` : asset.archived ? `<span class="thumb-flag archived">已归档</span>` : ""}
+      ${badgeHtml}
     </div>
     <div class="asset-scrim">
       <strong>${escapeHtml(asset.filename)}</strong>
@@ -3091,12 +3557,14 @@ function assetRowHtml(asset) {
   const pending =
     hasPendingApproval("asset.archive", asset.id) ||
     hasPendingApproval("asset.set_avatar", asset.id);
-  return `<button class="asset-row" data-asset-id="${escapeHtml(asset.id)}" type="button">
+  const isWearing = state.vault?.outfit?.outfitAssetId === asset.id;
+  const isSticker = isStickerAssetClient(asset);
+  return `<button class="asset-row ${isWearing ? "is-wearing" : ""}" data-asset-id="${escapeHtml(asset.id)}" type="button">
     <div class="asset-row-thumb">
       <img src="${escapeHtml(thumbUrl(asset))}" alt="${escapeHtml(asset.filename)}" loading="lazy" decoding="async" />
     </div>
     <div class="asset-row-info">
-      <strong>${escapeHtml(asset.filename)} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
+      <strong>${escapeHtml(asset.filename)} ${isWearing ? '<span class="badge wearing-pill">当前穿着</span>' : ""} ${isSticker ? '<span class="badge sticker-pill">表情包</span>' : ""} ${pending ? '<span class="badge pending-pill">待桌面确认</span>' : asset.archived ? '<span class="badge archived-pill">已归档</span>' : ""}</strong>
       <p>${escapeHtml(asset.summary || "暂无摘要")}</p>
       <div class="tag-row">${(asset.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join("")}</div>
     </div>
@@ -3197,7 +3665,7 @@ function renderGallery() {
   wireThumbLoading(grid);
 }
 
-function openUploadModal() {
+function openUploadModal(opts = {}) {
   if (!state.vault?.features?.allowImageUpload) {
     showToast("桌面端已关闭手机端图片上传权限");
     return;
@@ -3207,6 +3675,13 @@ function openUploadModal() {
   document.getElementById("uploadFilename").value = "";
   document.getElementById("uploadSummary").value = "";
   document.getElementById("uploadTags").value = "";
+  const stickerBox = document.getElementById("uploadAsSticker");
+  const moodWrap = document.getElementById("uploadStickerMoodWrap");
+  const moodInput = document.getElementById("uploadStickerMood");
+  const asSticker = Boolean(opts && opts.asSticker);
+  if (stickerBox) stickerBox.checked = asSticker;
+  if (moodWrap) moodWrap.hidden = !asSticker;
+  if (moodInput) moodInput.value = "";
   document.getElementById("uploadFileMeta").textContent = "尚未选择（最大 15MB）";
   document.getElementById("uploadPreviewWrap").hidden = true;
   document.getElementById("uploadError").hidden = true;
@@ -3257,7 +3732,16 @@ function renderLightboxActions(asset) {
   const avatarPending = hasPendingApproval("asset.set_avatar", asset.id);
   const archivePending = hasPendingApproval("asset.archive", asset.id);
   const isAvatar = state.vault?.persona?.avatarAssetId === asset.id;
+  const isWearing = state.vault?.outfit?.outfitAssetId === asset.id;
+  const isSticker = isStickerAssetClient(asset);
   el.innerHTML = `
+    ${
+      !asset.archived && !isSticker
+        ? isWearing
+          ? `<button type="button" class="lb-tool is-wearing" data-lb-action="clear-outfit">${svgIcon("check")}<span>穿着中 · 卸下</span></button>`
+          : `<button type="button" class="lb-tool is-outfit-cta" data-lb-action="wear-outfit">${svgIcon("hanger")}<span>换上这套</span></button>`
+        : ""
+    }
     <button type="button" class="lb-tool" data-lb-action="download">${svgIcon("download")}<span>下载原图</span></button>
     <button type="button" class="lb-tool" data-lb-action="set-wallpaper">${svgIcon("image")}<span>设为壁纸</span></button>
     <button type="button" class="lb-tool" data-lb-action="edit">${svgIcon("edit")}<span>编辑</span></button>
@@ -3607,6 +4091,7 @@ function renderStatus() {
   renderEndpoints();
   renderPersonaDetails();
   renderApprovals();
+  renderDailyStatusCard();
   const autoToggle = document.getElementById("chkAutoHandoffNewChat");
   if (autoToggle) autoToggle.checked = state.autoHandoffNewChat === true;
 }
@@ -3633,10 +4118,13 @@ function switchTab(tabId) {
       tabId === "chat" && state.vault?.persona
         ? state.vault.persona.displayName || state.vault.persona.name
         : meta.title;
-    document.getElementById("pageSubtitle").textContent = meta.subtitle;
+    updateTopBarSubtitle();
   }
   updateTabIndicator();
-  if (tabId !== "chat") closeSessionMenu();
+  if (tabId !== "chat") {
+    closeSessionMenu();
+    closeStickerTray();
+  }
   requestAnimationFrame(() => {
     updateMemorySegmentIndicator();
     if (tabId === "chat" && currentSession()?.messages?.length) scrollFeedToBottom();
@@ -3706,10 +4194,33 @@ function renderProfileHero() {
     impressionEl.textContent = impression;
     impressionEl.hidden = !impression;
   }
-  const avatarAsset =
-    (vault.assets || []).find((a) => a.id === p.avatarAssetId) ||
-    (vault.assets || []).find((a) => (a.mimeType || "").startsWith("image/"));
+  const avatarAsset = activeDisplayAvatarAsset();
   renderAvatar(avatarEl, avatarAsset);
+
+  const outfitRow = document.getElementById("profileOutfitRow");
+  if (outfitRow) {
+    const outfit = vault.outfit;
+    if (outfit && outfit.outfitAssetId) {
+      const outfitAsset = findAsset(outfit.outfitAssetId);
+      outfitRow.hidden = false;
+      outfitRow.innerHTML = `
+        <div class="profile-outfit-info">
+          ${outfitAsset ? `<img class="profile-outfit-thumb" src="${escapeHtml(thumbUrl(outfitAsset))}" alt="${escapeHtml(outfit.label)}" />` : ""}
+          <div class="profile-outfit-copy">
+            <span class="profile-outfit-kicker">${svgIcon("hanger")}当前装扮</span>
+            <strong>${escapeHtml(outfit.label)}</strong>
+          </div>
+        </div>
+        <div class="profile-outfit-actions">
+          <button type="button" class="btn-secondary btn-xs" id="btnApplyOutfitTheme">套用配色</button>
+          <button type="button" class="btn-ghost btn-xs" id="btnClearOutfit">恢复默认</button>
+        </div>
+      `;
+    } else {
+      outfitRow.hidden = true;
+      outfitRow.innerHTML = "";
+    }
+  }
 }
 
 function renderPersonaHeader() {
@@ -3729,9 +4240,7 @@ function renderPersonaHeader() {
   const displayName = p.displayName || p.name;
   document.getElementById("brandName").textContent = displayName;
 
-  const avatarAsset =
-    vault.assets.find((a) => a.id === p.avatarAssetId) ||
-    vault.assets.find((a) => (a.mimeType || "").startsWith("image/"));
+  const avatarAsset = activeDisplayAvatarAsset();
   renderAvatar(document.getElementById("brandAvatar"), avatarAsset);
   renderAvatar(document.getElementById("mobileAvatar"), avatarAsset);
 
@@ -3766,11 +4275,8 @@ function renderAll() {
   renderMemories();
   renderGallery();
   renderStatus();
-  const meta = TAB_META[state.currentTab];
-  if (meta) {
-    const subtitleEl = document.getElementById("pageSubtitle");
-    if (subtitleEl) subtitleEl.textContent = meta.subtitle;
-  }
+  renderStickerTray();
+  updateTopBarSubtitle();
   syncThemeStudioData();
 }
 
@@ -3842,6 +4348,7 @@ async function loadVaultData() {
     maybeSeedEmptySessionWithHandoff();
     renderAll();
     syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
+    ensureDailyStatus().catch(() => undefined);
     return true;
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) {
@@ -4404,6 +4911,57 @@ function setupEvents() {
     e.target.value = "";
   });
   document.getElementById("btnPickGalleryAsset").addEventListener("click", openAssetPicker);
+  const btnOpenStickerPicker = document.getElementById("btnOpenStickerPicker");
+  if (btnOpenStickerPicker) {
+    btnOpenStickerPicker.addEventListener("click", toggleStickerTray);
+  }
+  const btnCloseStickerTray = document.getElementById("btnCloseStickerTray");
+  if (btnCloseStickerTray) {
+    btnCloseStickerTray.addEventListener("click", closeStickerTray);
+  }
+  const btnUploadStickerQuick = document.getElementById("btnUploadStickerQuick");
+  if (btnUploadStickerQuick) {
+    btnUploadStickerQuick.addEventListener("click", () => {
+      closeStickerTray();
+      openUploadModal({ asSticker: true });
+    });
+  }
+  const stickerTrayGrid = document.getElementById("stickerTrayGrid");
+  if (stickerTrayGrid) {
+    stickerTrayGrid.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-send-sticker]");
+      if (!btn) return;
+      const asset = findAsset(btn.dataset.sendSticker);
+      if (asset) await sendStickerMessage(asset);
+    });
+  }
+  const subtitleEl = document.getElementById("pageSubtitle");
+  if (subtitleEl) {
+    subtitleEl.addEventListener("click", () => {
+      if (state.currentTab === "chat" && activeDailyStatusLine()) {
+        switchTab("status");
+      }
+    });
+  }
+  const btnRefreshDailyStatus = document.getElementById("btnRefreshDailyStatus");
+  if (btnRefreshDailyStatus) {
+    btnRefreshDailyStatus.addEventListener("click", () => {
+      ensureDailyStatus({ forceRefresh: true });
+    });
+  }
+  const profileOutfitRow = document.getElementById("profileOutfitRow");
+  if (profileOutfitRow) {
+    profileOutfitRow.addEventListener("click", (e) => {
+      if (e.target.closest("#btnApplyOutfitTheme")) {
+        if (state.vault?.outfit) {
+          applyOutfitTheme(state.vault.outfit);
+          showToast("已套用当前装扮的推荐壁纸与配色");
+        }
+      } else if (e.target.closest("#btnClearOutfit")) {
+        clearCurrentOutfit();
+      }
+    });
+  }
   document.getElementById("attachmentPreview").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-remove-attachment]");
     if (!btn) return;
@@ -4634,7 +5192,14 @@ function setupEvents() {
     if (asset) openLightbox(asset);
   });
 
-  document.getElementById("btnUploadAsset").addEventListener("click", openUploadModal);
+  document.getElementById("btnUploadAsset").addEventListener("click", () => openUploadModal());
+  const uploadAsSticker = document.getElementById("uploadAsSticker");
+  if (uploadAsSticker) {
+    uploadAsSticker.addEventListener("change", () => {
+      const wrap = document.getElementById("uploadStickerMoodWrap");
+      if (wrap) wrap.hidden = !uploadAsSticker.checked;
+    });
+  }
   document.getElementById("btnPickUploadFile").addEventListener("click", () => {
     const picker = document.getElementById("uploadFileInput");
     picker.value = "";
@@ -4658,12 +5223,21 @@ function setupEvents() {
     btn.disabled = true;
     btn.textContent = "上传中...";
     try {
+      const isSticker = Boolean(document.getElementById("uploadAsSticker")?.checked);
+      const moodKeywords = splitTags(document.getElementById("uploadStickerMood")?.value || "");
+      const rawTags = splitTags(document.getElementById("uploadTags").value);
+      const finalTags = isSticker
+        ? Array.from(new Set(["sticker", ...moodKeywords, ...rawTags])).slice(0, 16)
+        : rawTags;
+      const summaryVal =
+        document.getElementById("uploadSummary").value.trim() ||
+        (isSticker && moodKeywords.length > 0 ? moodKeywords.join(" / ") : "");
       const form = new FormData();
       form.append("file", draft.file, draft.file.name || "image.jpg");
       if (draft.thumbBlob) form.append("thumb", draft.thumbBlob, "thumb.webp");
       form.append("personaId", state.activePersonaId);
-      form.append("summary", document.getElementById("uploadSummary").value.trim());
-      form.append("tags", document.getElementById("uploadTags").value.trim());
+      form.append("summary", summaryVal);
+      form.append("tags", finalTags.join(", "));
       form.append("filename", document.getElementById("uploadFilename").value.trim() || draft.file.name);
       const res = await api("/api/assets", { method: "POST", body: form });
       const data = await res.json().catch(() => ({}));
@@ -4673,7 +5247,13 @@ function setupEvents() {
         return;
       }
       closeUploadModal();
-      showToast(data.deduped ? "资源库已有相同图片，已复用" : "已上传到资源库");
+      showToast(
+        data.deduped
+          ? "资源库已有相同图片，已复用"
+          : isSticker
+            ? "已存为表情包贴纸！"
+            : "已上传到资源库"
+      );
       await refreshVault();
     } catch (err) {
       if (err instanceof AuthRequiredError) return;
@@ -4737,7 +5317,11 @@ function setupEvents() {
     const asset = state.lightboxAssetId ? findAsset(state.lightboxAssetId) : null;
     if (!asset) return;
     const action = btn.dataset.lbAction;
-    if (action === "download") {
+    if (action === "wear-outfit") {
+      await wearOutfitAsset(asset);
+    } else if (action === "clear-outfit") {
+      await clearCurrentOutfit();
+    } else if (action === "download") {
       await downloadLightboxAsset();
     } else if (action === "set-wallpaper") {
       updateThemeSettings({ wallpaperAssetId: asset.id });
@@ -4975,6 +5559,11 @@ function setupEvents() {
       closeSessionMenu();
       return;
     }
+    const stickerTray = document.getElementById("stickerTray");
+    if (stickerTray && !stickerTray.hidden) {
+      closeStickerTray();
+      return;
+    }
     const closers = [
       ["themeModal", () => closeModal("themeModal")],
       ["lightboxModal", closeLightbox],
@@ -5003,6 +5592,10 @@ function setupEvents() {
 
 initThemeStudio({
   resolveWallpaperUrl: (assetId) => {
+    const asset = (state.vault?.assets || []).find((a) => a.id === assetId);
+    return asset ? blobUrl(asset) : "";
+  },
+  resolveWallpaperThumbUrl: (assetId) => {
     const asset = (state.vault?.assets || []).find((a) => a.id === assetId);
     return asset ? thumbUrl(asset) : "";
   },
