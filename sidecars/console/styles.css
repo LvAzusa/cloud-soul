@@ -2834,3 +2834,17 @@ input[type="color"] {
   border-radius: 999px;
   border-style: dashed;
 }
+
+.handoff-ai-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.handoff-source-select {
+  width: auto;
+  max-width: 220px;
+  font-size: 11.5px;
+}
+#hoDraftHint[hidden] {
+  display: none !important;
+}

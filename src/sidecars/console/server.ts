@@ -31,6 +31,11 @@ import {
 } from "../../sync/pwa-config.js";
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
 import { classifyDesktopAssets, type DesktopClassifyItemInput } from "./gallery-classifier.js";
+import {
+  summarizeDesktopHandoff,
+  type CloudSessionIndexEntry,
+  type CloudSessionPayloadLite
+} from "./handoff-summarizer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONSOLE_DIR = path.resolve(__dirname, "../../../sidecars/console");
@@ -795,6 +800,107 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       sessionId: body.sessionId
     });
     return sendJson(res, 200, { ok: true, handoff });
+  }
+
+  if (method === "GET" && pathname === "/api/handoff/sources") {
+    const personaId =
+      validateOptionalPersonaId(url.searchParams.get("personaId") || undefined) ||
+      store.getConfig().activePersonaId;
+    if (!personaId) return sendJson(res, 200, { ok: true, sessions: [] });
+    requireValidPersonaId(personaId);
+    const cfg = store.getConfig();
+    const sessions: CloudSessionIndexEntry[] = [];
+    if (cfg.s3) {
+      try {
+        const storage = new S3ObjectStorage(cfg.s3);
+        const obj = await storage.getObject(`pwa/sessions/${personaId}/index.json`);
+        if (obj) {
+          const parsed = JSON.parse(obj.body.toString("utf8")) as {
+            sessions?: CloudSessionIndexEntry[];
+          };
+          const list = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+          for (const item of list) {
+            if (!item || typeof item.id !== "string" || item.archived) continue;
+            if ((item.messageCount || 0) <= 0) continue;
+            sessions.push({
+              id: item.id,
+              title: item.title || "未命名对话",
+              updatedAt: Number(item.updatedAt) || 0,
+              messageCount: Number(item.messageCount) || 0,
+              ...(typeof item.lastPreview === "string" ? { lastPreview: item.lastPreview } : {})
+            });
+            if (sessions.length >= 8) break;
+          }
+        }
+      } catch {
+        // Cloud sessions are optional; gracefully return empty list.
+      }
+    }
+    return sendJson(res, 200, { ok: true, sessions });
+  }
+
+  if (method === "POST" && pathname === "/api/handoff/summarize") {
+    const body = await readJsonBody<{
+      personaId?: string;
+      sourceType?: "session" | "text" | "memories";
+      sessionId?: string;
+      rawText?: string;
+      sourceSessionTitle?: string;
+    }>(req);
+    const personaId =
+      validateOptionalPersonaId(body.personaId) || store.getConfig().activePersonaId;
+    if (!personaId) return sendError(res, 400, "Select or create a persona first.");
+    requireValidPersonaId(personaId);
+
+    const sourceType: "session" | "text" | "memories" =
+      body.sourceType === "session" || body.sourceType === "text" || body.sourceType === "memories"
+        ? body.sourceType
+        : "memories";
+
+    const cfg = store.getConfig();
+    let runtimeConfig: PwaRuntimeConfig | null = null;
+    const storage = cfg.s3 ? new S3ObjectStorage(cfg.s3) : null;
+    if (storage && cfg.pwaConfigKey?.trim()) {
+      try {
+        const loaded = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
+        if (loaded) runtimeConfig = loaded.config;
+      } catch {
+        runtimeConfig = null;
+      }
+    }
+
+    let session: CloudSessionPayloadLite | null = null;
+    if (sourceType === "session") {
+      const sid = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+      if (!sid || !/^[a-zA-Z0-9._-]+$/.test(sid) || sid.includes("..")) {
+        return sendError(res, 400, "Invalid sessionId.");
+      }
+      if (!storage) {
+        return sendError(res, 400, "S3/R2 storage is required to load cloud sessions.");
+      }
+      const obj = await storage.getObject(`pwa/sessions/${personaId}/${sid}.json`);
+      if (!obj) {
+        return sendError(res, 404, "Cloud session not found.");
+      }
+      session = JSON.parse(obj.body.toString("utf8")) as CloudSessionPayloadLite;
+    }
+
+    try {
+      const result = await summarizeDesktopHandoff({
+        persona: store.getPersona(personaId),
+        runtimeConfig,
+        sourceType,
+        session,
+        rawText: typeof body.rawText === "string" ? body.rawText : undefined,
+        memories: store.listMemories({ personaId, limit: 10 }),
+        existingHandoff: store.getLatestHandoff(personaId),
+        sourceSessionTitle:
+          typeof body.sourceSessionTitle === "string" ? body.sourceSessionTitle : undefined
+      });
+      return sendJson(res, 200, { ok: true, ...result });
+    } catch (err) {
+      return sendError(res, 400, err);
+    }
   }
 
   // ---- Gallery Categories & AI Auto-Classification ----

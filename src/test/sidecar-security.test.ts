@@ -405,6 +405,29 @@ test(
       assert.equal(classifyBody.source, "fallback");
       assert.deepEqual(classifyBody.items[0].moods, ["晚安"]);
       assert.deepEqual(classifyBody.items[1].moods, ["开心", "贴贴"]);
+
+      // Handoff sources & AI summarize fallback.
+      const hoSources = await request(port, {
+        path: "/api/handoff/sources?personaId=luna",
+        headers: auth
+      });
+      assert.equal(hoSources.status, 200, hoSources.body);
+      assert.ok(Array.isArray((JSON.parse(hoSources.body) as { sessions: unknown[] }).sessions));
+
+      const hoSummarize = await request(port, {
+        method: "POST",
+        path: "/api/handoff/summarize",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          personaId: "luna",
+          sourceType: "text",
+          rawText: "今天完成了双端资源库分类升级，接下来准备等额度刷新后做 Web Push 主动推送。"
+        })
+      });
+      assert.equal(hoSummarize.status, 200, hoSummarize.body);
+      const hoSumBody = JSON.parse(hoSummarize.body) as { source: string; summary: string };
+      assert.equal(hoSumBody.source, "fallback");
+      assert.ok(hoSumBody.summary.includes("双端资源库分类升级"));
     } finally {
       await stopSidecar(child);
       fs.rmSync(dir, { recursive: true, force: true });

@@ -2548,13 +2548,26 @@ function openHandoffModal() {
         <div class="muted handoff-auto-hint">开启后，新对话会自动带入上方「待接力」快照；已有对话收到新快照时仍会提示是否接入。关闭只影响新对话的自动注入。</div>
         <div class="pwa-divider"></div>
         <section class="handoff-compose-card">
-          <strong>发起新接力（跨端 / 跨对话）</strong>
-          <div class="muted handoff-auto-hint">保存后会生成一条新的「待接力」快照并同步给其他设备；旧的已完成记录会被替换。</div>
+          <div class="row between" style="gap:8px;flex-wrap:wrap">
+            <strong>发起新接力（跨端 / 跨对话）</strong>
+            <div class="row handoff-ai-bar" style="gap:6px">
+              <select id="hoDraftSource" class="handoff-source-select" aria-label="AI 提炼来源">
+                <option value="memories">近期手记与现有进度</option>
+                <option value="text">整理当前摘要框 / 粘贴文本</option>
+              </select>
+              <button id="hoAiDraft" class="btn-secondary btn-sm" type="button">
+                ${uiIcon("sparkles", 13)}
+                <span id="hoAiDraftLabel">AI 提炼</span>
+              </button>
+            </div>
+          </div>
+          <div id="hoDraftHint" class="muted handoff-auto-hint" hidden></div>
+          <div class="muted handoff-auto-hint">保存后会生成一条新的「待接力」快照并同步给其他设备；可直接从云端会话、近期手记或粘贴的对话片段一键 AI 提炼。</div>
           <label class="field">来源会话标题（可选）
             <input id="hoSourceTitle" placeholder="例如：周三晚上 · 海边的约定" value="${esc(h?.sourceSessionTitle || "")}" />
           </label>
           <label class="field">当前进度总结 *
-            <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库...">${esc(h?.summary || "")}</textarea>
+            <textarea id="hoSummary" placeholder="例如：完成了 R2 接入和 12 张立绘入库，或直接粘贴对话片段后点击上方「AI 提炼」...">${esc(h?.summary || "")}</textarea>
           </label>
           <label class="field">下一步计划（每行一条）
             <textarea id="hoSteps" style="min-height:72px" placeholder="回家在第二台电脑测试配对&#10;体验缩略图懒加载">${esc((h?.nextSteps || []).join("\n"))}</textarea>
@@ -2596,6 +2609,88 @@ function openHandoffModal() {
           toast(ok ? "已复制续聊提示" : "复制失败，请手动选择文本", ok ? "ok" : "warn");
         };
       }
+
+      // Load available R2 cloud sessions for one-click AI handoff summarize
+      const sourceSelect = body.querySelector("#hoDraftSource");
+      const aiDraftBtn = body.querySelector("#hoAiDraft");
+      const aiDraftLabel = body.querySelector("#hoAiDraftLabel");
+      const draftHint = body.querySelector("#hoDraftHint");
+      const pid = getCurrentVaultPersonaId();
+      if (sourceSelect && pid) {
+        api(`/api/handoff/sources?personaId=${encodeURIComponent(pid)}`)
+          .then((res) => {
+            const sessions = Array.isArray(res.sessions) ? res.sessions : [];
+            if (!sessions.length || !sourceSelect.isConnected) return;
+            const optsHtml =
+              sessions
+                .map(
+                  (s) =>
+                    `<option value="session:${esc(s.id)}">云端会话 · ${esc(s.title)} (${s.messageCount}条)</option>`
+                )
+                .join("") +
+              `<option value="text">整理当前摘要框 / 粘贴文本</option>` +
+              `<option value="memories">近期手记与现有进度</option>`;
+            sourceSelect.innerHTML = optsHtml;
+            sourceSelect.value = `session:${sessions[0].id}`;
+            syncNativeSelect(sourceSelect);
+          })
+          .catch(() => {});
+      }
+
+      if (aiDraftBtn && sourceSelect) {
+        aiDraftBtn.onclick = async () => {
+          const rawVal = sourceSelect.value || "memories";
+          let sourceType = "memories";
+          let sessionId;
+          if (rawVal.startsWith("session:")) {
+            sourceType = "session";
+            sessionId = rawVal.slice("session:".length);
+          } else if (rawVal === "text") {
+            sourceType = "text";
+          }
+          const rawText = body.querySelector("#hoSummary").value.trim();
+          if (sourceType === "text" && !rawText) {
+            toast("请先在「当前进度总结」里粘贴对话记录或要点，再点击 AI 提炼", "warn");
+            return;
+          }
+          aiDraftBtn.disabled = true;
+          if (aiDraftLabel) aiDraftLabel.textContent = "提炼中...";
+          if (draftHint) draftHint.hidden = true;
+          try {
+            const res = await api("/api/handoff/summarize", {
+              method: "POST",
+              body: JSON.stringify({
+                personaId: pid || undefined,
+                sourceType,
+                ...(sessionId ? { sessionId } : {}),
+                ...(sourceType === "text" ? { rawText } : {}),
+                sourceSessionTitle: body.querySelector("#hoSourceTitle").value.trim() || undefined
+              })
+            });
+            if (typeof res.summary === "string" && res.summary.trim()) {
+              body.querySelector("#hoSummary").value = res.summary.trim();
+              body.querySelector("#hoSteps").value = (Array.isArray(res.nextSteps) ? res.nextSteps : []).join("\n");
+            }
+            if (res.suggestedTitle && !body.querySelector("#hoSourceTitle").value.trim()) {
+              body.querySelector("#hoSourceTitle").value = res.suggestedTitle;
+            }
+            if (draftHint) {
+              draftHint.textContent =
+                res.source === "llm"
+                  ? `已由 ${res.endpointName || "模型"} 提炼，可修改后保存`
+                  : res.warning || "已按完整语句边界整理为草稿";
+              draftHint.hidden = false;
+            }
+            toast(res.source === "llm" ? "AI 接力摘要已生成" : "已生成整理草稿", res.source === "llm" ? "ok" : "info");
+          } catch (e) {
+            toast("AI 提炼失败：" + e.message, "err");
+          } finally {
+            aiDraftBtn.disabled = false;
+            if (aiDraftLabel) aiDraftLabel.textContent = "AI 提炼";
+          }
+        };
+      }
+
       footer.querySelector("#hoCancel").onclick = closeModal;
       footer.querySelector("#hoSave").onclick = async () => {
         const summary = body.querySelector("#hoSummary").value.trim();
