@@ -1918,15 +1918,17 @@ test("Batch 1: historical image stripping keeps last 3 user turns, fills asset s
       const userMsgs = sent.filter((m) => m.role === "user");
       assert.equal(userMsgs.length, 5);
 
-      // Turns 1 & 2 must be downgraded to pure text with semantic placeholders (no image_url).
+      // Turns 1, 2 & 3 must be downgraded to pure text with semantic placeholders (keep last 2 turns).
       assert.equal(typeof userMsgs[0].content, "string");
       assert.ok(userMsgs[0].content.includes("[历史图片：白洲月圣诞限定立绘 XmsB1.jpg]"));
       assert.ok(userMsgs[0].content.includes("[历史图片，已按上下文策略省略原图]"));
       assert.equal(typeof userMsgs[1].content, "string");
       assert.ok(userMsgs[1].content.includes("[历史图片，已按上下文策略省略原图]"));
+      assert.equal(typeof userMsgs[2].content, "string");
+      assert.ok(userMsgs[2].content.includes("[历史图片，已按上下文策略省略原图]"));
 
-      // Turns 3, 4, 5 retain their raw image_url parts (3 × 4 = 12 image_url parts total).
-      for (const idx of [2, 3, 4]) {
+      // Turns 4 & 5 retain their raw image_url parts (2 × 4 = 8 image_url parts total).
+      for (const idx of [3, 4]) {
         assert.ok(Array.isArray(userMsgs[idx].content));
         const imgParts = userMsgs[idx].content.filter((part) => part.type === "image_url");
         assert.equal(imgParts.length, 4);
@@ -1985,33 +1987,33 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
   assert.equal(orderSummaryEndpoints(withoutExplicit)[0].id, "fallback-1");
   assert.equal(orderSummaryEndpoints(withoutExplicit)[1].id, "primary");
 
-  // Pure unit checks for window selection & summary planning.
-  const history25 = Array.from({ length: 25 }, (_, i) => ({
+  // Pure unit checks for window selection & summary planning (trigger 18, chunk 10, window 16).
+  const history19 = Array.from({ length: 19 }, (_, i) => ({
     id: `m-${i + 1}`,
     role: i % 2 === 0 ? "user" : "assistant",
     content: `消息 ${i + 1}`,
     images: []
   }));
-  const noPlan = planRollingSummary(history25.slice(0, 24));
+  const noPlan = planRollingSummary(history19.slice(0, 18));
   assert.equal(noPlan.shouldSummarize, false);
-  const yesPlan = planRollingSummary(history25);
+  const yesPlan = planRollingSummary(history19);
   assert.equal(yesPlan.shouldSummarize, true);
-  assert.equal(yesPlan.chunk.length, 12);
-  assert.equal(yesPlan.nextSummarizedCount, 12);
-  assert.equal(yesPlan.nextSummarizedUpToMessageId, "m-12");
+  assert.equal(yesPlan.chunk.length, 10);
+  assert.equal(yesPlan.nextSummarizedCount, 10);
+  assert.equal(yesPlan.nextSummarizedUpToMessageId, "m-10");
 
-  const windowAfter = selectActiveContextWindow(history25, {
-    rollingSummary: "前 12 条聊了星云手账。",
-    summarizedCount: 12,
-    summarizedUpToMessageId: "m-12"
+  const windowAfter = selectActiveContextWindow(history19, {
+    rollingSummary: "前 10 条聊了星云手账。",
+    summarizedCount: 10,
+    summarizedUpToMessageId: "m-10"
   });
-  assert.equal(windowAfter.effectiveSummarizedCount, 12);
-  assert.equal(windowAfter.windowMessages.length, 13);
-  assert.equal(windowAfter.windowMessages[0].id, "m-13");
+  assert.equal(windowAfter.effectiveSummarizedCount, 10);
+  assert.equal(windowAfter.windowMessages.length, 9);
+  assert.equal(windowAfter.windowMessages[0].id, "m-11");
 
-  // Save initial 24-message session to R2, then send message #25 via POST /api/chat
-  // (24 + user #25 + assistant #26 = 26 > 24 -> schedules async rolling summary).
-  const initialMessages = history25.slice(0, 24).map((m, i) => ({ ...m, ts: 1000 + i }));
+  // Save initial 18-message session to R2, then send message #19 via POST /api/chat
+  // (18 + user #19 + assistant #20 = 20 > 18 -> schedules async rolling summary).
+  const initialMessages = history19.slice(0, 18).map((m, i) => ({ ...m, ts: 1000 + i }));
   const putRes = await callWorker(
     env,
     "/api/sessions/sess-long",
@@ -2040,7 +2042,7 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
           { status: 200, headers: { "content-type": "application/json" } }
         );
       }
-      return sseResponse(["这是第 26 条回复。"]);
+      return sseResponse(["这是第 20 条回复。"]);
     },
     async (calls) => {
       const chatRes = await callWorker(
@@ -2050,8 +2052,8 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
           personaId: "luna",
           sessionId: "sess-long",
           sessionTitle: "超长对话",
-          assistantMessageId: "m-26",
-          messages: [...initialMessages, { id: "m-25", role: "user", content: "第 25 条问题" }]
+          assistantMessageId: "m-20",
+          messages: [...initialMessages, { id: "m-19", role: "user", content: "第 19 条问题" }]
         }),
         mockCtx
       );
@@ -2073,15 +2075,15 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
       const saved = await loadSession(bucket, "cloud-soul", "luna", "sess-long");
       assert.ok(saved);
       assert.equal(saved.rollingSummary, "前情：双方讨论了星云手账与深夜计划。");
-      assert.equal(saved.summarizedCount, 12);
-      assert.equal(saved.summarizedUpToMessageId, "m-12");
+      assert.equal(saved.summarizedCount, 10);
+      assert.equal(saved.summarizedUpToMessageId, "m-10");
       assert.ok(saved.rollingSummaryUpdatedAt);
 
       const index = await listSessions(bucket, "cloud-soul", "luna", { includeArchived: true });
       assert.equal(index.sessions[0].rollingSummaryUpdatedAt, saved.rollingSummaryUpdatedAt);
 
       // Next turn through /api/chat automatically injects rollingSummary into System Prompt
-      // and trims messages prior to m-12!
+      // and trims messages prior to m-10!
       const nextTurn = await callWorker(
         env,
         "/api/chat",
@@ -2090,9 +2092,9 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
           sessionId: "sess-long",
           messages: [
             ...initialMessages,
-            { id: "m-25", role: "user", content: "第 25 条问题" },
-            { id: "m-26", role: "assistant", content: "这是第 26 条回复。" },
-            { id: "m-27", role: "user", content: "接着聊第 27 条" }
+            { id: "m-19", role: "user", content: "第 19 条问题" },
+            { id: "m-20", role: "assistant", content: "这是第 20 条回复。" },
+            { id: "m-21", role: "user", content: "接着聊第 21 条" }
           ]
         })
       );
@@ -2102,9 +2104,9 @@ test("Batch 1: rolling summary planning, endpoint selection, async ctx.waitUntil
       assert.ok(
         latestPrimaryCall.body.messages[0].content.includes("## 本次会话前情摘要\n前情：双方讨论了星云手账与深夜计划。")
       );
-      // Only messages m-13..m-27 (15 messages) + 1 system message = 16 messages sent upstream.
-      assert.equal(latestPrimaryCall.body.messages.length, 16);
-      assert.equal(latestPrimaryCall.body.messages[1].content, "消息 13");
+      // Only messages m-11..m-21 (11 messages) + 1 system message = 12 messages sent upstream.
+      assert.equal(latestPrimaryCall.body.messages.length, 12);
+      assert.equal(latestPrimaryCall.body.messages[1].content, "消息 11");
     }
   );
 });
@@ -2391,12 +2393,12 @@ test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucina
   assert.equal(cleanBare, "看招！ 和 ");
   assert.deepEqual(sfBare.takeStickerIds(), [stickerUp.asset.id, stickerUp.asset.id]);
 
-  // End-to-end streaming test through POST /api/chat with user sticker + assistant sticker + memory card.
+  // End-to-end streaming test through POST /api/chat with short code <sticker:S1> + memory card.
   await withMockFetch(
     () =>
       sseResponse([
         "贴贴！<sti",
-        `cker:${stickerUp.asset.id}><sticker:nonexistent-id>\n<cloud_soul_memory>`,
+        `cker:S1><sticker:nonexistent-id>\n<cloud_soul_memory>`,
         '{"title":"2026-12-26 13:00 贴贴表情包","mood":"开心","tags":["贴纸"],"importance":4,"content":"互发表情包很开心。"}</cloud_soul_memory>'
       ]),
     async (calls) => {
@@ -2418,7 +2420,8 @@ test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucina
       assert.equal(res.res.status, 200);
       const sentSys = calls[0].body.messages[0].content;
       assert.ok(sentSys.includes("## Optional Sticker Reaction"));
-      assert.ok(sentSys.includes(stickerUp.asset.id));
+      assert.ok(sentSys.includes("- S1:"));
+      assert.equal(sentSys.includes(stickerUp.asset.id), false, "short code S1 replaces long ULID in system prompt");
       assert.ok(calls[0].body.messages[1].content.includes("[发送了表情包：开心 · 贴贴]"));
 
       const events = parseSse(res.text);
@@ -2789,6 +2792,112 @@ test("Gallery v2: /api/assets/classify AI multimodal classification + heuristic 
       assert.ok(fbRes.body.warning);
       assert.deepEqual(fbRes.body.items[0].moods, ["晚安"]);
       assert.deepEqual(fbRes.body.items[1].moods, ["开心", "贴贴"]);
+    }
+  );
+});
+
+test("Token optimization: stable prefix-cache system prompt, timestamp on latest user turn, truncated journals & S# short codes", async () => {
+  resetLlmRouterState();
+  const config = makeConfig();
+  const longJournal = "这是一篇很长的手记内容。".repeat(45); // ~495 chars
+  const longTopic = "这是一个很长的主题设定文档。".repeat(35); // ~455 chars
+  const vault = makeVault({
+    memories: [
+      {
+        id: "mem-topic-long",
+        personaId: "luna",
+        layer: "topic",
+        title: "超长主题",
+        content: longTopic,
+        tags: ["设定"],
+        linkedAssetIds: [],
+        importance: 4,
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        deviceId: "desktop",
+        archived: false
+      },
+      {
+        id: "mem-jrn-long",
+        personaId: "luna",
+        layer: "journal",
+        title: "2026-12-25 22:00 圣诞长手记",
+        content: longJournal,
+        tags: ["手记"],
+        linkedAssetIds: [],
+        importance: 4,
+        createdAt: "2026-12-25T14:00:00.000Z",
+        updatedAt: "2026-12-25T14:00:00.000Z",
+        deviceId: "desktop",
+        archived: false
+      }
+    ],
+    assets: [
+      {
+        id: "ast-01marh1yp2ephs9hexbkb5k6wk",
+        personaId: "luna",
+        sha256: "d".repeat(64),
+        filename: "cute.png",
+        mimeType: "image/png",
+        size: 1000,
+        summary: "比心猫猫",
+        tags: ["sticker", "开心", "贴贴"],
+        category: "stickers",
+        linkedMemoryIds: [],
+        createdAt: "2026-12-26T00:00:00.000Z",
+        updatedAt: "2026-12-26T00:00:00.000Z",
+        deviceId: "mobile-pwa",
+        archived: false
+      }
+    ]
+  });
+
+  // Short code <S1> and <sticker:S1> both map back to canonical asset ID cleanly.
+  const sfShort = new StickerTagFilter({
+    allowedIds: ["ast-01marh1yp2ephs9hexbkb5k6wk"],
+    aliasMap: { S1: "ast-01marh1yp2ephs9hexbkb5k6wk" }
+  });
+  let out = "";
+  out += sfShort.feed("贴贴！<S");
+  out += sfShort.feed("1> 还有 <sticker:S1>");
+  out += sfShort.flush();
+  assert.equal(out, "贴贴！ 还有 ");
+  assert.deepEqual(sfShort.takeStickerIds(), [
+    "ast-01marh1yp2ephs9hexbkb5k6wk",
+    "ast-01marh1yp2ephs9hexbkb5k6wk"
+  ]);
+
+  // Two turns at different timestamps must produce byte-identical system prompts for Prefix Prompt Caching!
+  await withMockFetch(
+    () => sseResponse(["好的呢！"]),
+    async (calls) => {
+      const r1 = await streamCompatibleChat(config, vault, {
+        localTime: "2026/12/26 14:55:11",
+        messages: [{ role: "user", content: "下午好" }]
+      });
+      await r1.text();
+      const r2 = await streamCompatibleChat(config, vault, {
+        localTime: "2026/12/26 15:02:49",
+        messages: [
+          { role: "user", content: "下午好" },
+          { role: "assistant", content: "好的呢！" },
+          { role: "user", content: "喝茶了吗" }
+        ]
+      });
+      await r2.text();
+
+      const sys1 = calls[0].body.messages[0].content;
+      const sys2 = calls[1].body.messages[0].content;
+      assert.equal(sys1, sys2, "system prompt must remain byte-identical across turns");
+      assert.equal(sys1.includes("14:55"), false);
+      assert.equal(sys1.includes("Vault Summary"), false);
+      assert.equal(sys1.includes(longJournal), false, "long journal must be truncated");
+      assert.equal(sys1.includes(longTopic), false, "long topic must be truncated");
+
+      // Exact YYYY-MM-DD HH:mm timestamp is attached only to the latest user turn.
+      assert.equal(calls[0].body.messages[1].content, "[2026-12-26 14:55] 下午好");
+      assert.equal(calls[1].body.messages[1].content, "下午好");
+      assert.equal(calls[1].body.messages[3].content, "[2026-12-26 15:02] 喝茶了吗");
     }
   );
 });

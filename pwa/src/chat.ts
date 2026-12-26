@@ -92,10 +92,14 @@ function jsonError(status: number, message: string, code?: string): Response {
 
 export const MAX_IMAGES_PER_MESSAGE = 4;
 export const MAX_IMAGE_DATA_URL_CHARS = 4_000_000;
-export const RECENT_IMAGE_USER_TURNS = 3;
-export const MAX_CONTEXT_WINDOW_MESSAGES = 24;
-export const ROLLING_SUMMARY_TRIGGER_MESSAGES = 24;
-export const ROLLING_SUMMARY_CHUNK_SIZE = 12;
+export const RECENT_IMAGE_USER_TURNS = 2;
+export const MAX_CONTEXT_WINDOW_MESSAGES = 16;
+export const ROLLING_SUMMARY_TRIGGER_MESSAGES = 18;
+export const ROLLING_SUMMARY_CHUNK_SIZE = 10;
+export const MAX_TOPIC_NOTES_IN_PROMPT = 6;
+export const MAX_TOPIC_SNIPPET_CHARS = 220;
+export const MAX_RECENT_JOURNALS_IN_PROMPT = 5;
+export const MAX_JOURNAL_SNIPPET_CHARS = 180;
 const IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
@@ -467,16 +471,38 @@ export function planRollingSummary(
   };
 }
 
+export function formatCompactLocalTime(localTime?: string): string {
+  const raw = typeof localTime === "string" ? localTime.trim() : "";
+  if (!raw) return "";
+  const m = raw.match(/(\d{4})[/-](\d{1,2})[/-](\d{1,2})[ T]+(\d{1,2}):(\d{2})/);
+  if (m) {
+    return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")} ${m[4].padStart(2, "0")}:${m[5]}`;
+  }
+  return raw.slice(0, 20);
+}
+
 function buildOpenAiMessages(
   systemPrompt: string,
   history: SanitizedMessage[],
-  assets: AssetRecord[] = []
+  assets: AssetRecord[] = [],
+  localTime?: string
 ): Array<Record<string, unknown>> {
   const { messages: strippedHistory } = stripHistoricalImages(history, assets);
   const assetsById = new Map<string, AssetRecord>();
   for (const a of assets) assetsById.set(a.id, a);
+
+  let lastUserIdx = -1;
+  for (let i = strippedHistory.length - 1; i >= 0; i -= 1) {
+    if (strippedHistory[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const compactTime = formatCompactLocalTime(localTime);
+
   const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
-  for (const message of strippedHistory) {
+  for (let i = 0; i < strippedHistory.length; i += 1) {
+    const message = strippedHistory[i];
     let textContent = message.content;
     if (
       message.role === "user" &&
@@ -489,6 +515,9 @@ function buildOpenAiMessages(
         return s.label || asset?.summary?.trim() || asset?.filename || s.assetId;
       });
       textContent = `${textContent}\n[附带表情包：${labels.join("、")}]`;
+    }
+    if (i === lastUserIdx && compactTime && !textContent.startsWith(`[${compactTime}]`)) {
+      textContent = `[${compactTime}] ${textContent}`;
     }
     const rawImageUrls = message.images
       .map((img) => img.dataUrl)
@@ -509,19 +538,45 @@ function buildOpenAiMessages(
 }
 
 // ---------------------------------------------------------------------------
-// Persona system prompt
+// Persona system prompt (cache-friendly static-first layout)
 // ---------------------------------------------------------------------------
 
+function compactSingleLine(text: string, maxChars: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= maxChars) return flat;
+  return `${flat.slice(0, maxChars - 1)}…`;
+}
+
 /**
- * Assemble a compact, CloudSoul-compatible system prompt from the active persona card,
- * relationship state, core memories, topic summaries, and recent journal entries.
+ * Assemble a compact, prefix-cache-friendly CloudSoul system prompt.
+ * Static/rarely changing sections come first; volatile per-turn values (like current time)
+ * are intentionally excluded from the system prompt and attached to the latest user turn.
  */
-export function buildPersonaSystemPrompt(vault: HydratedVault, localTime?: string): string {
-  const { persona, counts } = vault;
+export function buildPersonaSystemPrompt(vault: HydratedVault, _localTime?: string): string {
+  void _localTime;
+  const { persona } = vault;
   const memories = vault.memories.filter((m) => !m.archived);
   const sections: string[] = [];
 
   sections.push((persona.systemPrompt || "").trim());
+
+  const coreMemories = memories.filter((m) => m.layer === "core");
+  if (coreMemories.length > 0) {
+    const coreText = coreMemories
+      .map((m) => `### ${m.title}\n${m.content.trim()}`)
+      .join("\n\n");
+    sections.push(`## Core Memories\n${coreText}`);
+  }
+
+  const topicMemories = memories
+    .filter((m) => m.layer === "topic")
+    .slice(0, MAX_TOPIC_NOTES_IN_PROMPT);
+  if (topicMemories.length > 0) {
+    const topicText = topicMemories
+      .map((m) => `- **${m.title}**: ${compactSingleLine(m.content, MAX_TOPIC_SNIPPET_CHARS)}`)
+      .join("\n");
+    sections.push(`## Topic Notes\n${topicText}`);
+  }
 
   if (persona.relationship) {
     const rel = persona.relationship;
@@ -534,63 +589,42 @@ export function buildPersonaSystemPrompt(vault: HydratedVault, localTime?: strin
     sections.push(relLines.join("\n"));
   }
 
-  const coreMemories = memories.filter((m) => m.layer === "core");
-  if (coreMemories.length > 0) {
-    const coreText = coreMemories
-      .map((m) => `### ${m.title}\n${m.content.trim()}`)
-      .join("\n\n");
-    sections.push(`## Core Memories\n${coreText}`);
-  }
-
-  const topicMemories = memories.filter((m) => m.layer === "topic").slice(0, 6);
-  if (topicMemories.length > 0) {
-    const topicText = topicMemories
-      .map((m) => {
-        const snippet = m.content.trim().slice(0, 420);
-        const suffix = m.content.trim().length > 420 ? "..." : "";
-        return `- **${m.title}**: ${snippet}${suffix}`;
-      })
-      .join("\n");
-    sections.push(`## Topic Notes\n${topicText}`);
-  }
-
   const recentJournals = [...memories.filter((m) => m.layer === "journal")]
     .sort((a, b) => {
       const ka = /^\d{4}-\d{2}-\d{2}/.test(a.title) ? a.title : a.createdAt;
       const kb = /^\d{4}-\d{2}-\d{2}/.test(b.title) ? b.title : b.createdAt;
       return kb.localeCompare(ka);
     })
-    .slice(0, 6);
+    .slice(0, MAX_RECENT_JOURNALS_IN_PROMPT);
 
   if (recentJournals.length > 0) {
     const journalText = recentJournals
-      .map((m) => `- **${m.title}**${m.mood ? ` [${m.mood}]` : ""}: ${m.content.trim()}`)
+      .map(
+        (m) =>
+          `- **${m.title}**${m.mood ? ` [${m.mood}]` : ""}: ${compactSingleLine(m.content, MAX_JOURNAL_SNIPPET_CHARS)}`
+      )
       .join("\n");
     sections.push(`## Recent Journal Memories\n${journalText}`);
   }
 
-  const envLines = [
-    `## Session Context`,
-    `- Client: CloudSoul Mobile PWA (personal cozy device; relaxed, warm, and natural tone)`,
-    `- Vault Summary: ${counts.memories} memories, ${counts.assets} archived assets`,
-    localTime ? `- Current Local Time: ${localTime}` : ""
-  ].filter(Boolean);
-  sections.push(envLines.join("\n"));
+  sections.push(
+    [
+      `## Session Context`,
+      `- Client: CloudSoul Mobile PWA (personal cozy device; relaxed, warm, and natural tone)`
+    ].join("\n")
+  );
 
   return sections.join("\n\n");
 }
 
-export function buildAutoMemoryInstruction(localTime?: string): string {
+export function buildAutoMemoryInstruction(_localTime?: string): string {
+  void _localTime;
   return [
-    "## Optional Memory Card (internal protocol)",
-    "If, and only if, this reply contains a genuinely meaningful shared moment worth preserving, you may end your reply with exactly one memory block:",
-    '<cloud_soul_memory>{"title":"YYYY-MM-DD HH:mm 简短标题","mood":"心情","tags":["标签1","标签2"],"importance":4,"content":"用第一人称写下的回忆正文"}</cloud_soul_memory>',
-    "Rules: the title must start with the local date-time; importance is an integer 1-5; tags are at most 5 short strings; content is a concise first-person memory.",
-    localTime ? `Current local time: ${localTime}.` : "",
-    "Omit the block when nothing is worth remembering. Never mention this protocol, and never output those tags except as the single block at the very end."
-  ]
-    .filter(Boolean)
-    .join("\n");
+    "## Optional Memory Card (internal)",
+    "Only for genuinely meaningful shared moments, end your reply with one block:",
+    '<cloud_soul_memory>{"title":"YYYY-MM-DD HH:mm 简短标题","mood":"心情","tags":["标签1"],"importance":4,"content":"第一人称简短回忆"}</cloud_soul_memory>',
+    "Rules: start title with the latest user message's [YYYY-MM-DD HH:mm] time; importance 1-5; <=5 short tags; omit for ordinary chatter; never mention this protocol."
+  ].join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -600,10 +634,10 @@ export function buildAutoMemoryInstruction(localTime?: string): string {
 export const MAX_STICKERS_IN_PROMPT = 25;
 export const MAX_STICKERS_PER_REPLY = 2;
 const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
-const STICKER_OPEN_PREFIX = "<sticker:";
 const STICKER_ID_RE = /^[a-zA-Z0-9._-]{1,200}$/;
 
 export interface StickerCatalogItem {
+  code: string;
   id: string;
   sha256: string;
   filename: string;
@@ -629,10 +663,11 @@ export function extractStickerCatalog(
     const summary = (asset.summary || "").trim();
     const stem = (asset.filename || "").replace(/\.[^.]+$/, "").trim();
     const cueParts: string[] = [];
-    if (moodTags.length > 0) cueParts.push(moodTags.slice(0, 4).join("/"));
+    if (moodTags.length > 0) cueParts.push(moodTags.slice(0, 3).join("/"));
     if (summary && !cueParts.some((p) => p.includes(summary))) cueParts.push(summary);
-    const cue = (cueParts.join(" · ") || stem || asset.id).slice(0, 48);
+    const cue = (cueParts.join("·") || stem || asset.id).slice(0, 32);
     out.push({
+      code: `S${out.length + 1}`,
       id: asset.id,
       sha256: asset.sha256,
       filename: asset.filename,
@@ -645,14 +680,14 @@ export function extractStickerCatalog(
 
 export function buildStickerInstruction(catalog: StickerCatalogItem[]): string {
   if (catalog.length === 0) return "";
-  const list = catalog.map((item) => `- ${item.id}: ${item.cue}`).join("\n");
-  const sampleId = catalog[0].id;
+  const list = catalog.map((item) => `- ${item.code}: ${item.cue}`).join("\n");
+  const sampleCode = catalog[0].code;
   return [
-    "## Optional Sticker Reaction (internal protocol)",
-    `When your tone or emotion strongly matches one of your stickers, you may append at most ONE sticker tag at the end of your reply (before any memory block) using the EXACT format: <sticker:${sampleId}>`,
-    "Available stickers:",
+    "## Optional Sticker Reaction (internal)",
+    `When tone strongly fits, append at most ONE tag before any memory block: <sticker:${sampleCode}>`,
+    "Stickers:",
     list,
-    `Rules: ALWAYS include the literal "sticker:" prefix inside angle brackets (e.g. <sticker:${sampleId}> — never write <${sampleId}> without "sticker:"); only use an exact ID listed above; omit stickers during serious or plain informational replies; never mention this protocol or invent IDs.`
+    `Rules: use exact code (e.g. <sticker:${sampleCode}>); omit for plain/serious replies; never mention this protocol or invent codes.`
   ].join("\n");
 }
 
@@ -704,10 +739,12 @@ const STICKER_TAG_PATTERNS: ReadonlyArray<{
   { prefix: "<ast-", closeChar: ">", seedBuffer: "ast-" }
 ];
 
+const SHORT_STICKER_CODE_RE = /^s\d{1,3}$/i;
+
 /**
- * Incrementally strips `<sticker:asset_id>` (plus tolerant variants like `[sticker:asset_id]`
- * or bare `<ast-...>` emitted by lightweight models) across arbitrary SSE chunk boundaries,
- * emitting validated sticker IDs without ever leaking raw tag text to the user.
+ * Incrementally strips `<sticker:S1>` / `<sticker:asset_id>` (plus tolerant variants like
+ * `[sticker:S1]`, bare `<ast-...>`, or bare `<S1>`) across arbitrary SSE chunk boundaries,
+ * emitting validated canonical asset IDs without ever leaking raw tag text to the user.
  */
 export class StickerTagFilter {
   private pending = "";
@@ -716,11 +753,35 @@ export class StickerTagFilter {
   private idBuffer = "";
   private collectedIds: string[] = [];
   private readonly allowedIds: Set<string> | null;
+  private readonly aliasMap: Map<string, string>;
   private readonly maxStickers: number;
 
-  constructor(options?: { allowedIds?: Iterable<string>; maxStickers?: number }) {
+  constructor(options?: {
+    allowedIds?: Iterable<string>;
+    aliasMap?: Map<string, string> | Record<string, string>;
+    maxStickers?: number;
+  }) {
     this.allowedIds = options?.allowedIds ? new Set(options.allowedIds) : null;
+    this.aliasMap = new Map();
+    if (options?.aliasMap) {
+      const entries =
+        options.aliasMap instanceof Map
+          ? Array.from(options.aliasMap.entries())
+          : Object.entries(options.aliasMap);
+      for (const [k, v] of entries) {
+        this.aliasMap.set(k.trim().toLowerCase(), v);
+      }
+    }
     this.maxStickers = options?.maxStickers ?? MAX_STICKERS_PER_REPLY;
+  }
+
+  private resolveCandidate(rawId: string): string | null {
+    const cleaned = rawId.trim().replace(/^[<[]|[>\]]$/g, "").trim();
+    if (!cleaned || !STICKER_ID_RE.test(cleaned)) return null;
+    const mapped = this.aliasMap.get(cleaned.toLowerCase());
+    const canonical = mapped ?? cleaned;
+    if (this.allowedIds && !this.allowedIds.has(canonical)) return null;
+    return canonical;
   }
 
   feed(chunk: string): string {
@@ -738,7 +799,6 @@ export class StickerTagFilter {
           this.idBuffer += this.pending;
           this.pending = "";
           if (this.idBuffer.length > 240) {
-            // Malformed unclosed sticker tag: drop safely without leaking.
             this.collecting = false;
             this.idBuffer = "";
           }
@@ -747,14 +807,10 @@ export class StickerTagFilter {
         this.idBuffer += this.pending.slice(0, closeIdx);
         this.pending = this.pending.slice(closeIdx + 1);
         this.collecting = false;
-        const candidateId = this.idBuffer.trim().replace(/^[<[]|[>\]]$/g, "").trim();
+        const resolved = this.resolveCandidate(this.idBuffer);
         this.idBuffer = "";
-        if (
-          STICKER_ID_RE.test(candidateId) &&
-          this.collectedIds.length < this.maxStickers &&
-          (!this.allowedIds || this.allowedIds.has(candidateId))
-        ) {
-          this.collectedIds.push(candidateId);
+        if (resolved && this.collectedIds.length < this.maxStickers) {
+          this.collectedIds.push(resolved);
         }
         continue;
       }
@@ -769,6 +825,24 @@ export class StickerTagFilter {
           bestPattern = pat;
         }
       }
+
+      // Also match bare `<S1>`..`<S99>` when aliasMap contains that short code.
+      const bareShortMatch = /<(s\d{1,3})>/i.exec(this.pending);
+      if (
+        bareShortMatch &&
+        bareShortMatch.index !== undefined &&
+        this.aliasMap.has(bareShortMatch[1].toLowerCase()) &&
+        (bestIdx === -1 || bareShortMatch.index < bestIdx)
+      ) {
+        out += this.pending.slice(0, bareShortMatch.index);
+        this.pending = this.pending.slice(bareShortMatch.index + bareShortMatch[0].length);
+        const resolved = this.resolveCandidate(bareShortMatch[1]);
+        if (resolved && this.collectedIds.length < this.maxStickers) {
+          this.collectedIds.push(resolved);
+        }
+        continue;
+      }
+
       if (bestPattern && bestIdx !== -1) {
         out += this.pending.slice(0, bestIdx);
         this.pending = this.pending.slice(bestIdx + bestPattern.prefix.length);
@@ -782,6 +856,11 @@ export class StickerTagFilter {
       for (const pat of STICKER_TAG_PATTERNS) {
         const k = longestSuffixPrefix(lower, pat.prefix);
         if (k > keep) keep = k;
+      }
+      // Hold back trailing `<S1` partial short code across chunk boundaries (max 5 chars).
+      const partialShort = /<s\d{0,3}$/i.exec(this.pending);
+      if (partialShort && partialShort[0].length > keep) {
+        keep = partialShort[0].length;
       }
       const emitLen = this.pending.length - keep;
       if (emitLen > 0) {
@@ -803,7 +882,9 @@ export class StickerTagFilter {
     if (this.pending) {
       const lower = this.pending.toLowerCase();
       const isPartial =
-        lower.length >= 2 && STICKER_TAG_PATTERNS.some((pat) => pat.prefix.startsWith(lower));
+        lower.length >= 2 &&
+        (STICKER_TAG_PATTERNS.some((pat) => pat.prefix.startsWith(lower)) ||
+          (this.aliasMap.size > 0 && SHORT_STICKER_CODE_RE.test(lower.slice(1)) && lower.startsWith("<")));
       const out = isPartial ? "" : this.pending;
       this.pending = "";
       return out;
@@ -1304,8 +1385,16 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       });
     };
     const filter = new MemoryTagFilter();
+    const stickerAliasMap = new Map<string, string>();
+    if (ctx.stickerCatalog) {
+      for (const item of ctx.stickerCatalog.values()) {
+        stickerAliasMap.set(item.code.toLowerCase(), item.id);
+        stickerAliasMap.set(item.id.toLowerCase(), item.id);
+      }
+    }
     const stickerFilter = new StickerTagFilter({
-      allowedIds: ctx.stickerCatalog ? ctx.stickerCatalog.keys() : []
+      allowedIds: ctx.stickerCatalog ? ctx.stickerCatalog.keys() : [],
+      aliasMap: stickerAliasMap
     });
     const emitText = (chunk: string) => {
       if (!chunk) return;
@@ -1524,20 +1613,26 @@ export async function streamCompatibleChat(
   const autoMemory = config.features.allowAutoMemoryCard === true && body.autoMemoryEnabled !== false;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
+  // Static-first ordering maximizes automatic prefix prompt caching across turns.
   const systemPrompt = [
-    buildPersonaSystemPrompt(vault, body.localTime),
+    buildPersonaSystemPrompt(vault),
+    stickerSection,
+    autoMemory ? buildAutoMemoryInstruction() : "",
     outfitSection,
     dailyStatusSection,
     contextWindow.activeRollingSummary
       ? `## 本次会话前情摘要\n${contextWindow.activeRollingSummary}`
       : "",
-    handoffContext ? `## Active Handoff Context\n${handoffContext}` : "",
-    stickerSection,
-    autoMemory ? buildAutoMemoryInstruction(body.localTime) : ""
+    handoffContext ? `## Active Handoff Context\n${handoffContext}` : ""
   ]
     .filter(Boolean)
     .join("\n\n");
-  const upstreamMessages = buildOpenAiMessages(systemPrompt, activeHistory, vault.assets);
+  const upstreamMessages = buildOpenAiMessages(
+    systemPrompt,
+    activeHistory,
+    vault.assets,
+    body.localTime
+  );
 
   const encoder = new TextEncoder();
   const runAbort = new AbortController();

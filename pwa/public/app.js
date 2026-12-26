@@ -35,7 +35,7 @@ const APPROVAL_STATUS = {
 };
 
 const MAX_CHAT_ATTACHMENTS = 4;
-const RECENT_IMAGE_USER_TURNS = 3;
+const RECENT_IMAGE_USER_TURNS = 2;
 const STICKER_TAG_RE = /^(?:sticker|表情包|贴纸)$/i;
 const DEFAULT_STICKER_MOODS = ["开心", "傲娇", "贴贴", "晚安", "吃醋", "害羞", "生气", "委屈"];
 const CLASSIFY_BATCH_SIZE = 6;
@@ -3253,7 +3253,7 @@ function canvasToBlob(canvas, type, quality) {
   });
 }
 
-async function resizeImageBlob(blob, maxDim = 1280, quality = 0.86) {
+async function resizeImageBlob(blob, maxDim = 1024, quality = 0.8) {
   const source = await loadImageSource(blob);
   const w0 = source.width || source.naturalWidth || 0;
   const h0 = source.height || source.naturalHeight || 0;
@@ -3320,7 +3320,7 @@ async function handleChatImageFiles(files) {
       continue;
     }
     try {
-      const resized = await resizeImageBlob(file, 1280, 0.86);
+      const resized = await resizeImageBlob(file, 1024, 0.8);
       const dataUrl = await blobToDataUrl(resized);
       state.pendingAttachments.push({
         id: uid("att"),
@@ -3417,7 +3417,7 @@ async function pickGalleryAsset(asset) {
       return;
     }
     const blob = await res.blob();
-    const resized = await resizeImageBlob(blob, 1280, 0.86);
+    const resized = await resizeImageBlob(blob, 1024, 0.8);
     const dataUrl = await blobToDataUrl(resized);
     state.pendingAttachments.push({
       id: uid("att"),

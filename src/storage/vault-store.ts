@@ -1762,16 +1762,33 @@ export class VaultStore {
     const localSetting = this.getDevicePersonaSetting(persona.id);
     if (localSetting && (localSetting.tonePreset !== "default" || localSetting.customTone || localSetting.addressOverride)) {
       const bits: string[] = [];
-      const presetDir = describeDeviceTonePreset(localSetting.tonePreset);
+      const presetDir = describeDeviceToneCompact(localSetting.tonePreset);
       if (presetDir) bits.push(presetDir);
       if (localSetting.customTone) bits.push(localSetting.customTone);
       if (localSetting.addressOverride) bits.push(`Call user "${localSetting.addressOverride}"`);
-      parts.push(`Local PC tone override: ${bits.join(" | ")}`);
+      parts.push(`PC tone: ${bits.join(" | ")}`);
     }
     if (autoCfg.enabled) {
-      parts.push(`Auto-memory (${autoCfg.sensitivity}): quietly use memory_auto_record for meaningful moments.`);
+      parts.push(`Auto-memory(${autoCfg.sensitivity}): quiet memory_auto_record for key moments.`);
     }
     return parts.join("\n");
+  }
+}
+
+function describeDeviceToneCompact(preset: DeviceTonePreset): string {
+  switch (preset) {
+    case "office":
+      return "Office / Composed (professional, workplace-restrained)";
+    case "home":
+      return "Home / Cozy (warm, playful, affectionate)";
+    case "focus":
+      return "Deep Focus / Concise (direct, execution-first)";
+    case "late_night":
+      return "Late Night / Gentle (soft-spoken, soothing)";
+    case "custom":
+      return "Custom";
+    default:
+      return "";
   }
 }
 
