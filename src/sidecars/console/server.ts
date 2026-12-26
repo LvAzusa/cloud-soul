@@ -11,11 +11,14 @@ import { S3ObjectStorage } from "../../sync/object-storage.js";
 import {
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
+  analyzeReferenceVoiceClip,
   buildUpdatedPwaRuntimeConfig,
   checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
+  createGeminiCustomVoice,
   generatePwaConfigKey,
   getPwaConfigKeyHint,
+  listGeminiCustomVoices,
   listPwaApprovals,
   loadPwaRuntimeConfig,
   readWranglerR2Summary,
@@ -24,10 +27,15 @@ import {
   savePwaRuntimeConfig,
   syncWranglerR2Config,
   testPwaLlmEndpoint,
+  testPwaTtsEndpoint,
   upsertDevVarsKey,
   type PwaLlmEndpoint,
   type PwaRuntimeConfig,
-  type PwaRuntimeConfigUpdate
+  type PwaRuntimeConfigUpdate,
+  type PwaTtsConfig,
+  type PwaTtsEmotionMode,
+  type PwaTtsFallbackConfig,
+  type PwaTtsProvider
 } from "../../sync/pwa-config.js";
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
 import { classifyDesktopAssets, type DesktopClassifyItemInput } from "./gallery-classifier.js";
@@ -1486,6 +1494,242 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       target,
       savedConfig?.llm.retryPolicy
     );
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/tts/test") {
+    const body = await readJsonBody<{
+      track?: "primary" | "fallback";
+      sampleText?: string;
+      tts?: Partial<PwaTtsConfig>;
+      fallback?: Partial<PwaTtsFallbackConfig>;
+    }>(req);
+    const cfg = store.getConfig();
+    let savedConfig: PwaRuntimeConfig | null = null;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedConfig =
+          (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
+      } catch {
+        savedConfig = null;
+      }
+    }
+
+    const resolveApiKey = (
+      suppliedKey: unknown,
+      savedKey: string | undefined,
+      suppliedBaseUrl: string,
+      savedBaseUrl: string | undefined,
+      provider: PwaTtsProvider
+    ): string => {
+      const cleanSupplied = typeof suppliedKey === "string" ? suppliedKey.trim() : "";
+      if (cleanSupplied) return cleanSupplied;
+      if (!savedKey?.trim()) return "";
+      const defaultOrigin =
+        provider === "openai-tts"
+          ? "https://api.openai.com"
+          : "https://generativelanguage.googleapis.com";
+      const nextOrigin = normalizedOrigin(suppliedBaseUrl || defaultOrigin);
+      const prevOrigin = normalizedOrigin(savedBaseUrl || defaultOrigin);
+      return nextOrigin && prevOrigin && nextOrigin === prevOrigin ? savedKey.trim() : "";
+    };
+
+    if (body.track === "fallback") {
+      const savedFallback = savedConfig?.tts?.fallback;
+      const supplied = body.fallback && typeof body.fallback === "object" ? body.fallback : {};
+      const type =
+        supplied.type === "gemini-tts" || supplied.type === "openai-tts" || supplied.type === "none"
+          ? supplied.type
+          : savedFallback?.type || "none";
+      if (type === "none") {
+        return sendError(res, 400, "请先选择备用云端 TTS 服务商。");
+      }
+      const baseUrl =
+        typeof supplied.baseUrl === "string"
+          ? supplied.baseUrl.trim()
+          : savedFallback?.baseUrl || "";
+      const apiKey = resolveApiKey(
+        supplied.apiKey,
+        savedFallback?.apiKey,
+        baseUrl,
+        savedFallback?.baseUrl,
+        type
+      );
+      const result = await testPwaTtsEndpoint(
+        {
+          provider: type,
+          baseUrl,
+          apiKey,
+          model:
+            typeof supplied.model === "string" && supplied.model.trim()
+              ? supplied.model.trim()
+              : savedFallback?.model || (type === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+          voiceId:
+            typeof supplied.voiceId === "string" && supplied.voiceId.trim()
+              ? supplied.voiceId.trim()
+              : savedFallback?.voiceId || (type === "openai-tts" ? "nova" : "Leda"),
+          baseStyle: savedConfig?.tts?.baseStyle,
+          emotionMode: savedConfig?.tts?.emotionMode ?? "local"
+        },
+        typeof body.sampleText === "string" ? body.sampleText : undefined
+      );
+      return sendJson(res, 200, { ok: true, result });
+    }
+
+    const savedTts = savedConfig?.tts;
+    const supplied = body.tts && typeof body.tts === "object" ? body.tts : {};
+    const provider: PwaTtsProvider =
+      supplied.provider === "openai-tts" ||
+      (!supplied.provider && savedTts?.provider === "openai-tts")
+        ? "openai-tts"
+        : "gemini-tts";
+    const baseUrl =
+      typeof supplied.baseUrl === "string" ? supplied.baseUrl.trim() : savedTts?.baseUrl || "";
+    const apiKey = resolveApiKey(
+      supplied.apiKey,
+      savedTts?.apiKey,
+      baseUrl,
+      savedTts?.baseUrl,
+      provider
+    );
+    const emotionMode: PwaTtsEmotionMode =
+      supplied.emotionMode === "llm" || supplied.emotionMode === "off" || supplied.emotionMode === "local"
+        ? supplied.emotionMode
+        : savedTts?.emotionMode ?? "local";
+    const result = await testPwaTtsEndpoint(
+      {
+        provider,
+        baseUrl,
+        apiKey,
+        model:
+          typeof supplied.model === "string" && supplied.model.trim()
+            ? supplied.model.trim()
+            : savedTts?.model || (provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+        voiceId:
+          typeof supplied.voiceId === "string" && supplied.voiceId.trim()
+            ? supplied.voiceId.trim()
+            : savedTts?.voiceId || (provider === "openai-tts" ? "nova" : "Leda"),
+        baseStyle:
+          typeof supplied.baseStyle === "string" ? supplied.baseStyle.trim() : savedTts?.baseStyle,
+        emotionMode
+      },
+      typeof body.sampleText === "string" ? body.sampleText : undefined
+    );
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/tts/voices/create") {
+    const body = await readJsonBody<{
+      mode?: "design" | "remix";
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      displayName?: string;
+      description?: string;
+      baseVoice?: string;
+      languageCode?: string;
+      gender?: "female" | "male" | "neutral";
+    }>(req);
+    const cfg = store.getConfig();
+    let savedTts: PwaTtsConfig | undefined;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedTts = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config?.tts;
+      } catch {
+        savedTts = undefined;
+      }
+    }
+    const baseUrl =
+      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+    let apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    if (!apiKey && savedTts?.apiKey) {
+      const defOrigin = "https://generativelanguage.googleapis.com";
+      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
+        apiKey = savedTts.apiKey;
+      }
+    }
+    const result = await createGeminiCustomVoice({
+      baseUrl,
+      apiKey,
+      model:
+        typeof body.model === "string" && body.model.trim()
+          ? body.model.trim()
+          : savedTts?.model || "gemini-3.8-flash-tts",
+      mode: body.mode === "remix" ? "remix" : "design",
+      displayName: typeof body.displayName === "string" ? body.displayName : "白洲月专属声线",
+      description: typeof body.description === "string" ? body.description : "",
+      baseVoice: typeof body.baseVoice === "string" ? body.baseVoice : undefined,
+      languageCode: typeof body.languageCode === "string" ? body.languageCode : "zh-CN",
+      gender: body.gender === "male" || body.gender === "neutral" ? body.gender : "female"
+    });
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/tts/voices/list") {
+    const body = await readJsonBody<{ baseUrl?: string; apiKey?: string }>(req);
+    const cfg = store.getConfig();
+    let savedTts: PwaTtsConfig | undefined;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedTts = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config?.tts;
+      } catch {
+        savedTts = undefined;
+      }
+    }
+    const baseUrl =
+      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+    let apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    if (!apiKey && savedTts?.apiKey) {
+      const defOrigin = "https://generativelanguage.googleapis.com";
+      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
+        apiKey = savedTts.apiKey;
+      }
+    }
+    const result = await listGeminiCustomVoices({ baseUrl, apiKey });
+    return sendJson(res, 200, result);
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/tts/voices/analyze") {
+    const body = await readJsonBody<{
+      audioBase64?: string;
+      mimeType?: string;
+      filename?: string;
+      hint?: string;
+      baseUrl?: string;
+      apiKey?: string;
+    }>(req);
+    const cfg = store.getConfig();
+    let savedConfig: PwaRuntimeConfig | null = null;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedConfig =
+          (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
+      } catch {
+        savedConfig = null;
+      }
+    }
+    const savedTts = savedConfig?.tts;
+    const baseUrl =
+      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+    let geminiApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    if (!geminiApiKey && savedTts?.apiKey && savedTts.provider !== "openai-tts") {
+      const defOrigin = "https://generativelanguage.googleapis.com";
+      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
+        geminiApiKey = savedTts.apiKey;
+      }
+    }
+    const llmEndpoints = savedConfig
+      ? [savedConfig.llm.primary, ...(savedConfig.llm.fallbacks || [])]
+      : [];
+    const result = await analyzeReferenceVoiceClip({
+      audioBase64: typeof body.audioBase64 === "string" ? body.audioBase64 : "",
+      mimeType: typeof body.mimeType === "string" ? body.mimeType : "audio/wav",
+      filename: typeof body.filename === "string" ? body.filename : undefined,
+      hint: typeof body.hint === "string" ? body.hint : undefined,
+      geminiApiKey,
+      geminiBaseUrl: baseUrl,
+      llmEndpoints
+    });
     return sendJson(res, 200, { ok: true, result });
   }
 

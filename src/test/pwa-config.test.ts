@@ -11,9 +11,11 @@ import {
   PWA_APPROVALS_PREFIX,
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
+  analyzeReferenceVoiceClip,
   buildUpdatedPwaRuntimeConfig,
   checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
+  createGeminiCustomVoice,
   createPwaApprovalId,
   decryptPwaRuntimeConfig,
   encryptPwaRuntimeConfig,
@@ -26,6 +28,7 @@ import {
   resolvePwaApprovalRequest,
   syncWranglerR2Config,
   testPwaLlmEndpoint,
+  testPwaTtsEndpoint,
   upsertDevVarsKey,
   verifyPwaPassword,
   writePwaApproval,
@@ -1038,4 +1041,259 @@ test("summaryEndpointId round-trips through encrypted config, partial updates, a
   );
   assert.equal(cleared.summaryEndpointId, undefined);
   assert.equal(redactPwaRuntimeConfig(cleared).summaryEndpointId, undefined);
+});
+
+test("pure cloud API tts, stt, emotion director, and Gemini Voice Studio round-trip cleanly", async () => {
+  const existing = sampleRuntimeConfig();
+  const configured = buildUpdatedPwaRuntimeConfig(
+    {
+      tts: {
+        enabled: true,
+        autoPlay: true,
+        provider: "gemini-tts",
+        apiKey: "AIza-fake-gemini-tts-key-1234",
+        model: "gemini-3.8-flash-tts",
+        voiceId: "Leda",
+        baseStyle: "sweet young Chinese female companion",
+        emotionMode: "local",
+        fallback: {
+          type: "openai-tts",
+          baseUrl: "https://api.openai.com/v1",
+          apiKey: "sk-openai-backup-9876",
+          model: "tts-1",
+          voiceId: "nova"
+        }
+      },
+      stt: {
+        enabled: true,
+        endpointId: "fallback-one"
+      }
+    },
+    existing,
+    { deviceId: "desktop-test", now: "2026-12-27T05:30:00.000Z" }
+  );
+
+  assert.equal(configured.tts?.enabled, true);
+  assert.equal(configured.tts?.provider, "gemini-tts");
+  assert.equal(configured.tts?.apiKey, "AIza-fake-gemini-tts-key-1234");
+  assert.equal(configured.tts?.emotionMode, "local");
+  assert.equal(configured.tts?.fallback.apiKey, "sk-openai-backup-9876");
+  assert.equal(configured.stt?.endpointId, "fallback-one");
+
+  const envelope = encryptPwaRuntimeConfig(configured, "tts-test-master-key");
+  const decrypted = decryptPwaRuntimeConfig(envelope, "tts-test-master-key");
+  const redacted = redactPwaRuntimeConfig(decrypted);
+  assert.equal(redacted.tts.hasApiKey, true);
+  assert.equal(redacted.tts.apiKeyHint, "••••1234");
+  assert.equal(redacted.tts.fallback.hasApiKey, true);
+  assert.equal(redacted.tts.fallback.apiKeyHint, "••••9876");
+  assert.equal(JSON.stringify(redacted).includes("AIza-fake-gemini-tts-key-1234"), false);
+  assert.equal(JSON.stringify(redacted).includes("sk-openai-backup-9876"), false);
+
+  // Origin-bound secret reuse drops stored API key when switching base URL origin.
+  const changedOrigin = buildUpdatedPwaRuntimeConfig(
+    {
+      tts: {
+        baseUrl: "https://evil.other-host.example.com",
+        keepExistingKey: true
+      }
+    },
+    configured,
+    { deviceId: "desktop-test", now: "2026-12-27T05:31:00.000Z" }
+  );
+  assert.equal(changedOrigin.tts?.apiKey, "");
+
+  // testPwaTtsEndpoint sends multi-segment speech_metadata.style + inline tags and wraps PCM->WAV.
+  const fakePcm = Buffer.alloc(128).toString("base64");
+  let capturedBody: Record<string, unknown> = {};
+  const ttsRes = await testPwaTtsEndpoint(
+    configured.tts!,
+    "（得意地叉腰哼了一声）哼……算你识相啦！\n（轻笑一声，压低声音凑近你）快去睡吧主人。",
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "audio", mime_type: "audio/L16;codec=pcm;rate=24000", data: fakePcm }]
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(ttsRes.ok, true);
+  assert.equal(ttsRes.contentType, "audio/wav");
+  assert.equal(ttsRes.segmentCount, 2);
+  assert.ok(ttsRes.moodSummary?.includes("傲娇打趣"));
+  assert.ok(ttsRes.moodSummary?.includes("轻声耳语"));
+  assert.ok(ttsRes.audioBase64);
+  assert.equal(Buffer.from(ttsRes.audioBase64!, "base64").toString("ascii", 0, 4), "RIFF");
+  const inputParts = (capturedBody.input as Array<{ content: Array<{ text: string; annotations?: Array<{ style: string }> }> }>)[0].content;
+  assert.equal(inputParts.length, 2);
+  assert.ok(inputParts[0].text.includes("<short pause>"));
+  assert.ok(inputParts[1].text.includes("<giggle>"));
+  assert.ok(inputParts[1].annotations?.[0]?.style.includes("whispering"));
+
+  // createGeminiCustomVoice supports Voice Remixing and returns voiceId + preview WAV.
+  const remixRes = await createGeminiCustomVoice(
+    {
+      apiKey: "AIza-fake-gemini-tts-key-1234",
+      mode: "remix",
+      displayName: "白洲月 · 深夜温柔版",
+      baseVoice: "Leda",
+      description: "Make the voice softer and warmer."
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), "https://generativelanguage.googleapis.com/v1beta/voices");
+      const reqJson = JSON.parse(String(init?.body || "{}")) as {
+        store: boolean;
+        voice: { prompted: { base_voice: string; input: string } };
+      };
+      assert.equal(reqJson.store, true);
+      assert.equal(reqJson.voice.prompted.base_voice, "Leda");
+      return new Response(
+        JSON.stringify({
+          id: "voice_neko_remix_001",
+          display_name: "白洲月 · 深夜温柔版",
+          prompted: { base_voice: "Leda", input: "Make the voice softer and warmer." },
+          sample_audio: { mime_type: "audio/L16;codec=pcm;rate=24000", data: fakePcm }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(remixRes.ok, true);
+  assert.equal(remixRes.voiceId, "voice_neko_remix_001");
+  assert.equal(remixRes.contentType, "audio/wav");
+  assert.ok(remixRes.audioBase64);
+});
+
+test("expression probability config round-trips with clamping and analyzeReferenceVoiceClip parses Gemini + fallback", async () => {
+  const base = createDefaultPwaRuntimeConfig();
+  const updated = buildUpdatedPwaRuntimeConfig(
+    {
+      expression: {
+        stickerProbability: 120,
+        voiceAutoMode: "emotional",
+        voiceAutoProbability: 75,
+        stageDirectionLevel: "vivid",
+        autoMemorySensitivity: "medium",
+        proactiveDailyCap: 4,
+        quietHoursStart: "23:15",
+        quietHoursEnd: "07:45"
+      }
+    },
+    base,
+    { deviceId: "desktop-test", now: "2026-12-27T06:15:00.000Z" }
+  );
+  assert.equal(updated.expression?.stickerProbability, 100);
+  assert.equal(updated.expression?.voiceAutoMode, "emotional");
+  assert.equal(updated.expression?.voiceAutoProbability, 75);
+  assert.equal(updated.expression?.stageDirectionLevel, "vivid");
+  assert.equal(updated.expression?.autoMemorySensitivity, "medium");
+  assert.equal(updated.expression?.proactiveDailyCap, 4);
+  assert.equal(updated.expression?.quietHoursStart, "23:15");
+  assert.equal(updated.expression?.quietHoursEnd, "07:45");
+
+  const redacted = redactPwaRuntimeConfig(updated);
+  assert.deepEqual(redacted.expression, updated.expression);
+
+  const fakeWavBase64 = Buffer.from("RIFF0000WAVEfmt ").toString("base64");
+  const geminiAnalysis = await analyzeReferenceVoiceClip(
+    {
+      audioBase64: fakeWavBase64,
+      mimeType: "audio/wav",
+      filename: "neko_ref.wav",
+      hint: "保留深夜温柔感",
+      geminiApiKey: "AIza-fake-gemini-key"
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.ok(String(url).includes("/v1beta/models/gemini-2.5-flash:generateContent"));
+      const reqJson = JSON.parse(String(init?.body || "{}")) as {
+        contents: Array<{ parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> }>;
+      };
+      assert.equal(reqJson.contents[0].parts[1].inlineData?.mimeType, "audio/wav");
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      voiceDesignPrompt:
+                        "A soft, sweet young Chinese female voice with gentle breathy resonance and affectionate conversational warmth.",
+                      baseStyle:
+                        "soft, sweet breathy young Chinese female voice, warm intimate conversational tone",
+                      recommendedPrebuilt: "Leda",
+                      remixInstruction:
+                        "Keep the core timbre but soften consonants and add gentle late-night intimacy.",
+                      tags: ["清甜少女", "微气声", "温柔贴耳"],
+                      summary: "清亮柔软的少女声线，带轻微气声与亲昵尾音，适合深夜陪伴场景。"
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(geminiAnalysis.ok, true);
+  assert.equal(geminiAnalysis.recommendedPrebuilt, "Leda");
+  assert.deepEqual(geminiAnalysis.tags, ["清甜少女", "微气声", "温柔贴耳"]);
+  assert.ok(geminiAnalysis.voiceDesignPrompt?.includes("breathy"));
+
+  // OpenAI-compatible fallback when Gemini key is absent
+  const fallbackAnalysis = await analyzeReferenceVoiceClip(
+    {
+      audioBase64: fakeWavBase64,
+      mimeType: "audio/mp3",
+      filename: "clip.mp3",
+      llmEndpoints: [
+        {
+          id: "flash-1",
+          name: "Flash",
+          baseUrl: "https://api.example.test/v1",
+          apiKey: "sk-fake",
+          model: "gemini-3.5-flash-lite",
+          enabled: true
+        }
+      ]
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), "https://api.example.test/v1/chat/completions");
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        messages: Array<{ content: Array<{ type: string; input_audio?: { format: string } }> }>;
+      };
+      assert.equal(body.messages[0].content[1].type, "input_audio");
+      assert.equal(body.messages[0].content[1].input_audio?.format, "mp3");
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  voiceDesignPrompt: "A lively bright young Chinese female voice.",
+                  baseStyle: "bright playful young Chinese female voice",
+                  recommendedPrebuilt: "Zephyr",
+                  remixInstruction: "Brighten tone slightly.",
+                  tags: ["元气", "轻快"],
+                  summary: "轻快活泼的元气少女音色。"
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(fallbackAnalysis.ok, true);
+  assert.equal(fallbackAnalysis.recommendedPrebuilt, "Zephyr");
 });

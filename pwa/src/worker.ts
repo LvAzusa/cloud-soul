@@ -26,10 +26,18 @@ import {
   isLlmConfigured,
   listEndpointSummaries,
   loadRuntimeConfig,
+  summarizeVoiceCapabilities,
   type PwaApprovalAction,
   type RuntimeConfigEnv,
   type PwaApprovalRequest
 } from "./config.ts";
+import {
+  MAX_STT_AUDIO_BYTES,
+  VoiceError,
+  base64ToBytes,
+  synthesizeSpeechWithFailover,
+  transcribeAudioWithLlm
+} from "./voice.ts";
 import {
   DAILY_SLOT_LABELS,
   MAX_ASSET_BYTES,
@@ -98,6 +106,9 @@ function errorResponse(err: unknown): Response {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
   if (err instanceof ChatError) {
+    return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+  }
+  if (err instanceof VoiceError) {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
   console.error("cloud-soul-pwa error", err);
@@ -336,10 +347,94 @@ async function handleRequest(
             allowClientModelSwitch: config.llm.allowClientModelSwitch,
             summaryEndpointId: config.summaryEndpointId ?? null,
             features: config.features,
+            voice: summarizeVoiceCapabilities(config),
             endpoints: listEndpointSummaries(config),
             updatedAt: config.updatedAt,
             updatedByDevice: config.updatedByDevice
           });
+        }
+
+        // POST /api/tts — pure cloud API TTS with multi-segment emotion direction & optional failover
+        if (pathname === "/api/tts" && request.method === "POST") {
+          const body = await parseJsonObject(request, 64 * 1024);
+          if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+          const rawText = typeof body.text === "string" ? body.text : "";
+          const localHour =
+            typeof body.localHour === "number" &&
+            Number.isFinite(body.localHour) &&
+            body.localHour >= 0 &&
+            body.localHour <= 23
+              ? Math.floor(body.localHour)
+              : undefined;
+          const resolved = await loadRuntimeConfig(env);
+          const result = await synthesizeSpeechWithFailover(
+            resolved.config.tts,
+            rawText,
+            globalThis.fetch,
+            { runtimeConfig: resolved.config, localHour }
+          );
+          if (!result.ok) {
+            return json({
+              ok: true,
+              fallback: "silent",
+              reason: result.reason,
+              tried: result.tried
+            });
+          }
+          return new Response(result.audio, {
+            status: 200,
+            headers: {
+              "content-type": result.contentType,
+              "cache-control": "no-store",
+              "x-tts-track": result.track,
+              "x-tts-provider": result.provider,
+              "x-tts-director": result.director,
+              "x-tts-mood": encodeURIComponent(result.moodSummary || ""),
+              "x-tts-latency-ms": String(result.latencyMs)
+            }
+          });
+        }
+
+        // POST /api/stt — voice input transcription via configured Gemini Flash / multimodal endpoint
+        if (pathname === "/api/stt" && request.method === "POST") {
+          if (contentLengthExceeds(request, MAX_STT_AUDIO_BYTES + 2 * 1024 * 1024)) {
+            return payloadTooLarge();
+          }
+          const resolved = await loadRuntimeConfig(env);
+          const contentType = (request.headers.get("content-type") || "").toLowerCase();
+          let audioBytes: Uint8Array | null = null;
+          let mimeType = "audio/mp4";
+
+          try {
+            if (contentType.includes("multipart/form-data")) {
+              const form = await request.formData();
+              const fileValue = form.get("audio") as unknown;
+              if (
+                !fileValue ||
+                typeof fileValue !== "object" ||
+                typeof (fileValue as Blob).arrayBuffer !== "function"
+              ) {
+                return json({ ok: false, error: "缺少 audio 音频文件字段" }, 400);
+              }
+              const file = fileValue as Blob;
+              if (file.size > MAX_STT_AUDIO_BYTES) return payloadTooLarge();
+              audioBytes = new Uint8Array(await file.arrayBuffer());
+              mimeType = file.type || "audio/mp4";
+            } else {
+              const body = await parseJsonObject(request, MAX_STT_AUDIO_BYTES * 2);
+              if (!body || typeof body.audioBase64 !== "string" || !body.audioBase64.trim()) {
+                return json({ ok: false, error: "缺少音频数据（multipart audio 或 audioBase64）" }, 400);
+              }
+              const rawB64 = body.audioBase64.trim().replace(/^data:[^;]+;base64,/i, "");
+              audioBytes = base64ToBytes(rawB64);
+              mimeType = typeof body.mimeType === "string" && body.mimeType.trim() ? body.mimeType.trim() : "audio/mp4";
+            }
+
+            const result = await transcribeAudioWithLlm(resolved.config, audioBytes, mimeType);
+            return json(result);
+          } catch (err) {
+            return errorResponse(err);
+          }
         }
 
         if (!env.VAULT_BUCKET) {
@@ -425,6 +520,7 @@ async function handleRequest(
               endpoints: listEndpointSummaries(config),
               summaryEndpointId: config.summaryEndpointId ?? null,
               features: config.features,
+              voice: summarizeVoiceCapabilities(config),
               allowClientModelSwitch: config.llm.allowClientModelSwitch,
               configSource: resolved.source
             }

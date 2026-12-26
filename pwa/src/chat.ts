@@ -1,6 +1,8 @@
 import {
   createDefaultPwaRetryPolicy,
   enabledLlmEndpoints,
+  resolveExpressionConfig,
+  type PwaExpressionConfig,
   type PwaLlmEndpoint,
   type PwaRetryPolicy,
   type PwaRuntimeConfig
@@ -678,17 +680,53 @@ export function extractStickerCatalog(
   return out;
 }
 
-export function buildStickerInstruction(catalog: StickerCatalogItem[]): string {
-  if (catalog.length === 0) return "";
+export function buildStickerInstruction(
+  catalog: StickerCatalogItem[],
+  stickerProbability = 45
+): string {
+  if (catalog.length === 0 || stickerProbability <= 0) return "";
   const list = catalog.map((item) => `- ${item.code}: ${item.cue}`).join("\n");
   const sampleCode = catalog[0].code;
+  const freqLine =
+    stickerProbability < 30
+      ? `When a rare emotional peak strongly fits (~${stickerProbability}% chance), append at most ONE tag before any memory block: <sticker:${sampleCode}>`
+      : stickerProbability >= 66
+        ? `Express warmly and playfully — frequently (~${stickerProbability}% of casual/affectionate replies) append ONE fitting tag before any memory block: <sticker:${sampleCode}>`
+        : `When tone strongly fits, append at most ONE tag before any memory block: <sticker:${sampleCode}>`;
   return [
     "## Optional Sticker Reaction (internal)",
-    `When tone strongly fits, append at most ONE tag before any memory block: <sticker:${sampleCode}>`,
+    freqLine,
     "Stickers:",
     list,
     `Rules: use exact code (e.g. <sticker:${sampleCode}>); omit for plain/serious replies; never mention this protocol or invent codes.`
   ].join("\n");
+}
+
+export function buildExpressionStyleSection(
+  expression?: PwaExpressionConfig | null
+): string {
+  if (!expression) return "";
+  const lines: string[] = [];
+  if (expression.stageDirectionLevel === "concise") {
+    lines.push(
+      "- Stage Directions: Keep parenthetical actions/expressions brief and understated (at most 1 short cue per reply, or omit on short replies)."
+    );
+  } else if (expression.stageDirectionLevel === "vivid") {
+    lines.push(
+      "- Stage Directions: Use vivid, delicate parenthetical actions, expressions, and vocal tone cues so the companion feels lively and close."
+    );
+  }
+  if (expression.autoMemorySensitivity === "low") {
+    lines.push(
+      "- Auto Memory Threshold: Only emit <cloud_soul_memory> for major milestones, core preferences, or explicit promises."
+    );
+  } else if (expression.autoMemorySensitivity === "medium") {
+    lines.push(
+      "- Auto Memory Threshold: Emit <cloud_soul_memory> for notable preferences, shared plans, or warm moments."
+    );
+  }
+  if (lines.length === 0) return "";
+  return ["## Expression Preferences (internal)", ...lines].join("\n");
 }
 
 export function buildOutfitPromptSection(
@@ -1604,11 +1642,13 @@ export async function streamCompatibleChat(
       ? contextWindow.windowMessages
       : fullIncomingHistory.slice(-MAX_CONTEXT_WINDOW_MESSAGES);
 
+  const expression = resolveExpressionConfig(config);
+  const expressionSection = buildExpressionStyleSection(expression);
   const stickerList = extractStickerCatalog(vault.assets);
   const stickerCatalog = new Map(stickerList.map((item) => [item.id, item]));
   const outfitSection = buildOutfitPromptSection(options?.outfit, vault.assets);
   const dailyStatusSection = buildDailyStatusPromptSection(options?.dailyStatus);
-  const stickerSection = buildStickerInstruction(stickerList);
+  const stickerSection = buildStickerInstruction(stickerList, expression.stickerProbability);
 
   const autoMemory = config.features.allowAutoMemoryCard === true && body.autoMemoryEnabled !== false;
   const handoffContext =
@@ -1616,6 +1656,7 @@ export async function streamCompatibleChat(
   // Static-first ordering maximizes automatic prefix prompt caching across turns.
   const systemPrompt = [
     buildPersonaSystemPrompt(vault),
+    expressionSection,
     stickerSection,
     autoMemory ? buildAutoMemoryInstruction() : "",
     outfitSection,

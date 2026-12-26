@@ -8,6 +8,11 @@
 </head>
 <body>
   <div id="wallpaperLayer" class="wallpaper-layer"></div>
+  <div class="ambient-aurora" aria-hidden="true">
+    <span class="aurora-orb orb-1"></span>
+    <span class="aurora-orb orb-2"></span>
+    <span class="aurora-orb orb-3"></span>
+  </div>
   <header class="topbar">
     <div class="brand">
       <img class="brand-logo" src="./logo.svg" alt="CloudSoul" />
@@ -15,6 +20,7 @@
         <div class="brand-title">
           <span>CloudSoul</span>
           <span id="syncDot" class="status-dot" title="同步状态"></span>
+          <span id="spatialModePill" class="spatial-mode-pill" title="当前空间自适应模式">空间总览</span>
         </div>
         <div id="brandSub" class="brand-sub">正在连接本地 Vault...</div>
       </div>
@@ -36,19 +42,106 @@
     </div>
   </header>
 
-  <div class="tabs-wrap">
-    <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="personas">人设 <span id="cntPersonas" class="tab-count">0</span></button>
-      <button class="tab" data-tab="memories">记忆 <span id="cntMemories" class="tab-count">0</span></button>
-      <button class="tab" data-tab="assets">资源 <span id="cntAssets" class="tab-count">0</span></button>
-      <button class="tab" data-tab="cloud">云端</button>
-      <button class="tab" data-tab="pwa">PWA <span id="cntPwaPending" class="tab-count tab-count-alert" hidden>0</span></button>
+  <!-- Narrow Viewport (<640px): Floating Sliding-Capsule Domain Bar + Sub-Pills (Option C) -->
+  <div class="tabs-wrap mobile-nav-shell">
+    <nav class="domain-bar" id="mobileDomainBar" role="tablist" aria-label="控制台主域导航">
+      <span class="domain-slider" id="mobileDomainSlider" aria-hidden="true"></span>
+      <button type="button" class="domain-btn active" data-domain="overview" data-default-tab="overview">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button type="button" class="domain-btn" data-domain="companion" data-default-tab="personas">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+        <span>伴侣</span>
+      </button>
+      <button type="button" class="domain-btn" data-domain="voice" data-default-tab="voice">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        <span>声音</span>
+      </button>
+      <button type="button" class="domain-btn" data-domain="cloud" data-default-tab="cloud">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+        <span>云端</span>
+        <span class="tab-count tab-count-alert" data-count-for="pwa" hidden>0</span>
+      </button>
     </nav>
+    <div id="mobileSubPills" class="sub-pills-bar" hidden>
+      <button type="button" class="sub-pill tab" data-tab="personas" data-parent-domain="companion">人设 <span class="tab-count" data-count-for="personas">0</span></button>
+      <button type="button" class="sub-pill tab" data-tab="memories" data-parent-domain="companion">记忆 <span class="tab-count" data-count-for="memories">0</span></button>
+      <button type="button" class="sub-pill tab" data-tab="assets" data-parent-domain="companion">资源 <span class="tab-count" data-count-for="assets">0</span></button>
+      <button type="button" class="sub-pill tab" data-tab="cloud" data-parent-domain="cloud">云端存储</button>
+      <button type="button" class="sub-pill tab" data-tab="pwa" data-parent-domain="cloud">移动端 PWA <span class="tab-count tab-count-alert" data-count-for="pwa" hidden>0</span></button>
+    </div>
   </div>
 
-  <main>
-    <!-- 1. Personas Tab -->
-    <section id="tab-personas" class="section active">
+  <!-- Spatial Adaptive Shell: Wide Sidebar (>=1080px) / Compact Icon Rail (640-1079px) / Fluid Main (<640px) -->
+  <div class="console-shell">
+    <aside class="console-sidebar" aria-label="控制台分组导航">
+      <div class="sidebar-group">
+        <div class="sidebar-group-label">空间中枢</div>
+        <button type="button" class="nav-item tab active" data-tab="overview" data-tooltip="空间总览">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+          <span class="nav-label">总览中枢</span>
+        </button>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-group-label">伴侣档案</div>
+        <button type="button" class="nav-item tab" data-tab="personas" data-tooltip="人设卡">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg></span>
+          <span class="nav-label">人设与羁绊</span>
+          <span id="cntPersonas" class="tab-count">0</span>
+        </button>
+        <button type="button" class="nav-item tab" data-tab="memories" data-tooltip="记忆与接力">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
+          <span class="nav-label">记忆与接力</span>
+          <span id="cntMemories" class="tab-count">0</span>
+        </button>
+        <button type="button" class="nav-item tab" data-tab="assets" data-tooltip="分类资源库">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg></span>
+          <span class="nav-label">分类资源库</span>
+          <span id="cntAssets" class="tab-count">0</span>
+        </button>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-group-label">表现与声音</div>
+        <button type="button" class="nav-item tab" data-tab="voice" data-tooltip="声线与表达工坊">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg></span>
+          <span class="nav-label">声音与表达</span>
+          <span id="cntVoiceBadge" class="tab-count tab-count-soft">AI</span>
+        </button>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-group-label">云端与终端</div>
+        <button type="button" class="nav-item tab" data-tab="cloud" data-tooltip="云端存储">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>
+          <span class="nav-label">云端存储</span>
+        </button>
+        <button type="button" class="nav-item tab" data-tab="pwa" data-tooltip="移动端 PWA">
+          <span class="nav-ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/></svg></span>
+          <span class="nav-label">移动端 PWA</span>
+          <span id="cntPwaPending" class="tab-count tab-count-alert" hidden>0</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer" id="sidebarPersonaMini"></div>
+    </aside>
+
+    <div class="console-workspace">
+      <!-- Medium Viewport (640-1079px): Top Guided Readiness Stepper (Option A) -->
+      <div id="spatialStepperBar" class="spatial-stepper" aria-label="系统就绪引导"></div>
+
+      <main class="console-main">
+        <!-- 0. Spatial Overview Hub Tab -->
+        <section id="tab-overview" class="section active">
+          <div id="overviewHero" class="card overview-hero"></div>
+          <div id="overviewReadiness" class="card overview-readiness"></div>
+          <div id="overviewHubGrid" class="overview-hub-grid"></div>
+        </section>
+
+        <!-- 1. Personas Tab -->
+        <section id="tab-personas" class="section">
       <div id="heroPersona" class="card hero-card"></div>
 
       <div class="card">
@@ -225,6 +318,370 @@
       </div>
     </section>
 
+    <!-- 3.5. Expression & Voice Studio Tab -->
+    <section id="tab-voice" class="section">
+      <div class="voice-studio-layout">
+        <div class="voice-studio-main">
+          <!-- Save Action Ribbon -->
+          <div class="card voice-action-ribbon">
+            <div class="row between" style="gap:10px;flex-wrap:wrap">
+              <div>
+                <strong class="title-with-ico">
+                  <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg></span>
+                  <span>表现与声音工坊</span>
+                </strong>
+                <div id="voiceSaveHint" class="muted" style="font-size:11.5px;margin-top:2px">音色反推、Gemini 声线捏声与角色表达概率统一加密同步至手机端 PWA</div>
+              </div>
+              <div class="row" style="gap:6px">
+                <button id="btnVoiceJumpPwa" type="button" class="btn-ghost btn-sm">前往 PWA 模型页</button>
+                <button id="btnSaveVoiceConfig" type="button" class="btn-primary btn-sm">保存并加密推送</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- A. Reference Audio AI Reverse-Analysis Pod -->
+          <div id="voiceAnalyzeCard" class="card voice-analyze-card">
+            <div class="row between">
+              <div>
+                <strong class="title-with-ico">
+                  <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg></span>
+                  <span>参考音频 AI 反推声线画像</span>
+                </strong>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">上传 5~15 秒角色干声片段，多模态 AI 自动提炼音色质感、语速气声与 Gemini 3.8 捏声提示词</div>
+              </div>
+              <span class="badge topic">多模态声学解析</span>
+            </div>
+
+            <div id="voiceAnalyzeDropzone" class="voice-dropzone" tabindex="0" role="button" aria-label="拖拽或点击上传参考音频片段">
+              <div class="voice-drop-ico">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              </div>
+              <div class="voice-drop-copy">
+                <strong id="voiceAnalyzeFileLabel">拖拽参考音频到这里，或点击选择片段</strong>
+                <span id="voiceAnalyzeFileMeta" class="muted">支持 WAV / MP3 / M4A / OGG / WebM · 建议 5–15 秒清晰人声（≤ 4 MB）</span>
+              </div>
+              <div class="voice-eq-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+              <input id="voiceAnalyzeInput" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" style="display:none" />
+            </div>
+
+            <audio id="voiceAnalyzePreviewAudio" controls style="display:none;width:100%;height:34px"></audio>
+
+            <div class="row" style="gap:8px;align-items:flex-end;flex-wrap:wrap">
+              <label class="field" style="flex:1;min-width:180px">补充调校偏好（可选）
+                <input id="voiceAnalyzeHint" placeholder="例如：保持原片软萌感，尾音再多一点深夜温柔气声" autocomplete="off" />
+              </label>
+              <button id="btnAnalyzeVoiceClip" type="button" class="btn-primary btn-sm" disabled>AI 反推声线画像</button>
+              <button id="btnClearVoiceClip" type="button" class="btn-ghost btn-sm" style="display:none">清除片段</button>
+            </div>
+
+            <div id="voiceAnalyzeResultBox" class="voice-analyze-result" hidden>
+              <div class="row between" style="gap:8px;flex-wrap:wrap">
+                <div id="voiceAnalyzeTags" class="chips"></div>
+                <span id="voiceAnalyzeMetaBadge" class="badge ok"></span>
+              </div>
+              <div id="voiceAnalyzeSummary" class="voice-analyze-summary"></div>
+              <div class="voice-analyze-fields">
+                <div class="voice-analyze-field">
+                  <div class="row between"><span class="muted">Gemini 捏声描述（Voice Design）</span><button id="btnApplyVoiceDesign" type="button" class="btn-ghost btn-sm">填入捏声工坊</button></div>
+                  <div id="voiceAnalyzeDesignText" class="mono voice-analyze-code"></div>
+                </div>
+                <div class="voice-analyze-field">
+                  <div class="row between"><span class="muted">基础声线气质（baseStyle）</span><button id="btnApplyVoiceBaseStyle" type="button" class="btn-ghost btn-sm">填入基础气质</button></div>
+                  <div id="voiceAnalyzeStyleText" class="mono voice-analyze-code"></div>
+                </div>
+                <div class="voice-analyze-field">
+                  <div class="row between"><span class="muted">推荐基准音色与 Remix 指令</span><button id="btnApplyVoiceRemix" type="button" class="btn-ghost btn-sm">设为微调基准</button></div>
+                  <div id="voiceAnalyzeRemixText" class="mono voice-analyze-code"></div>
+                </div>
+              </div>
+              <div class="row between" style="gap:8px;flex-wrap:wrap">
+                <span class="muted" style="font-size:11px">套用后可直接点击下方「生成并试听声线」或「测试语音并试听」</span>
+                <button id="btnApplyVoiceAll" type="button" class="btn-primary btn-sm">全部一键套用</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- B. Companion Expression & Probability Controls -->
+          <div id="expressionControlCard" class="card expression-card">
+            <div class="row between">
+              <div>
+                <strong class="title-with-ico">
+                  <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg></span>
+                  <span>角色表达与行为概率控制</span>
+                </strong>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">实时调节表情包频率、语音自动触发策略、动作描写密度与主动关怀上限</div>
+              </div>
+              <button id="btnResetExpressionDefaults" type="button" class="btn-ghost btn-sm">恢复推荐值</button>
+            </div>
+
+            <div class="expr-slider-block">
+              <div class="row between">
+                <label for="exprStickerProb" class="expr-label">表情包发送概率</label>
+                <div class="row" style="gap:6px">
+                  <span id="exprStickerTier" class="badge topic">适中</span>
+                  <span id="exprStickerProbVal" class="expr-val-pill mono">45%</span>
+                </div>
+              </div>
+              <div class="eq-range-wrap" data-eq-for="exprStickerProb">
+                <div class="eq-rest-track" aria-hidden="true"><div class="eq-rest-fill"></div></div>
+                <div class="eq-bars" aria-hidden="true"></div>
+                <input id="exprStickerProb" class="glass-range" type="range" min="0" max="100" step="5" value="45" />
+              </div>
+              <div class="expr-scale expr-scale-ticks muted">
+                <span class="expr-tick is-start">0% 关闭</span>
+                <span class="expr-tick" style="--t:0.25">25% 偶尔</span>
+                <span class="expr-tick" style="--t:0.5">50% 适中</span>
+                <span class="expr-tick" style="--t:0.75">75% 活跃</span>
+                <span class="expr-tick is-end">100% 满格</span>
+              </div>
+            </div>
+
+            <div class="pwa-divider"></div>
+
+            <div class="expr-seg-block">
+              <div class="row between">
+                <span class="expr-label">语音自动朗读策略</span>
+                <span id="exprVoiceModeHint" class="muted" style="font-size:11px">仅点击语音胶囊播放</span>
+              </div>
+              <div class="seg-control" id="exprVoiceModeGroup" role="radiogroup" aria-label="语音自动朗读策略">
+                <button type="button" class="seg-btn active" data-expr-voice-mode="manual">仅手动</button>
+                <button type="button" class="seg-btn" data-expr-voice-mode="emotional">情绪触发</button>
+                <button type="button" class="seg-btn" data-expr-voice-mode="probability">按概率</button>
+                <button type="button" class="seg-btn" data-expr-voice-mode="always">每条必读</button>
+              </div>
+            </div>
+
+            <div id="exprVoiceProbBlock" class="expr-slider-block">
+              <div class="row between">
+                <label for="exprVoiceProb" class="expr-label">自动发语音概率</label>
+                <span id="exprVoiceProbVal" class="expr-val-pill mono">60%</span>
+              </div>
+              <div class="eq-range-wrap" data-eq-for="exprVoiceProb">
+                <div class="eq-rest-track" aria-hidden="true"><div class="eq-rest-fill"></div></div>
+                <div class="eq-bars" aria-hidden="true"></div>
+                <input id="exprVoiceProb" class="glass-range" type="range" min="0" max="100" step="5" value="60" />
+              </div>
+              <div class="expr-scale muted"><span>仅在「按概率」模式下按此几率自动播报；「情绪触发」在撒娇/惊喜/深夜柔声时自动响起</span></div>
+            </div>
+
+            <div class="pwa-divider"></div>
+
+            <div class="grid2">
+              <div class="expr-seg-block">
+                <span class="expr-label">括号动作细腻度</span>
+                <div class="seg-control seg-3" id="exprStageGroup" role="radiogroup" aria-label="括号动作细腻度">
+                  <button type="button" class="seg-btn" data-expr-stage="concise">精简克制</button>
+                  <button type="button" class="seg-btn active" data-expr-stage="balanced">自然平衡</button>
+                  <button type="button" class="seg-btn" data-expr-stage="vivid">细腻生动</button>
+                </div>
+              </div>
+              <div class="expr-seg-block">
+                <span class="expr-label">自主记忆灵敏度</span>
+                <div class="seg-control seg-3" id="exprMemoryGroup" role="radiogroup" aria-label="自主记忆灵敏度">
+                  <button type="button" class="seg-btn" data-expr-memory="low">仅大事</button>
+                  <button type="button" class="seg-btn" data-expr-memory="medium">适中</button>
+                  <button type="button" class="seg-btn active" data-expr-memory="high">高敏温柔</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="pwa-divider"></div>
+
+            <div class="expr-proactive-box">
+              <div class="row between" style="margin-bottom:6px">
+                <span class="expr-label">主动关怀与免打扰时段</span>
+                <span class="badge">推送预配置</span>
+              </div>
+              <div class="grid3">
+                <label class="field">每日主动上限
+                  <select id="exprProactiveCap">
+                    <option value="0">0 条（关闭主动）</option>
+                    <option value="1">1 条 / 天</option>
+                    <option value="2" selected>2 条 / 天（推荐）</option>
+                    <option value="3">3 条 / 天</option>
+                    <option value="4">4 条 / 天</option>
+                    <option value="5">5 条 / 天</option>
+                  </select>
+                </label>
+                <label class="field">免打扰开始
+                  <input id="exprQuietStart" type="time" value="23:30" />
+                </label>
+                <label class="field">免打扰结束
+                  <input id="exprQuietEnd" type="time" value="08:30" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- C. Cloud Voice Engine & Gemini Voice Studio (preserves all #pwaTts* / #pwaStudio* / #pwaStt* IDs) -->
+          <div class="card">
+            <strong class="title-with-ico">
+              <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg></span>
+              <span>云端语音引擎（TTS 情绪导演 + Gemini 声线工坊 + STT）</span>
+            </strong>
+            <div class="muted">纯云端 API 驱动，手机随时秒响。支持将回复中的括号动作自动转为分段情绪（speech_metadata）与气口标签，内置 Gemini 声线捏声与微调。</div>
+            <div class="pwa-feature-grid">
+              <label class="switch pwa-feature-switch">
+                <input id="pwaTtsEnabled" type="checkbox" />
+                <span class="switch-track"></span>
+                <span>启用语音播报（TTS）</span>
+              </label>
+              <label class="switch pwa-feature-switch">
+                <input id="pwaTtsAutoPlay" type="checkbox" />
+                <span class="switch-track"></span>
+                <span>AI 回复后自动朗读</span>
+              </label>
+              <label class="switch pwa-feature-switch">
+                <input id="pwaSttEnabled" type="checkbox" />
+                <span class="switch-track"></span>
+                <span>启用按住说话（STT）</span>
+              </label>
+            </div>
+
+            <div class="pwa-divider"></div>
+            <div class="grid2">
+              <label class="field">主语音服务商
+                <select id="pwaTtsProvider">
+                  <option value="gemini-tts">Gemini 3.8 TTS（推荐 · 分段情绪 + 声线工坊）</option>
+                  <option value="openai-tts">OpenAI 兼容 TTS（/audio/speech）</option>
+                </select>
+              </label>
+              <label class="field">情绪导演模式
+                <select id="pwaTtsEmotionMode">
+                  <option value="local">零延迟本地情绪导演（推荐 · 0 额外 Token）</option>
+                  <option value="llm">轻量 LLM 精细导演（情绪最细腻，失败自动回退本地）</option>
+                  <option value="off">关闭情绪导演（仅按基础气质朗读）</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field">Base URL（Gemini 官方接口留空即可）
+                <input id="pwaTtsBaseUrl" placeholder="留空默认 https://generativelanguage.googleapis.com" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field">API Key
+                <input id="pwaTtsApiKey" type="password" placeholder="粘贴 Gemini 或 OpenAI 兼容 API Key" autocomplete="off" spellcheck="false" />
+                <span id="pwaTtsKeyHint" class="pwa-key-hint"></span>
+              </label>
+            </div>
+            <div class="grid2">
+              <label class="field">语音模型
+                <input id="pwaTtsModel" placeholder="gemini-3.8-flash-tts" autocomplete="off" spellcheck="false" />
+              </label>
+              <label class="field">音色 ID（voiceId · 预设名或 voice_...）
+                <input id="pwaTtsVoiceId" placeholder="Leda / Aoede / Achernar / voice_..." autocomplete="off" spellcheck="false" />
+              </label>
+            </div>
+            <div class="row" style="gap:6px;flex-wrap:wrap;margin:-2px 0 4px" id="pwaTtsVoicePresets">
+              <span class="muted" style="font-size:11px">快速选音色：</span>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Leda">Leda · 少女</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Aoede">Aoede · 随和</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Achernar">Achernar · 柔和</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Vindemiatrix">Vindemiatrix · 温柔</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Zephyr">Zephyr · 元气</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-voice-preset="Sulafat">Sulafat · 温暖</button>
+            </div>
+            <label class="field">基础声线气质（baseStyle · 锚定人设底色，叠加单句情绪）
+              <input id="pwaTtsBaseStyle" placeholder="sweet, natural young Chinese female companion voice, warm intimate conversational prosody" autocomplete="off" />
+            </label>
+            <div class="row" style="gap:6px;flex-wrap:wrap;margin:-2px 0 4px" id="pwaTtsStylePresets">
+              <span class="muted" style="font-size:11px">气质预设：</span>
+              <button type="button" class="btn-ghost btn-sm" data-tts-style-preset="sweet, natural young Chinese female companion voice, warm intimate conversational prosody">甜软伴侣</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-style-preset="soft, gentle, breathy young Chinese female voice, soothing late-night intimacy, unhurried pace">深夜温柔耳语</button>
+              <button type="button" class="btn-ghost btn-sm" data-tts-style-preset="bright, playful young Chinese female voice with lively teasing inflection and affectionate warmth">灵动微傲娇</button>
+            </div>
+            <label class="field">试听台词（支持带括号动作测试情绪导演效果）
+              <input id="pwaTtsSampleText" placeholder="（耳朵尖微红，压低声音凑近你）哼……都这么晚了还不睡，猫猫可是会心疼的哦～" autocomplete="off" />
+            </label>
+            <div class="pwa-test-row">
+              <div id="pwaTtsTestResult" class="pwa-test-result"></div>
+              <button id="btnTestPwaTts" type="button" class="btn-secondary btn-sm">测试语音并试听</button>
+            </div>
+            <audio id="pwaTtsPrimaryAudio" controls style="display:none;width:100%;height:34px;margin-top:4px"></audio>
+
+            <div class="pwa-divider"></div>
+            <details id="pwaVoiceStudioWrap">
+              <summary style="cursor:pointer;font-weight:600;color:var(--text);user-select:none">Gemini 声线工坊（文字捏声 Voice Design / 微调 Remix）</summary>
+              <div class="stack" style="margin-top:10px">
+                <div class="muted" style="font-size:12px">使用上方 Gemini API Key 直接创建或微调持久化 <code>voice_...</code> 专属声线（保存于同一 Google Cloud 项目，活跃使用自动续期 1 年）。</div>
+                <div class="grid2">
+                  <label class="field">制作模式
+                    <select id="pwaStudioMode">
+                      <option value="design">全新捏声（Voice Design · 从描述生成）</option>
+                      <option value="remix">声线微调（Voice Remix · 基于现有声线精修）</option>
+                    </select>
+                  </label>
+                  <label class="field">声线名称
+                    <input id="pwaStudioDisplayName" placeholder="白洲月 · 伴侣声线" value="白洲月 · 伴侣声线" autocomplete="off" />
+                  </label>
+                </div>
+                <label class="field" id="pwaStudioBaseVoiceWrap" style="display:none">基准声线（Remix 必填 · 可填 Leda 或已有 voice_...）
+                  <input id="pwaStudioBaseVoice" placeholder="Leda" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">声线画像描述 / 微调指令（推荐英文描述，Gemini 3.8 还原度最高）
+                  <textarea id="pwaStudioPrompt" rows="3" placeholder="A sweet, slightly playful young Chinese female voice in her early 20s, soft breathy timbre, intimate and warm conversational tone with subtle lively charm.">A sweet, slightly playful young Chinese female voice in her early 20s, soft breathy timbre, intimate and warm conversational tone with subtle lively charm.</textarea>
+                </label>
+                <div class="row between" style="gap:8px;flex-wrap:wrap">
+                  <div class="row" style="gap:6px">
+                    <button id="btnStudioCreateVoice" type="button" class="btn-primary btn-sm">生成并试听声线</button>
+                    <button id="btnStudioListVoices" type="button" class="btn-secondary btn-sm">读取项目已有声线</button>
+                  </div>
+                  <button id="btnStudioAdoptVoice" type="button" class="btn-secondary btn-sm" style="display:none">采用此声线 ID</button>
+                </div>
+                <div id="pwaStudioResult" class="pwa-test-result"></div>
+                <audio id="pwaStudioAudio" controls style="display:none;width:100%;height:34px"></audio>
+                <div id="pwaStudioVoiceList" class="stack" style="gap:6px"></div>
+              </div>
+            </details>
+
+            <div class="pwa-divider"></div>
+            <div class="grid2">
+              <label class="field">备用云端 TTS 容灾（可选）
+                <select id="pwaTtsFallbackType">
+                  <option value="none">不设第二备轨（主服务失败时静默纯文字）</option>
+                  <option value="openai-tts">OpenAI 兼容 TTS（/audio/speech）</option>
+                  <option value="gemini-tts">另一路 Gemini TTS</option>
+                </select>
+              </label>
+              <label class="field">语音输入 STT 端点（Gemini Flash 等多模态模型）
+                <select id="pwaSttEndpointId">
+                  <option value="">自动选择（优先轻量/Gemini 端点，否则主模型）</option>
+                </select>
+              </label>
+            </div>
+            <div id="pwaTtsFallbackFields" class="stack" style="display:none">
+              <div class="grid2">
+                <label class="field">备用 Base URL
+                  <input id="pwaTtsFallbackUrl" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">备用 API Key
+                  <input id="pwaTtsFallbackKey" type="password" placeholder="粘贴备用服务 API Key" autocomplete="off" spellcheck="false" />
+                  <span id="pwaTtsFallbackKeyHint" class="pwa-key-hint"></span>
+                </label>
+              </div>
+              <div class="grid2">
+                <label class="field">备用模型
+                  <input id="pwaTtsFallbackModel" placeholder="tts-1" autocomplete="off" spellcheck="false" />
+                </label>
+                <label class="field">备用音色（voiceId）
+                  <input id="pwaTtsFallbackVoice" placeholder="nova / shimmer / alloy" autocomplete="off" spellcheck="false" />
+                </label>
+              </div>
+              <div class="pwa-test-row">
+                <div id="pwaTtsFallbackTestResult" class="pwa-test-result"></div>
+                <button id="btnTestPwaTtsFallback" type="button" class="btn-secondary btn-sm">测试备用并试听</button>
+              </div>
+              <audio id="pwaTtsFallbackAudio" controls style="display:none;width:100%;height:34px;margin-top:4px"></audio>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Docked Live Companion Preview Card -->
+        <aside class="voice-preview-dock">
+          <div id="liveCompanionPreview" class="card live-preview-card"></div>
+        </aside>
+      </div>
+    </section>
+
     <!-- 4. Cloud & Multi-Device Pairing Tab -->
     <section id="tab-cloud" class="section">
       <div class="card">
@@ -352,9 +809,16 @@
 
     <!-- 5. Mobile PWA Runtime Config & Secondary Approvals Tab -->
     <section id="tab-pwa" class="section">
-      <div id="pwaOnboardingCard" class="card pwa-onboarding-card" aria-label="PWA 四步上手引导"></div>
+      <div class="pwa-subnav-bar" id="pwaSubnavBar" role="tablist" aria-label="PWA 配置分组">
+        <button type="button" class="chip active" data-pwa-sub="all">全部模块</button>
+        <button type="button" class="chip" data-pwa-sub="access">入口与安全</button>
+        <button type="button" class="chip" data-pwa-sub="models">模型与容灾</button>
+        <button type="button" class="chip" data-pwa-sub="ops">开关与审批</button>
+        <button type="button" class="chip pwa-sub-jump" id="btnPwaJumpVoice">声音与表达工坊 →</button>
+      </div>
+      <div id="pwaOnboardingCard" class="card pwa-onboarding-card" data-pwa-group="access" aria-label="PWA 四步上手引导"></div>
 
-      <div class="card pwa-overview-card">
+      <div class="card pwa-overview-card" data-pwa-group="access">
         <div class="row between">
           <div>
             <strong class="title-with-ico">
@@ -394,7 +858,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" data-pwa-group="access">
         <div class="row between">
           <strong class="title-with-ico">
             <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8"/><path d="m16 7 3 3"/></svg></span>
@@ -466,7 +930,7 @@
         <div class="muted">修改密码、清除密码或强制下线都会递增 authVersion；手机端旧会话随即失效。</div>
       </div>
 
-      <div class="card">
+      <div class="card" data-pwa-group="models">
         <div class="row between">
           <strong class="title-with-ico">
             <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7v5c0 4.5 3.1 7.4 8 9 4.9-1.6 8-4.5 8-9V7l-8-4Z"/><path d="M9 12h6"/><path d="M12 9v6"/></svg></span>
@@ -525,11 +989,11 @@
           <select id="pwaSummaryEndpointId">
             <option value="">自动选择（优先首个可用备用模型，否则主模型）</option>
           </select>
-          <span class="muted" style="font-size:11px;font-weight:400">长对话超过 24 条消息时，后台异步用此端点压缩早期消息为前情摘要，降低上下文 Token 消耗</span>
+          <span class="muted" style="font-size:11px;font-weight:400">长对话超过 18 条消息时，后台异步用此端点压缩早期消息为前情摘要，降低上下文 Token 消耗</span>
         </label>
       </div>
 
-      <div class="card">
+      <div class="card" data-pwa-group="ops">
         <strong class="title-with-ico">
           <span class="ui-ico-tile sm"><svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M2 14h4"/><path d="M10 8h4"/><path d="M18 16h4"/></svg></span>
           <span>移动端能力开关与保存</span>
@@ -562,7 +1026,7 @@
         <div id="pwaUpdatedMeta" class="muted mono"></div>
       </div>
 
-      <div class="card">
+      <div class="card" data-pwa-group="ops">
         <div class="row between">
           <div>
             <strong class="title-with-ico">
@@ -580,7 +1044,9 @@
         <div id="pwaApprovalList" class="stack"></div>
       </div>
     </section>
-  </main>
+      </main>
+    </div>
+  </div>
 
   <!-- Generic Modal -->
   <div id="modalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">

@@ -93,6 +93,18 @@ const state = {
   // Gallery
   galleryView: "grid",
   galleryCategory: "all", // "all" | "wardrobe" | "stickers" | custom category id
+
+  // Voice (TTS playback + STT recording)
+  ttsRate: (() => {
+    const saved = Number(storageGet("cs_tts_rate"));
+    return [0.8, 1.0, 1.2].includes(saved) ? saved : 1.0;
+  })(),
+  ttsAutoPlayOverride: storageGet("cs_tts_autoplay"), // "true" | "false" | null (use server default)
+  ttsPlayingId: "",
+  ttsLoadingId: "",
+  ttsProgress: {}, // { [msgId]: { current: number, duration: number, track?: string } }
+  sttRecording: false,
+  sttTranscribing: false,
   galleryShelfExpanded: storageGet("cs_gallery_shelf_expanded") !== "false",
   stickerMoodFilter: "全部情绪",
   stickerTrayMood: "全部",
@@ -2034,6 +2046,7 @@ function messageHtml(msg) {
   const errorHtml =
     msg.error && !msg.partial ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : "";
   const stickersHtml = messageStickersHtml({ ...msg, stickers: resolvedMsg.stickers });
+  const voiceHtml = !isStreaming ? renderVoiceCapsule(msg, resolvedMsg.text) : "";
   return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
     ${reasoningHtml}
     ${
@@ -2042,6 +2055,7 @@ function messageHtml(msg) {
         : ""
     }
     ${stickersHtml}
+    ${voiceHtml}
     ${errorHtml}
     ${partialHtml}
     ${renderProposalCard(msg)}
@@ -2050,6 +2064,587 @@ function messageHtml(msg) {
       <button type="button" class="msg-action" data-chat-action="regenerate">重新生成</button>
     </div>
   </article>`;
+}
+
+// ---------------------------------------------------------------------------
+// Dual-track TTS playback (Cache API + speed control + silent degradation)
+// & STT voice input (MediaRecorder -> /api/stt -> Web Speech API fallback)
+// ---------------------------------------------------------------------------
+
+const TTS_CACHE_NAME = "cloud-soul-tts-v1";
+const TTS_RATE_OPTIONS = [1.0, 1.2, 0.8];
+let activeTtsAudio = null;
+let activeTtsObjectUrl = "";
+
+function voiceCapabilities() {
+  return state.vault?.voice || {
+    ttsEnabled: false,
+    ttsAutoPlay: false,
+    ttsProvider: "gemini-tts",
+    ttsEmotionMode: "local",
+    ttsFallbackType: "none",
+    sttEnabled: Boolean(state.health?.llmConfigured),
+    sttEndpointId: null
+  };
+}
+
+function isTtsAutoPlayEffective() {
+  const cap = voiceCapabilities();
+  if (!cap.ttsEnabled) return false;
+  if (state.ttsAutoPlayOverride === "true") return true;
+  if (state.ttsAutoPlayOverride === "false") return false;
+  const mode = cap.expression?.voiceAutoMode;
+  if (mode) return mode !== "manual";
+  return Boolean(cap.ttsAutoPlay);
+}
+
+const HIGH_EMOTION_VOICE_RE =
+  /晚安|早安|心疼|抱抱|贴贴|亲亲|蹭|耳边|轻声|压低|脸红|害羞|傲娇|委屈|撒娇|喜欢你|想你|陪你|乖|哄|轻笑|偷笑|叹气|（[^（）]{2,40}）/;
+
+function shouldAutoPlayAssistantMessage(msg) {
+  if (!isTtsAutoPlayEffective()) return false;
+  const text = String(msg?.content || "").trim();
+  if (!text) return false;
+  // Local manual override "true" always plays.
+  if (state.ttsAutoPlayOverride === "true") return true;
+  const expr = voiceCapabilities().expression;
+  const mode = expr?.voiceAutoMode || "always";
+  const prob = typeof expr?.voiceAutoProbability === "number" ? expr.voiceAutoProbability : 60;
+  if (mode === "manual") return false;
+  if (mode === "always") return true;
+  if (mode === "probability") return Math.random() * 100 < prob;
+  if (mode === "emotional") {
+    return HIGH_EMOTION_VOICE_RE.test(text) && Math.random() * 100 < prob;
+  }
+  return false;
+}
+
+function fnv1aHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+function formatAudioSeconds(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const whole = Math.max(0, Math.round(sec));
+  const m = Math.floor(whole / 60);
+  const s = whole % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function renderVoiceCapsule(msg, visibleText) {
+  const cap = voiceCapabilities();
+  if (!cap.ttsEnabled) return "";
+  const clean = String(visibleText || "").trim();
+  if (!clean) return "";
+  const isPlaying = state.ttsPlayingId === msg.id;
+  const isLoading = state.ttsLoadingId === msg.id;
+  const prog = state.ttsProgress[msg.id] || {};
+  const pct =
+    prog.duration > 0 ? Math.min(100, Math.max(0, Math.round((prog.current / prog.duration) * 100))) : 0;
+  const timeText = isLoading
+    ? "合成中…"
+    : isPlaying
+      ? `${formatAudioSeconds(prog.current) || "0:00"}${prog.duration ? ` / ${formatAudioSeconds(prog.duration)}` : ""}`
+      : prog.duration
+        ? formatAudioSeconds(prog.duration)
+        : "朗读";
+  const moodTag = prog.mood
+    ? prog.mood
+    : prog.track === "fallback"
+      ? "备用声线"
+      : prog.track === "primary"
+        ? "云端语音"
+        : "";
+  const iconId = isPlaying ? "pause" : "volume";
+  return `<div class="voice-capsule ${isPlaying ? "is-playing" : ""} ${isLoading ? "is-loading" : ""}" data-voice-capsule="${escapeHtml(msg.id)}">
+    <button type="button" class="voice-play-btn" data-chat-action="tts-toggle" aria-label="${isPlaying ? "暂停朗读" : "朗读这条消息"}" title="${isPlaying ? "暂停" : "朗读"}">
+      ${svgIcon(iconId)}
+    </button>
+    <span class="voice-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    <span class="voice-progress-wrap">
+      <span class="voice-meta-row">
+        <span data-voice-time>${escapeHtml(timeText)}</span>
+        <span data-voice-mood>${escapeHtml(moodTag)}</span>
+      </span>
+      <span class="voice-progress-track"><span class="voice-progress-fill" data-voice-fill style="width:${pct}%"></span></span>
+    </span>
+    <button type="button" class="voice-rate-btn" data-chat-action="tts-rate" title="切换语速">${state.ttsRate.toFixed(1)}x</button>
+  </div>`;
+}
+
+function updateVoiceCapsuleDom(msgId) {
+  const el = document.querySelector(`[data-voice-capsule="${msgId}"]`);
+  if (!el) return;
+  const isPlaying = state.ttsPlayingId === msgId;
+  const isLoading = state.ttsLoadingId === msgId;
+  el.classList.toggle("is-playing", isPlaying);
+  el.classList.toggle("is-loading", isLoading);
+  const playBtn = el.querySelector(".voice-play-btn");
+  if (playBtn) {
+    playBtn.innerHTML = svgIcon(isPlaying ? "pause" : "volume");
+    playBtn.setAttribute("aria-label", isPlaying ? "暂停朗读" : "朗读这条消息");
+  }
+  const prog = state.ttsProgress[msgId] || {};
+  const timeEl = el.querySelector("[data-voice-time]");
+  if (timeEl) {
+    timeEl.textContent = isLoading
+      ? "合成中…"
+      : isPlaying
+        ? `${formatAudioSeconds(prog.current) || "0:00"}${prog.duration ? ` / ${formatAudioSeconds(prog.duration)}` : ""}`
+        : prog.duration
+          ? formatAudioSeconds(prog.duration)
+          : "朗读";
+  }
+  const moodEl = el.querySelector("[data-voice-mood]");
+  if (moodEl) {
+    moodEl.textContent = prog.mood || (prog.track === "fallback" ? "备用声线" : "");
+  }
+  const fillEl = el.querySelector("[data-voice-fill]");
+  if (fillEl) {
+    const pct =
+      prog.duration > 0 ? Math.min(100, Math.max(0, Math.round((prog.current / prog.duration) * 100))) : 0;
+    fillEl.style.width = `${pct}%`;
+  }
+  const rateBtn = el.querySelector(".voice-rate-btn");
+  if (rateBtn) rateBtn.textContent = `${state.ttsRate.toFixed(1)}x`;
+}
+
+function stopActiveTtsPlayback() {
+  const prevId = state.ttsPlayingId;
+  if (activeTtsAudio) {
+    try {
+      activeTtsAudio.pause();
+      activeTtsAudio.src = "";
+    } catch {
+      // ignore
+    }
+    activeTtsAudio = null;
+  }
+  if (activeTtsObjectUrl) {
+    URL.revokeObjectURL(activeTtsObjectUrl);
+    activeTtsObjectUrl = "";
+  }
+  state.ttsPlayingId = "";
+  if (prevId) updateVoiceCapsuleDom(prevId);
+}
+
+async function fetchOrCacheTtsBlob(personaId, text) {
+  const cacheUrl = `${location.origin}/__tts_cache__/${encodeURIComponent(personaId || "default")}/${fnv1aHash(text)}`;
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(TTS_CACHE_NAME);
+      const hit = await cache.match(cacheUrl);
+      if (hit) {
+        const blob = await hit.blob();
+        if (blob.size > 64) {
+          let mood = "";
+          try {
+            mood = decodeURIComponent(hit.headers.get("x-tts-mood") || "");
+          } catch {
+            mood = "";
+          }
+          return {
+            ok: true,
+            blob,
+            track: hit.headers.get("x-tts-track") || "primary",
+            mood
+          };
+        }
+      }
+    } catch {
+      // Cache API unavailable; fall through to network.
+    }
+  }
+
+  const res = await api("/api/tts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, localHour: new Date().getHours() })
+  });
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) {
+    const data = await res.json().catch(() => ({}));
+    return {
+      ok: false,
+      silent: data.fallback === "silent",
+      reason: data.reason || data.error || "语音服务暂不可用"
+    };
+  }
+  if (!res.ok) {
+    return { ok: false, silent: true, reason: `HTTP ${res.status}` };
+  }
+  const track = res.headers.get("x-tts-track") || "primary";
+  const rawMoodHeader = res.headers.get("x-tts-mood") || "";
+  let mood = "";
+  try {
+    mood = decodeURIComponent(rawMoodHeader);
+  } catch {
+    mood = "";
+  }
+  const blob = await res.blob();
+  if (blob.size < 64) {
+    return { ok: false, silent: true, reason: "返回音频为空" };
+  }
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(TTS_CACHE_NAME);
+      const keys = await cache.keys();
+      if (keys.length >= 60) {
+        await Promise.all(keys.slice(0, keys.length - 50).map((k) => cache.delete(k)));
+      }
+      await cache.put(
+        cacheUrl,
+        new Response(blob.slice(0), {
+          headers: {
+            "content-type": blob.type || "audio/wav",
+            "x-tts-track": track,
+            ...(rawMoodHeader ? { "x-tts-mood": rawMoodHeader } : {})
+          }
+        })
+      );
+    } catch {
+      // Best-effort cache write.
+    }
+  }
+  return { ok: true, blob, track, mood };
+}
+
+async function toggleMessageTts(msg, opts = {}) {
+  if (!msg || !msg.id) return;
+  const cap = voiceCapabilities();
+  if (!cap.ttsEnabled) return;
+
+  if (state.ttsPlayingId === msg.id) {
+    stopActiveTtsPlayback();
+    return;
+  }
+  if (state.ttsLoadingId === msg.id) return;
+
+  const text = String(msg.content || "").trim();
+  if (!text) return;
+
+  stopActiveTtsPlayback();
+  const prevLoading = state.ttsLoadingId;
+  state.ttsLoadingId = msg.id;
+  if (prevLoading) updateVoiceCapsuleDom(prevLoading);
+  updateVoiceCapsuleDom(msg.id);
+
+  try {
+    const result = await fetchOrCacheTtsBlob(state.activePersonaId, text);
+    if (state.ttsLoadingId !== msg.id) return;
+    state.ttsLoadingId = "";
+
+    if (!result.ok) {
+      updateVoiceCapsuleDom(msg.id);
+      if (!opts.silentOnFail) {
+        showToast("语音当前离线，已保持纯文字模式");
+      }
+      return;
+    }
+
+    const url = URL.createObjectURL(result.blob);
+    const audio = new Audio(url);
+    audio.playbackRate = state.ttsRate;
+    activeTtsAudio = audio;
+    activeTtsObjectUrl = url;
+    state.ttsPlayingId = msg.id;
+    state.ttsProgress[msg.id] = {
+      current: 0,
+      duration: state.ttsProgress[msg.id]?.duration || 0,
+      track: result.track,
+      mood: result.mood || ""
+    };
+    updateVoiceCapsuleDom(msg.id);
+
+    audio.addEventListener("loadedmetadata", () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        state.ttsProgress[msg.id] = {
+          ...(state.ttsProgress[msg.id] || {}),
+          duration: audio.duration
+        };
+        updateVoiceCapsuleDom(msg.id);
+      }
+    });
+    audio.addEventListener("timeupdate", () => {
+      state.ttsProgress[msg.id] = {
+        ...(state.ttsProgress[msg.id] || {}),
+        current: audio.currentTime,
+        duration: Number.isFinite(audio.duration) ? audio.duration : (state.ttsProgress[msg.id]?.duration || 0)
+      };
+      updateVoiceCapsuleDom(msg.id);
+    });
+    audio.addEventListener("ended", () => {
+      if (state.ttsPlayingId === msg.id) {
+        state.ttsProgress[msg.id] = {
+          ...(state.ttsProgress[msg.id] || {}),
+          current: 0
+        };
+        stopActiveTtsPlayback();
+      }
+    });
+    audio.addEventListener("error", () => {
+      if (state.ttsPlayingId === msg.id) stopActiveTtsPlayback();
+    });
+
+    try {
+      await audio.play();
+    } catch {
+      // iOS autoplay restriction when triggered without direct user gesture
+      stopActiveTtsPlayback();
+      if (!opts.silentOnFail) {
+        showToast("浏览器限制自动播放，请轻点语音按钮收听");
+      }
+    }
+  } catch (err) {
+    if (state.ttsLoadingId === msg.id) state.ttsLoadingId = "";
+    updateVoiceCapsuleDom(msg.id);
+    if (!opts.silentOnFail && !(err instanceof AuthRequiredError)) {
+      showToast("语音当前不可用，已保持纯文字模式");
+    }
+  }
+}
+
+function cycleTtsRate() {
+  const idx = TTS_RATE_OPTIONS.indexOf(state.ttsRate);
+  state.ttsRate = TTS_RATE_OPTIONS[(idx + 1) % TTS_RATE_OPTIONS.length];
+  storageSet("cs_tts_rate", String(state.ttsRate));
+  if (activeTtsAudio) activeTtsAudio.playbackRate = state.ttsRate;
+  document.querySelectorAll(".voice-rate-btn").forEach((btn) => {
+    btn.textContent = `${state.ttsRate.toFixed(1)}x`;
+  });
+}
+
+function syncVoiceUiControls() {
+  const cap = voiceCapabilities();
+  const micBtn = document.getElementById("btnVoiceInput");
+  const hasSpeechApi = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const canRecord = Boolean(navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined");
+  if (micBtn) {
+    micBtn.hidden = !(cap.sttEnabled ? (canRecord || hasSpeechApi) : false);
+    micBtn.classList.toggle("is-recording", state.sttRecording);
+    micBtn.classList.toggle("is-transcribing", state.sttTranscribing);
+    micBtn.setAttribute("aria-pressed", String(state.sttRecording));
+  }
+  const group = document.getElementById("voiceSettingsGroup");
+  const toggle = document.getElementById("chkVoiceAutoPlay");
+  const sub = document.getElementById("voiceSettingsSub");
+  if (group) group.hidden = !cap.ttsEnabled;
+  if (toggle) toggle.checked = isTtsAutoPlayEffective();
+  if (sub) {
+    const provLabel = cap.ttsProvider === "openai-tts" ? "OpenAI 兼容 TTS" : "Gemini 3.8 TTS";
+    const emoLabel =
+      cap.ttsEmotionMode === "llm"
+        ? "LLM 精细导演"
+        : cap.ttsEmotionMode === "off"
+          ? "标准朗读"
+          : "零延迟导演";
+    const expr = cap.expression;
+    const triggerLabel =
+      expr?.voiceAutoMode === "emotional"
+        ? `高情绪 ${expr.voiceAutoProbability}% 自动发声`
+        : expr?.voiceAutoMode === "probability"
+          ? `随机 ${expr.voiceAutoProbability}% 自动发声`
+          : expr?.voiceAutoMode === "always"
+            ? "每条自动朗读"
+            : "手动点击播放";
+    sub.textContent = `${provLabel} · ${emoLabel} · ${triggerLabel}`;
+  }
+}
+
+let sttMediaRecorder = null;
+let sttMediaStream = null;
+let sttChunks = [];
+let sttTimerId = 0;
+let sttStartedAt = 0;
+let sttCancelled = false;
+let sttSpeechRec = null;
+
+function stopSttStreamTracks() {
+  if (sttTimerId) {
+    clearInterval(sttTimerId);
+    sttTimerId = 0;
+  }
+  if (sttMediaStream) {
+    sttMediaStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    });
+    sttMediaStream = null;
+  }
+}
+
+function updateVoiceRecordBar(visible, text) {
+  const bar = document.getElementById("voiceRecordBar");
+  const label = document.getElementById("voiceRecordText");
+  if (bar) bar.hidden = !visible;
+  if (label && typeof text === "string") label.textContent = text;
+}
+
+function insertTranscribedText(text) {
+  const clean = String(text || "").trim();
+  if (!clean) {
+    showToast("没有识别到清晰语音，请再试一次");
+    return;
+  }
+  const input = document.getElementById("chatInput");
+  if (!input) return;
+  const prev = input.value;
+  input.value = prev ? `${prev}${/\s$/.test(prev) ? "" : " "}${clean}` : clean;
+  autoResizeChatInput();
+  input.focus();
+}
+
+function pickRecorderMimeType() {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return "";
+  }
+  const candidates = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+}
+
+function startWebSpeechFallback() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    showToast("当前浏览器不支持录音或语音识别");
+    return false;
+  }
+  const rec = new SpeechRec();
+  rec.lang = "zh-CN";
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  sttSpeechRec = rec;
+  state.sttRecording = true;
+  syncVoiceUiControls();
+  updateVoiceRecordBar(true, "浏览器语音听写中… 说完自动填入");
+  rec.onresult = (event) => {
+    const transcript = event.results?.[0]?.[0]?.transcript || "";
+    insertTranscribedText(transcript);
+  };
+  rec.onerror = () => {
+    showToast("语音识别失败，请检查麦克风权限");
+  };
+  rec.onend = () => {
+    sttSpeechRec = null;
+    state.sttRecording = false;
+    updateVoiceRecordBar(false);
+    syncVoiceUiControls();
+  };
+  rec.start();
+  return true;
+}
+
+async function startSttRecording() {
+  if (state.sttRecording || state.sttTranscribing || state.streaming) return;
+  const canMediaRecord = Boolean(
+    navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined"
+  );
+  if (!canMediaRecord) {
+    startWebSpeechFallback();
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    sttMediaStream = stream;
+    sttChunks = [];
+    sttCancelled = false;
+    const mimeType = pickRecorderMimeType();
+    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    sttMediaRecorder = recorder;
+    sttStartedAt = Date.now();
+    state.sttRecording = true;
+    syncVoiceUiControls();
+    updateVoiceRecordBar(true, "录音中 0:00 · 轻点麦克风或松开即可转写");
+
+    sttTimerId = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - sttStartedAt) / 1000);
+      updateVoiceRecordBar(true, `录音中 ${formatAudioSeconds(elapsed) || "0:00"} · 轻点麦克风结束转写`);
+      if (elapsed >= 60) stopSttRecording(false);
+    }, 500);
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) sttChunks.push(ev.data);
+    };
+    recorder.onstop = async () => {
+      const wasCancelled = sttCancelled;
+      const elapsedMs = Date.now() - sttStartedAt;
+      const blobType = recorder.mimeType || mimeType || "audio/mp4";
+      const blob = new Blob(sttChunks, { type: blobType });
+      sttChunks = [];
+      sttMediaRecorder = null;
+      stopSttStreamTracks();
+      state.sttRecording = false;
+
+      if (wasCancelled || blob.size < 256 || elapsedMs < 350) {
+        updateVoiceRecordBar(false);
+        syncVoiceUiControls();
+        if (!wasCancelled && elapsedMs < 350) showToast("说话时间太短，请再试一次");
+        return;
+      }
+
+      state.sttTranscribing = true;
+      syncVoiceUiControls();
+      updateVoiceRecordBar(true, "正在转写语音…");
+      try {
+        const ext = blobType.includes("webm") ? "webm" : blobType.includes("ogg") ? "ogg" : "m4a";
+        const form = new FormData();
+        form.append("audio", blob, `voice.${ext}`);
+        const res = await api("/api/stt", { method: "POST", body: form });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        insertTranscribedText(data.text || "");
+      } catch (err) {
+        if (!(err instanceof AuthRequiredError)) {
+          showToast(`语音转写失败：${err && err.message ? err.message : err}`);
+        }
+      } finally {
+        state.sttTranscribing = false;
+        updateVoiceRecordBar(false);
+        syncVoiceUiControls();
+      }
+    };
+    recorder.start();
+  } catch (err) {
+    stopSttStreamTracks();
+    state.sttRecording = false;
+    updateVoiceRecordBar(false);
+    syncVoiceUiControls();
+    if (!startWebSpeechFallback()) {
+      showToast(`无法访问麦克风：${err && err.message ? err.message : err}`);
+    }
+  }
+}
+
+function stopSttRecording(cancel = false) {
+  if (sttSpeechRec) {
+    try {
+      if (cancel) sttSpeechRec.abort();
+      else sttSpeechRec.stop();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (!sttMediaRecorder) return;
+  sttCancelled = cancel;
+  try {
+    if (sttMediaRecorder.state !== "inactive") sttMediaRecorder.stop();
+  } catch {
+    stopSttStreamTracks();
+    state.sttRecording = false;
+    updateVoiceRecordBar(false);
+    syncVoiceUiControls();
+  }
 }
 
 let streamRenderRafId = 0;
@@ -2450,6 +3045,14 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
     queueSessionCloudSave(session);
     if (streamMeta.rollingSummaryScheduled && personaId) {
       scheduleRollingSummaryRefresh(personaId, session.id);
+    }
+    if (
+      !assistant.error &&
+      !assistant.partial &&
+      (assistant.content || "").trim() &&
+      shouldAutoPlayAssistantMessage(assistant)
+    ) {
+      toggleMessageTts(assistant, { silentOnFail: true });
     }
   }
 }
@@ -5207,6 +5810,7 @@ function renderStatus() {
   renderDailyStatusCard();
   const autoToggle = document.getElementById("chkAutoHandoffNewChat");
   if (autoToggle) autoToggle.checked = state.autoHandoffNewChat === true;
+  syncVoiceUiControls();
 }
 
 // ---------------------------------------------------------------------------
@@ -5945,6 +6549,10 @@ function setupEvents() {
       editProposal(messageId);
     } else if (action === "proposal-ignore") {
       ignoreProposal(messageId);
+    } else if (action === "tts-toggle") {
+      await toggleMessageTts(msg);
+    } else if (action === "tts-rate") {
+      cycleTtsRate();
     }
   });
 
@@ -6105,6 +6713,46 @@ function setupEvents() {
     setAutoHandoffNewChat(e.target.checked);
     maybeSeedEmptySessionWithHandoff();
     renderAll();
+  });
+
+  document.getElementById("chkVoiceAutoPlay")?.addEventListener("change", (e) => {
+    state.ttsAutoPlayOverride = e.target.checked ? "true" : "false";
+    storageSet("cs_tts_autoplay", state.ttsAutoPlayOverride);
+    showToast(e.target.checked ? "已开启 AI 回复自动朗读" : "已关闭自动朗读（仍可手动点击播放）");
+  });
+
+  // Voice STT button: supports both tap-to-toggle AND press-and-hold (>450ms release stops)
+  const micBtn = document.getElementById("btnVoiceInput");
+  if (micBtn) {
+    let micDownAt = 0;
+    let micStartedOnDown = false;
+    micBtn.addEventListener("pointerdown", (ev) => {
+      if (ev.button && ev.button !== 0) return;
+      micDownAt = Date.now();
+      if (!state.sttRecording && !state.sttTranscribing) {
+        micStartedOnDown = true;
+        startSttRecording();
+      } else {
+        micStartedOnDown = false;
+      }
+    });
+    micBtn.addEventListener("pointerup", () => {
+      const heldMs = Date.now() - micDownAt;
+      if (state.sttRecording && (!micStartedOnDown || heldMs >= 450)) {
+        stopSttRecording(false);
+      }
+      micStartedOnDown = false;
+    });
+    micBtn.addEventListener("click", (ev) => {
+      // Keyboard activation fallback (pointer events handle mouse/touch).
+      if (ev.detail === 0) {
+        if (state.sttRecording) stopSttRecording(false);
+        else startSttRecording();
+      }
+    });
+  }
+  document.getElementById("btnCancelVoiceRecord")?.addEventListener("click", () => {
+    stopSttRecording(true);
   });
   document.getElementById("chkHandoffAutoNewChat").addEventListener("change", (e) => {
     setAutoHandoffNewChat(e.target.checked);

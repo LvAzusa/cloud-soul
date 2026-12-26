@@ -11,6 +11,11 @@ import type {
 import type { VaultStore } from "../storage/vault-store.js";
 import { createUlid } from "../utils/id.js";
 import type { ObjectStorageAdapter } from "./object-storage.js";
+import {
+  DEFAULT_TTS_BASE_STYLE,
+  buildLocalDirectedSpeech,
+  type DirectedSpeechSegment
+} from "./tts-emotion.js";
 
 export const PWA_CONFIG_REL_KEY = "pwa/runtime-config.enc.json";
 export const PWA_APPROVALS_PREFIX = "pwa/approvals/";
@@ -63,6 +68,51 @@ export interface PwaFeaturesConfig {
   allowHandoffWrite: boolean;
 }
 
+export type PwaTtsProvider = "gemini-tts" | "openai-tts";
+export type PwaTtsFallbackType = "none" | "gemini-tts" | "openai-tts";
+export type PwaTtsEmotionMode = "local" | "llm" | "off";
+
+export interface PwaTtsFallbackConfig {
+  type: PwaTtsFallbackType;
+  baseUrl?: string;
+  apiKey?: string;
+  voiceId?: string;
+  model?: string;
+}
+
+export interface PwaTtsConfig {
+  enabled: boolean;
+  autoPlay: boolean;
+  provider: PwaTtsProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  model: string;
+  voiceId: string;
+  baseStyle?: string;
+  emotionMode: PwaTtsEmotionMode;
+  fallback: PwaTtsFallbackConfig;
+}
+
+export interface PwaSttConfig {
+  enabled: boolean;
+  endpointId?: string;
+}
+
+export type PwaStageDirectionLevel = "concise" | "balanced" | "vivid";
+export type PwaVoiceAutoMode = "manual" | "always" | "probability" | "emotional";
+export type PwaAutoMemorySensitivity = "low" | "medium" | "high";
+
+export interface PwaExpressionConfig {
+  stickerProbability: number;
+  voiceAutoMode: PwaVoiceAutoMode;
+  voiceAutoProbability: number;
+  stageDirectionLevel: PwaStageDirectionLevel;
+  autoMemorySensitivity: PwaAutoMemorySensitivity;
+  proactiveDailyCap: number;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+}
+
 export interface PwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
@@ -75,6 +125,9 @@ export interface PwaRuntimeConfig {
     allowClientModelSwitch: boolean;
   };
   features: PwaFeaturesConfig;
+  tts?: PwaTtsConfig;
+  stt?: PwaSttConfig;
+  expression?: PwaExpressionConfig;
   updatedAt: string;
   updatedByDevice: string;
 }
@@ -116,6 +169,32 @@ export interface PwaLlmEndpointUpdate extends Partial<Omit<PwaLlmEndpoint, "apiK
   keepExistingKey?: boolean;
 }
 
+export interface PwaTtsFallbackUpdate extends Partial<Omit<PwaTtsFallbackConfig, "apiKey">> {
+  apiKey?: string | null;
+  keepExistingKey?: boolean;
+}
+
+export interface PwaTtsUpdate {
+  enabled?: boolean;
+  autoPlay?: boolean;
+  provider?: PwaTtsProvider;
+  baseUrl?: string | null;
+  apiKey?: string | null;
+  keepExistingKey?: boolean;
+  model?: string;
+  voiceId?: string;
+  baseStyle?: string | null;
+  emotionMode?: PwaTtsEmotionMode;
+  fallback?: PwaTtsFallbackUpdate;
+}
+
+export interface PwaSttUpdate {
+  enabled?: boolean;
+  endpointId?: string | null;
+}
+
+export type PwaExpressionUpdate = Partial<PwaExpressionConfig>;
+
 export interface PwaRuntimeConfigUpdate {
   pwaUrl?: string | null;
   summaryEndpointId?: string | null;
@@ -129,6 +208,9 @@ export interface PwaRuntimeConfigUpdate {
     allowClientModelSwitch?: boolean;
   };
   features?: Partial<PwaFeaturesConfig>;
+  tts?: PwaTtsUpdate;
+  stt?: PwaSttUpdate;
+  expression?: PwaExpressionUpdate;
   newPassword?: string;
   clearPassword?: boolean;
 }
@@ -166,8 +248,79 @@ export interface RedactedPwaRuntimeConfig {
     allowClientModelSwitch: boolean;
   };
   features: PwaFeaturesConfig;
+  tts: {
+    enabled: boolean;
+    autoPlay: boolean;
+    provider: PwaTtsProvider;
+    baseUrl: string;
+    hasApiKey: boolean;
+    apiKeyHint: string;
+    model: string;
+    voiceId: string;
+    baseStyle: string;
+    emotionMode: PwaTtsEmotionMode;
+    fallback: {
+      type: PwaTtsFallbackType;
+      baseUrl: string;
+      hasApiKey: boolean;
+      apiKeyHint: string;
+      voiceId: string;
+      model: string;
+    };
+  };
+  stt: {
+    enabled: boolean;
+    endpointId: string;
+  };
+  expression: PwaExpressionConfig;
   updatedAt: string;
   updatedByDevice: string;
+}
+
+export interface VoiceClipAnalysisResult {
+  ok: boolean;
+  latencyMs: number;
+  voiceDesignPrompt?: string;
+  baseStyle?: string;
+  recommendedPrebuilt?: string;
+  remixInstruction?: string;
+  tags?: string[];
+  summary?: string;
+  model?: string;
+  error?: string;
+}
+
+export interface PwaTtsTestResult {
+  ok: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  contentType?: string;
+  bytes?: number;
+  audioBase64?: string;
+  moodSummary?: string;
+  segmentCount?: number;
+  snippet: string;
+  error?: string;
+}
+
+export interface GeminiCustomVoiceSummary {
+  id: string;
+  displayName: string;
+  baseVoice?: string;
+  prompt?: string;
+  expireTime?: string;
+}
+
+export interface GeminiVoiceCreateResult {
+  ok: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  voiceId?: string;
+  displayName?: string;
+  baseVoice?: string;
+  contentType?: string;
+  audioBase64?: string;
+  error?: string;
 }
 
 export interface PwaLlmTestResult {
@@ -251,6 +404,47 @@ export function createDefaultPwaRetryPolicy(): PwaRetryPolicy {
   };
 }
 
+export function createDefaultPwaTtsConfig(): PwaTtsConfig {
+  return {
+    enabled: false,
+    autoPlay: false,
+    provider: "gemini-tts",
+    baseUrl: "",
+    apiKey: "",
+    model: "gemini-3.8-flash-tts",
+    voiceId: "Leda",
+    baseStyle: DEFAULT_TTS_BASE_STYLE,
+    emotionMode: "local",
+    fallback: {
+      type: "none",
+      baseUrl: "",
+      apiKey: "",
+      voiceId: "nova",
+      model: "tts-1"
+    }
+  };
+}
+
+export function createDefaultPwaSttConfig(): PwaSttConfig {
+  return {
+    enabled: true,
+    endpointId: ""
+  };
+}
+
+export function createDefaultPwaExpressionConfig(): PwaExpressionConfig {
+  return {
+    stickerProbability: 45,
+    voiceAutoMode: "manual",
+    voiceAutoProbability: 60,
+    stageDirectionLevel: "balanced",
+    autoMemorySensitivity: "high",
+    proactiveDailyCap: 2,
+    quietHoursStart: "23:30",
+    quietHoursEnd: "08:30"
+  };
+}
+
 export function createDefaultPwaRuntimeConfig(options?: {
   deviceId?: string;
   now?: string;
@@ -283,6 +477,9 @@ export function createDefaultPwaRuntimeConfig(options?: {
       allowImageUpload: true,
       allowHandoffWrite: true
     },
+    tts: createDefaultPwaTtsConfig(),
+    stt: createDefaultPwaSttConfig(),
+    expression: createDefaultPwaExpressionConfig(),
     updatedAt: now,
     updatedByDevice: options?.deviceId?.trim() || "local-desktop"
   };
@@ -721,6 +918,265 @@ export function buildUpdatedPwaRuntimeConfig(
     summaryEndpointId = optionalText(existing.summaryEndpointId, 120);
   }
 
+  const normalizeOptionalHttpUrl = (raw: unknown, label: string): string => {
+    const clean = cleanString(raw).replace(/\/+$/, "");
+    if (!clean) return "";
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw new PwaConfigError(`${label} must be a valid http(s) URL.`, 400);
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      throw new PwaConfigError(`${label} must be a valid http(s) URL.`, 400);
+    }
+    return clean;
+  };
+
+  const defaultTts = createDefaultPwaTtsConfig();
+  const existingTts = isRecord(existing.tts) ? (existing.tts as Record<string, unknown>) : {};
+  const existingTtsFallback = isRecord(existingTts.fallback)
+    ? (existingTts.fallback as unknown as Partial<PwaTtsFallbackConfig>)
+    : {};
+  // Backward compatibility: migrate legacy `{ primary: gpt-sovits, fallback: gemini-tts }` cleanly.
+  const hasTopLevelProvider =
+    existingTts.provider === "gemini-tts" || existingTts.provider === "openai-tts";
+  const legacyMigratedFromFallback =
+    !hasTopLevelProvider &&
+    (existingTtsFallback.type === "gemini-tts" || existingTtsFallback.type === "openai-tts");
+
+  const prevProvider: PwaTtsProvider =
+    existingTts.provider === "openai-tts"
+      ? "openai-tts"
+      : existingTts.provider === "gemini-tts"
+        ? "gemini-tts"
+        : legacyMigratedFromFallback && existingTtsFallback.type === "openai-tts"
+          ? "openai-tts"
+          : "gemini-tts";
+  const prevBaseUrl = cleanString(
+    hasTopLevelProvider ? existingTts.baseUrl : legacyMigratedFromFallback ? existingTtsFallback.baseUrl : ""
+  ).replace(/\/+$/, "");
+  const prevApiKey = cleanString(
+    hasTopLevelProvider ? existingTts.apiKey : legacyMigratedFromFallback ? existingTtsFallback.apiKey : ""
+  );
+  const prevModel = cleanString(
+    hasTopLevelProvider ? existingTts.model : legacyMigratedFromFallback ? existingTtsFallback.model : "",
+    defaultTts.model
+  );
+  const prevVoiceId = cleanString(
+    hasTopLevelProvider ? existingTts.voiceId : legacyMigratedFromFallback ? existingTtsFallback.voiceId : "",
+    defaultTts.voiceId
+  );
+
+  const updateTts = isRecord(update.tts) ? (update.tts as PwaTtsUpdate) : undefined;
+  const updateTtsFallback = isRecord(updateTts?.fallback) ? updateTts!.fallback! : undefined;
+
+  const rawProvider =
+    updateTts && hasOwn(updateTts, "provider") ? cleanString(updateTts.provider) : prevProvider;
+  const provider: PwaTtsProvider = rawProvider === "openai-tts" ? "openai-tts" : "gemini-tts";
+  const defaultPrimaryOrigin =
+    provider === "openai-tts"
+      ? "https://api.openai.com"
+      : "https://generativelanguage.googleapis.com";
+  const prevPrimaryDefaultOrigin =
+    prevProvider === "openai-tts"
+      ? "https://api.openai.com"
+      : "https://generativelanguage.googleapis.com";
+
+  const ttsBaseUrl =
+    updateTts && hasOwn(updateTts, "baseUrl")
+      ? normalizeOptionalHttpUrl(updateTts.baseUrl, "TTS base URL")
+      : prevBaseUrl;
+
+  let ttsApiKey = prevApiKey;
+  if (updateTts) {
+    if (updateTts.apiKey === null) {
+      ttsApiKey = "";
+    } else if (typeof updateTts.apiKey === "string" && updateTts.apiKey.trim()) {
+      ttsApiKey = updateTts.apiKey.trim().slice(0, 512);
+    } else if (updateTts.keepExistingKey === false) {
+      ttsApiKey = "";
+    } else {
+      const prevOrigin = normalizedUrlOrigin(prevBaseUrl || prevPrimaryDefaultOrigin);
+      const nextOrigin = normalizedUrlOrigin(ttsBaseUrl || defaultPrimaryOrigin);
+      if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
+        ttsApiKey = "";
+      }
+    }
+  }
+
+  const rawEmotionMode =
+    updateTts && hasOwn(updateTts, "emotionMode")
+      ? cleanString(updateTts.emotionMode)
+      : cleanString(existingTts.emotionMode, "local");
+  const emotionMode: PwaTtsEmotionMode =
+    rawEmotionMode === "llm" || rawEmotionMode === "off" ? rawEmotionMode : "local";
+
+  const rawFallbackType =
+    updateTtsFallback && hasOwn(updateTtsFallback, "type")
+      ? cleanString(updateTtsFallback.type)
+      : legacyMigratedFromFallback
+        ? "none"
+        : cleanString(existingTtsFallback.type, "none");
+  const fallbackType: PwaTtsFallbackType =
+    rawFallbackType === "gemini-tts" || rawFallbackType === "openai-tts" ? rawFallbackType : "none";
+  const fallbackBaseUrl =
+    updateTtsFallback && hasOwn(updateTtsFallback, "baseUrl")
+      ? normalizeOptionalHttpUrl(updateTtsFallback.baseUrl, "TTS fallback base URL")
+      : legacyMigratedFromFallback
+        ? ""
+        : cleanString(existingTtsFallback.baseUrl).replace(/\/+$/, "");
+
+  let fallbackApiKey = legacyMigratedFromFallback ? "" : cleanString(existingTtsFallback.apiKey);
+  if (updateTtsFallback) {
+    if (updateTtsFallback.apiKey === null) {
+      fallbackApiKey = "";
+    } else if (typeof updateTtsFallback.apiKey === "string" && updateTtsFallback.apiKey.trim()) {
+      fallbackApiKey = updateTtsFallback.apiKey.trim().slice(0, 512);
+    } else if (updateTtsFallback.keepExistingKey === false) {
+      fallbackApiKey = "";
+    } else {
+      const fbDefault =
+        fallbackType === "openai-tts"
+          ? "https://api.openai.com"
+          : "https://generativelanguage.googleapis.com";
+      const prevOrigin = normalizedUrlOrigin(existingTtsFallback.baseUrl || fbDefault);
+      const nextOrigin = normalizedUrlOrigin(fallbackBaseUrl || fbDefault);
+      if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
+        fallbackApiKey = "";
+      }
+    }
+  }
+
+  const tts: PwaTtsConfig = {
+    enabled:
+      typeof updateTts?.enabled === "boolean"
+        ? updateTts.enabled
+        : Boolean(existingTts.enabled),
+    autoPlay:
+      typeof updateTts?.autoPlay === "boolean"
+        ? updateTts.autoPlay
+        : Boolean(existingTts.autoPlay),
+    provider,
+    baseUrl: ttsBaseUrl,
+    apiKey: ttsApiKey,
+    model:
+      updateTts && hasOwn(updateTts, "model")
+        ? cleanString(updateTts.model, provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts").slice(0, 120)
+        : prevModel || (provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+    voiceId:
+      updateTts && hasOwn(updateTts, "voiceId")
+        ? cleanString(updateTts.voiceId, provider === "openai-tts" ? "nova" : "Leda").slice(0, 120)
+        : prevVoiceId || (provider === "openai-tts" ? "nova" : "Leda"),
+    baseStyle:
+      updateTts && hasOwn(updateTts, "baseStyle")
+        ? cleanString(updateTts.baseStyle).slice(0, 320)
+        : cleanString(existingTts.baseStyle, defaultTts.baseStyle || ""),
+    emotionMode,
+    fallback: {
+      type: fallbackType,
+      baseUrl: fallbackBaseUrl,
+      apiKey: fallbackApiKey,
+      voiceId:
+        updateTtsFallback && hasOwn(updateTtsFallback, "voiceId")
+          ? cleanString(updateTtsFallback.voiceId).slice(0, 120)
+          : cleanString(existingTtsFallback.voiceId, fallbackType === "openai-tts" ? "nova" : "Aoede"),
+      model:
+        updateTtsFallback && hasOwn(updateTtsFallback, "model")
+          ? cleanString(updateTtsFallback.model).slice(0, 120)
+          : cleanString(
+              existingTtsFallback.model,
+              fallbackType === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"
+            )
+    }
+  };
+
+  const existingStt = isRecord(existing.stt) ? (existing.stt as unknown as Partial<PwaSttConfig>) : {};
+  const updateStt = isRecord(update.stt) ? (update.stt as PwaSttUpdate) : undefined;
+  const sttEndpointId =
+    updateStt && hasOwn(updateStt, "endpointId")
+      ? optionalText(updateStt.endpointId, 120)
+      : optionalText(existingStt.endpointId, 120);
+  const stt: PwaSttConfig = {
+    enabled:
+      typeof updateStt?.enabled === "boolean"
+        ? updateStt.enabled
+        : existingStt.enabled !== false,
+    ...(sttEndpointId ? { endpointId: sttEndpointId } : {})
+  };
+
+  const defaultExpr = createDefaultPwaExpressionConfig();
+  const existingExpr = isRecord(existing.expression)
+    ? (existing.expression as unknown as Partial<PwaExpressionConfig>)
+    : {};
+  const updateExpr = isRecord(update.expression) ? (update.expression as PwaExpressionUpdate) : undefined;
+  const normalizeHhmm = (raw: unknown, fallback: string): string => {
+    const val = cleanString(raw);
+    return /^([01]\d|2[0-3]):[0-5]\d$/.test(val) ? val : fallback;
+  };
+  const rawVoiceAutoMode =
+    updateExpr && hasOwn(updateExpr, "voiceAutoMode")
+      ? cleanString(updateExpr.voiceAutoMode)
+      : cleanString(existingExpr.voiceAutoMode, tts.autoPlay ? "always" : defaultExpr.voiceAutoMode);
+  const voiceAutoMode: PwaVoiceAutoMode =
+    rawVoiceAutoMode === "always" ||
+    rawVoiceAutoMode === "probability" ||
+    rawVoiceAutoMode === "emotional"
+      ? rawVoiceAutoMode
+      : "manual";
+  const rawStageLevel =
+    updateExpr && hasOwn(updateExpr, "stageDirectionLevel")
+      ? cleanString(updateExpr.stageDirectionLevel)
+      : cleanString(existingExpr.stageDirectionLevel, defaultExpr.stageDirectionLevel);
+  const stageDirectionLevel: PwaStageDirectionLevel =
+    rawStageLevel === "concise" || rawStageLevel === "vivid" ? rawStageLevel : "balanced";
+  const rawMemSens =
+    updateExpr && hasOwn(updateExpr, "autoMemorySensitivity")
+      ? cleanString(updateExpr.autoMemorySensitivity)
+      : cleanString(existingExpr.autoMemorySensitivity, defaultExpr.autoMemorySensitivity);
+  const autoMemorySensitivity: PwaAutoMemorySensitivity =
+    rawMemSens === "low" || rawMemSens === "medium" ? rawMemSens : "high";
+
+  const expression: PwaExpressionConfig = {
+    stickerProbability: boundedNumber(
+      updateExpr?.stickerProbability,
+      boundedNumber(existingExpr.stickerProbability, defaultExpr.stickerProbability, 0, 100),
+      0,
+      100
+    ),
+    voiceAutoMode,
+    voiceAutoProbability: boundedNumber(
+      updateExpr?.voiceAutoProbability,
+      boundedNumber(existingExpr.voiceAutoProbability, defaultExpr.voiceAutoProbability, 0, 100),
+      0,
+      100
+    ),
+    stageDirectionLevel,
+    autoMemorySensitivity,
+    proactiveDailyCap: boundedNumber(
+      updateExpr?.proactiveDailyCap,
+      boundedNumber(existingExpr.proactiveDailyCap, defaultExpr.proactiveDailyCap, 0, 5),
+      0,
+      5
+    ),
+    quietHoursStart: normalizeHhmm(
+      updateExpr && hasOwn(updateExpr, "quietHoursStart")
+        ? updateExpr.quietHoursStart
+        : existingExpr.quietHoursStart,
+      defaultExpr.quietHoursStart
+    ),
+    quietHoursEnd: normalizeHhmm(
+      updateExpr && hasOwn(updateExpr, "quietHoursEnd")
+        ? updateExpr.quietHoursEnd
+        : existingExpr.quietHoursEnd,
+      defaultExpr.quietHoursEnd
+    )
+  };
+  // Keep legacy tts.autoPlay synchronized with voiceAutoMode for older clients.
+  if (updateExpr && hasOwn(updateExpr, "voiceAutoMode") && (!updateTts || !hasOwn(updateTts, "autoPlay"))) {
+    tts.autoPlay = voiceAutoMode !== "manual";
+  }
+
   const config: PwaRuntimeConfig = {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
@@ -736,6 +1192,9 @@ export function buildUpdatedPwaRuntimeConfig(
           : existingLlm?.allowClientModelSwitch !== false
     },
     features,
+    tts,
+    stt,
+    expression,
     updatedAt: ctx.now ?? new Date().toISOString(),
     updatedByDevice: ctx.deviceId?.trim() || existing.updatedByDevice || "local-desktop"
   };
@@ -788,6 +1247,87 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
       allowImageUpload: config.features?.allowImageUpload !== false,
       allowHandoffWrite: config.features?.allowHandoffWrite !== false
     },
+    tts: (() => {
+      const def = createDefaultPwaTtsConfig();
+      const raw = isRecord(config.tts) ? (config.tts as Record<string, unknown>) : {};
+      const fb = isRecord(raw.fallback) ? (raw.fallback as Partial<PwaTtsFallbackConfig>) : undefined;
+      const hasTop = raw.provider === "gemini-tts" || raw.provider === "openai-tts";
+      const legacy = !hasTop && (fb?.type === "gemini-tts" || fb?.type === "openai-tts");
+      const provider: PwaTtsProvider =
+        raw.provider === "openai-tts" || (legacy && fb?.type === "openai-tts")
+          ? "openai-tts"
+          : "gemini-tts";
+      const apiKey = cleanString(hasTop ? raw.apiKey : legacy ? fb?.apiKey : "");
+      const baseUrl = cleanString(hasTop ? raw.baseUrl : legacy ? fb?.baseUrl : "");
+      const model = cleanString(hasTop ? raw.model : legacy ? fb?.model : "", def.model);
+      const voiceId = cleanString(hasTop ? raw.voiceId : legacy ? fb?.voiceId : "", def.voiceId);
+      const emotionMode: PwaTtsEmotionMode =
+        raw.emotionMode === "llm" || raw.emotionMode === "off" ? raw.emotionMode : "local";
+      const fbType: PwaTtsFallbackType =
+        !legacy && (fb?.type === "gemini-tts" || fb?.type === "openai-tts") ? fb.type : "none";
+      return {
+        enabled: Boolean(raw.enabled),
+        autoPlay: Boolean(raw.autoPlay),
+        provider,
+        baseUrl,
+        hasApiKey: Boolean(apiKey),
+        apiKeyHint: secretHint(apiKey),
+        model,
+        voiceId,
+        baseStyle: cleanString(raw.baseStyle, def.baseStyle || ""),
+        emotionMode,
+        fallback: {
+          type: fbType,
+          baseUrl: legacy ? "" : cleanString(fb?.baseUrl),
+          hasApiKey: legacy ? false : Boolean(fb?.apiKey?.trim()),
+          apiKeyHint: legacy ? "" : secretHint(fb?.apiKey),
+          voiceId: cleanString(fb?.voiceId, fbType === "openai-tts" ? "nova" : "Aoede"),
+          model: cleanString(fb?.model, fbType === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts")
+        }
+      };
+    })(),
+    stt: {
+      enabled: config.stt?.enabled !== false,
+      endpointId: cleanString(config.stt?.endpointId)
+    },
+    expression: (() => {
+      const def = createDefaultPwaExpressionConfig();
+      const raw = config.expression;
+      const mode: PwaVoiceAutoMode =
+        raw?.voiceAutoMode === "always" ||
+        raw?.voiceAutoMode === "probability" ||
+        raw?.voiceAutoMode === "emotional"
+          ? raw.voiceAutoMode
+          : raw?.voiceAutoMode === "manual"
+            ? "manual"
+            : config.tts?.autoPlay
+              ? "always"
+              : def.voiceAutoMode;
+      const stage: PwaStageDirectionLevel =
+        raw?.stageDirectionLevel === "concise" || raw?.stageDirectionLevel === "vivid"
+          ? raw.stageDirectionLevel
+          : "balanced";
+      const sens: PwaAutoMemorySensitivity =
+        raw?.autoMemorySensitivity === "low" || raw?.autoMemorySensitivity === "medium"
+          ? raw.autoMemorySensitivity
+          : "high";
+      return {
+        stickerProbability: boundedNumber(raw?.stickerProbability, def.stickerProbability, 0, 100),
+        voiceAutoMode: mode,
+        voiceAutoProbability: boundedNumber(raw?.voiceAutoProbability, def.voiceAutoProbability, 0, 100),
+        stageDirectionLevel: stage,
+        autoMemorySensitivity: sens,
+        proactiveDailyCap: boundedNumber(raw?.proactiveDailyCap, def.proactiveDailyCap, 0, 5),
+        quietHoursStart:
+          raw?.quietHoursStart && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.quietHoursStart)
+            ? raw.quietHoursStart
+            : def.quietHoursStart,
+        quietHoursEnd:
+          raw?.quietHoursEnd && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.quietHoursEnd)
+            ? raw.quietHoursEnd
+            : def.quietHoursEnd
+      };
+    })(),
     updatedAt: config.updatedAt,
     updatedByDevice: config.updatedByDevice
   };
@@ -1291,6 +1831,735 @@ export async function testPwaLlmEndpoint(
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function wrapPcm16BufferToWav(pcm: Buffer, sampleRate = 24000, channels = 1): Buffer {
+  const header = Buffer.alloc(44);
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function extractGeminiAudioNode(data: unknown): { data: string; mimeType: string } | null {
+  if (!isRecord(data)) return null;
+  if (isRecord(data.sample_audio) && typeof data.sample_audio.data === "string" && data.sample_audio.data.trim()) {
+    return {
+      data: data.sample_audio.data.trim(),
+      mimeType:
+        typeof data.sample_audio.mime_type === "string" && data.sample_audio.mime_type.trim()
+          ? data.sample_audio.mime_type.trim()
+          : "audio/wav"
+    };
+  }
+  const steps = Array.isArray(data.steps) ? data.steps : [];
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i];
+    if (!isRecord(step) || !Array.isArray(step.content)) continue;
+    for (let j = step.content.length - 1; j >= 0; j -= 1) {
+      const item = step.content[j];
+      if (isRecord(item) && item.type === "audio" && typeof item.data === "string" && item.data.trim()) {
+        return {
+          data: item.data.trim(),
+          mimeType: typeof item.mime_type === "string" && item.mime_type.trim() ? item.mime_type.trim() : "audio/wav"
+        };
+      }
+    }
+  }
+  const outputs = Array.isArray(data.outputs) ? data.outputs : [];
+  for (let i = outputs.length - 1; i >= 0; i -= 1) {
+    const item = outputs[i];
+    if (isRecord(item) && item.type === "audio" && typeof item.data === "string" && item.data.trim()) {
+      return {
+        data: item.data.trim(),
+        mimeType: typeof item.mime_type === "string" && item.mime_type.trim() ? item.mime_type.trim() : "audio/wav"
+      };
+    }
+  }
+  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+  const first = isRecord(candidates[0]) ? candidates[0] : null;
+  const content = first && isRecord(first.content) ? first.content : null;
+  const parts = content && Array.isArray(content.parts) ? content.parts : [];
+  for (const part of parts) {
+    if (!isRecord(part)) continue;
+    const inlineData = isRecord(part.inlineData)
+      ? part.inlineData
+      : isRecord(part.inline_data)
+        ? part.inline_data
+        : null;
+    if (inlineData && typeof inlineData.data === "string" && inlineData.data.trim()) {
+      return {
+        data: inlineData.data.trim(),
+        mimeType:
+          (typeof inlineData.mimeType === "string" && inlineData.mimeType.trim()) ||
+          (typeof inlineData.mime_type === "string" && inlineData.mime_type.trim()) ||
+          "audio/L16;codec=pcm;rate=24000"
+      };
+    }
+  }
+  return null;
+}
+
+function normalizeGeminiAudioBuffer(extracted: { data: string; mimeType: string }): {
+  buf: Buffer;
+  contentType: string;
+} {
+  const rawBuf = Buffer.from(extracted.data.replace(/\s+/g, ""), "base64");
+  const isRiff =
+    rawBuf.length >= 12 &&
+    rawBuf.toString("ascii", 0, 4) === "RIFF" &&
+    rawBuf.toString("ascii", 8, 12) === "WAVE";
+  const lowerMime = extracted.mimeType.toLowerCase();
+  const isPcm = lowerMime.includes("l16") || lowerMime.includes("pcm");
+  const rateMatch = extracted.mimeType.match(/rate=(\d{4,6})/i);
+  const rate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+  const buf = isPcm && !isRiff ? wrapPcm16BufferToWav(rawBuf, rate, 1) : rawBuf;
+  const contentType = isPcm || isRiff ? "audio/wav" : extracted.mimeType.split(";")[0].trim();
+  return { buf, contentType };
+}
+
+export async function testPwaTtsEndpoint(
+  config: {
+    provider: PwaTtsProvider;
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+    voiceId?: string;
+    baseStyle?: string;
+    emotionMode?: PwaTtsEmotionMode;
+  },
+  sampleText = "（耳朵尖微红，压低声音凑近你）哼……都这么晚了还不睡，猫猫可是会心疼的哦～",
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<PwaTtsTestResult> {
+  const startedAt = Date.now();
+  const provider: PwaTtsProvider = config.provider === "openai-tts" ? "openai-tts" : "gemini-tts";
+  const apiKey = cleanString(config.apiKey);
+  if (!apiKey) {
+    return {
+      ok: false,
+      httpStatus: null,
+      latencyMs: 0,
+      snippet: "",
+      error: "请先填写语音服务 API Key。"
+    };
+  }
+
+  const plan = buildLocalDirectedSpeech(sampleText, {
+    baseStyle: config.baseStyle,
+    localHour: new Date().getHours(),
+    maxChars: 360,
+    enableEmotion: config.emotionMode !== "off"
+  });
+  if (plan.segments.length === 0) {
+    return {
+      ok: false,
+      httpStatus: null,
+      latencyMs: 0,
+      snippet: "",
+      error: "试听台词为空，请先输入一句测试文本。"
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  try {
+    if (provider === "openai-tts") {
+      const baseUrl = (cleanString(config.baseUrl) || "https://api.openai.com/v1").replace(/\/+$/, "");
+      const url = baseUrl.endsWith("/audio/speech") ? baseUrl : `${baseUrl}/audio/speech`;
+      const model = cleanString(config.model) || "tts-1";
+      const voice = cleanString(config.voiceId) || "nova";
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({ model, input: plan.plainText, voice, response_format: "mp3" }),
+        signal: controller.signal
+      });
+      const latencyMs = Date.now() - startedAt;
+      const contentType = (response.headers.get("content-type") || "audio/mpeg").split(";")[0].trim();
+      if (!response.ok) {
+        const rawErr = await response.text().catch(() => "");
+        return {
+          ok: false,
+          httpStatus: response.status,
+          latencyMs,
+          snippet: tidySnippet(rawErr, apiKey),
+          error: `OpenAI TTS HTTP ${response.status}`
+        };
+      }
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length < 64) {
+        return { ok: false, httpStatus: response.status, latencyMs, snippet: "", error: "返回音频为空" };
+      }
+      return {
+        ok: true,
+        httpStatus: response.status,
+        latencyMs,
+        contentType,
+        bytes: buf.length,
+        moodSummary: plan.moodSummary,
+        segmentCount: plan.segments.length,
+        ...(buf.length <= 2 * 1024 * 1024 ? { audioBase64: buf.toString("base64") } : {}),
+        snippet: `${model} (${voice}) · 收到音频 ${(buf.length / 1024).toFixed(1)} KB`
+      };
+    }
+
+    const baseUrl = (
+      cleanString(config.baseUrl) || "https://generativelanguage.googleapis.com"
+    ).replace(/\/+$/, "");
+    const model = cleanString(config.model) || "gemini-3.8-flash-tts";
+    const voice = cleanString(config.voiceId) || "Leda";
+
+    const contentParts = plan.segments.map((seg: DirectedSpeechSegment) => ({
+      type: "text",
+      text: seg.text,
+      ...(seg.style
+        ? {
+            annotations: [
+              {
+                type: "speech_metadata",
+                style: seg.style
+              }
+            ]
+          }
+        : {})
+    }));
+
+    const callGenerateContent = () => {
+      const styleHint = plan.segments[0]?.style
+        ? `Say in a ${plan.segments[0].style} tone: ${plan.plainText}`
+        : plan.plainText;
+      return fetchImpl(`${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: styleHint }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } }
+            }
+          }
+        }),
+        signal: controller.signal
+      });
+    };
+
+    let response: Response;
+    if (/^gemini-2\./i.test(model)) {
+      response = await callGenerateContent();
+    } else {
+      response = await fetchImpl(`${baseUrl}/v1beta/interactions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify({
+          model,
+          input: [{ type: "user_input", content: contentParts }],
+          response_format: { type: "audio" },
+          generation_config: { speech_config: [{ voice }] }
+        }),
+        signal: controller.signal
+      });
+      if (response.status === 404) {
+        response = await callGenerateContent();
+      }
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    if (!response.ok) {
+      const rawErr = await response.text().catch(() => "");
+      return {
+        ok: false,
+        httpStatus: response.status,
+        latencyMs,
+        snippet: tidySnippet(rawErr, apiKey),
+        error: `Gemini TTS HTTP ${response.status}`
+      };
+    }
+    const payload = (await response.json()) as unknown;
+    const extracted = extractGeminiAudioNode(payload);
+    if (!extracted) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        latencyMs,
+        snippet: tidySnippet(JSON.stringify(payload), apiKey),
+        error: "Gemini TTS 响应中未找到音频数据"
+      };
+    }
+    const { buf, contentType } = normalizeGeminiAudioBuffer(extracted);
+    return {
+      ok: true,
+      httpStatus: response.status,
+      latencyMs,
+      contentType,
+      bytes: buf.length,
+      moodSummary: plan.moodSummary,
+      segmentCount: plan.segments.length,
+      ...(buf.length <= 2 * 1024 * 1024 ? { audioBase64: buf.toString("base64") } : {}),
+      snippet: `${model} (${voice}) · 情绪：${plan.moodSummary || "自然"} · ${(buf.length / 1024).toFixed(1)} KB`
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      ok: false,
+      httpStatus: null,
+      latencyMs,
+      snippet: "",
+      error: isAbort
+        ? "语音请求超时（>25000ms）"
+        : sanitizeHealthMessage(err instanceof Error ? err.message : String(err))
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function createGeminiCustomVoice(
+  input: {
+    baseUrl?: string;
+    apiKey: string;
+    model?: string;
+    mode: "design" | "remix";
+    displayName: string;
+    description: string;
+    baseVoice?: string;
+    languageCode?: string;
+    gender?: "female" | "male" | "neutral";
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<GeminiVoiceCreateResult> {
+  const startedAt = Date.now();
+  const apiKey = cleanString(input.apiKey);
+  if (!apiKey) {
+    return { ok: false, httpStatus: null, latencyMs: 0, error: "请先填写 Gemini API Key。" };
+  }
+  const description = cleanString(input.description);
+  if (!description) {
+    return { ok: false, httpStatus: null, latencyMs: 0, error: "请填写声线描述或微调指令。" };
+  }
+  if (input.mode === "remix" && !cleanString(input.baseVoice)) {
+    return { ok: false, httpStatus: null, latencyMs: 0, error: "Remix 微调需要指定基准声线（如 Leda 或已有 voice_...）。" };
+  }
+
+  const baseUrl = (
+    cleanString(input.baseUrl) || "https://generativelanguage.googleapis.com"
+  ).replace(/\/+$/, "");
+  const model = cleanString(input.model) || "gemini-3.8-flash-tts";
+  const displayName = cleanString(input.displayName, "CloudSoul Companion Voice").slice(0, 64);
+
+  const voiceBody: Record<string, unknown> = {
+    model,
+    type: "prompted",
+    display_name: displayName,
+    prompted:
+      input.mode === "remix"
+        ? {
+            base_voice: cleanString(input.baseVoice),
+            input: description.slice(0, 800)
+          }
+        : {
+            input: description.slice(0, 800)
+          }
+  };
+  if (input.mode === "design") {
+    voiceBody.gender = input.gender || "female";
+    voiceBody.language_code = cleanString(input.languageCode, "zh-CN") || "zh-CN";
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const response = await fetchImpl(`${baseUrl}/v1beta/voices`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": apiKey
+      },
+      body: JSON.stringify({
+        store: true,
+        voice: voiceBody
+      }),
+      signal: controller.signal
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (!response.ok) {
+      const rawErr = await response.text().catch(() => "");
+      return {
+        ok: false,
+        httpStatus: response.status,
+        latencyMs,
+        error: `Gemini Voices HTTP ${response.status}: ${tidySnippet(rawErr, apiKey)}`
+      };
+    }
+    const payload = (await response.json()) as unknown;
+    if (!isRecord(payload)) {
+      return { ok: false, httpStatus: response.status, latencyMs, error: "无效的 Voices API 响应" };
+    }
+    const voiceId = cleanString(payload.id);
+    if (!voiceId) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        latencyMs,
+        error: `未返回声线 ID：${tidySnippet(JSON.stringify(payload), apiKey)}`
+      };
+    }
+    const extracted = extractGeminiAudioNode(payload);
+    let audioBase64: string | undefined;
+    let contentType: string | undefined;
+    if (extracted) {
+      const normalized = normalizeGeminiAudioBuffer(extracted);
+      if (normalized.buf.length <= 2 * 1024 * 1024) {
+        audioBase64 = normalized.buf.toString("base64");
+        contentType = normalized.contentType;
+      }
+    }
+    const promptedObj = isRecord(payload.prompted) ? payload.prompted : null;
+    return {
+      ok: true,
+      httpStatus: response.status,
+      latencyMs,
+      voiceId,
+      displayName: cleanString(payload.display_name, displayName),
+      ...(promptedObj && typeof promptedObj.base_voice === "string"
+        ? { baseVoice: promptedObj.base_voice }
+        : {}),
+      ...(audioBase64 ? { audioBase64, contentType } : {})
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      ok: false,
+      httpStatus: null,
+      latencyMs,
+      error: isAbort
+        ? "声线生成超时（>30000ms）"
+        : sanitizeHealthMessage(err instanceof Error ? err.message : String(err))
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function listGeminiCustomVoices(
+  input: { baseUrl?: string; apiKey: string },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<{ ok: boolean; voices: GeminiCustomVoiceSummary[]; error?: string }> {
+  const apiKey = cleanString(input.apiKey);
+  if (!apiKey) return { ok: false, voices: [], error: "请先填写 Gemini API Key。" };
+  const baseUrl = (
+    cleanString(input.baseUrl) || "https://generativelanguage.googleapis.com"
+  ).replace(/\/+$/, "");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetchImpl(`${baseUrl}/v1beta/voices?type=prompted&page_size=50`, {
+      method: "GET",
+      headers: { "x-goog-api-key": apiKey },
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const rawErr = await response.text().catch(() => "");
+      return {
+        ok: false,
+        voices: [],
+        error: `HTTP ${response.status}: ${tidySnippet(rawErr, apiKey)}`
+      };
+    }
+    const payload = (await response.json()) as unknown;
+    const rawList = isRecord(payload) && Array.isArray(payload.voices) ? payload.voices : [];
+    const voices: GeminiCustomVoiceSummary[] = [];
+    for (const item of rawList) {
+      if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim()) continue;
+      const prompted = isRecord(item.prompted) ? item.prompted : null;
+      voices.push({
+        id: item.id.trim(),
+        displayName: cleanString(item.display_name, item.id.trim()),
+        ...(prompted && typeof prompted.base_voice === "string" ? { baseVoice: prompted.base_voice } : {}),
+        ...(prompted && typeof prompted.input === "string" ? { prompt: prompted.input.slice(0, 140) } : {}),
+        ...(typeof item.expire_time === "string" ? { expireTime: item.expire_time } : {})
+      });
+    }
+    return { ok: true, voices };
+  } catch (err) {
+    return {
+      ok: false,
+      voices: [],
+      error: sanitizeHealthMessage(err instanceof Error ? err.message : String(err))
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const VALID_GEMINI_PREBUILT_VOICES = [
+  "Leda",
+  "Aoede",
+  "Achernar",
+  "Vindemiatrix",
+  "Zephyr",
+  "Sulafat",
+  "Kore",
+  "Despina",
+  "Callirrhoe",
+  "Autonoe"
+];
+
+function parseVoiceAnalysisJson(rawText: string): Omit<VoiceClipAnalysisResult, "ok" | "latencyMs" | "model" | "error"> | null {
+  let text = rawText.trim();
+  const fenced = text.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced) text = fenced[1].trim();
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first < 0 || last <= first) return null;
+  try {
+    const parsed = JSON.parse(text.slice(first, last + 1)) as unknown;
+    if (!isRecord(parsed)) return null;
+    const voiceDesignPrompt = cleanString(parsed.voiceDesignPrompt).slice(0, 750);
+    const baseStyle = cleanString(parsed.baseStyle).slice(0, 260);
+    if (!voiceDesignPrompt && !baseStyle) return null;
+    const rawPrebuilt = cleanString(parsed.recommendedPrebuilt);
+    const recommendedPrebuilt =
+      VALID_GEMINI_PREBUILT_VOICES.find((v) => v.toLowerCase() === rawPrebuilt.toLowerCase()) || "Leda";
+    const remixInstruction = cleanString(parsed.remixInstruction).slice(0, 420);
+    const tags = Array.isArray(parsed.tags)
+      ? parsed.tags
+          .map((t) => (typeof t === "string" ? t.trim().slice(0, 18) : ""))
+          .filter(Boolean)
+          .slice(0, 6)
+      : [];
+    const summary = cleanString(parsed.summary).slice(0, 240);
+    return {
+      voiceDesignPrompt:
+        voiceDesignPrompt ||
+        `${baseStyle}. Clear, natural Chinese conversational delivery with expressive warmth.`,
+      baseStyle: baseStyle || DEFAULT_TTS_BASE_STYLE,
+      recommendedPrebuilt,
+      remixInstruction:
+        remixInstruction ||
+        `Keep the core speaker identity of ${recommendedPrebuilt}, shifting closer to: ${baseStyle || "soft, sweet young female timbre"}.`,
+      tags,
+      summary
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Analyze a short 5–15s reference audio clip using multimodal Gemini (native generateContent
+ * with TTS Gemini API key, or configured OpenAI-compatible multimodal LLM endpoints) to
+ * reverse-engineer a Gemini 3.8 Voice Design prompt, Remix delta, and `baseStyle`.
+ */
+export async function analyzeReferenceVoiceClip(
+  input: {
+    audioBase64: string;
+    mimeType: string;
+    filename?: string;
+    hint?: string;
+    geminiApiKey?: string;
+    geminiBaseUrl?: string;
+    llmEndpoints?: PwaLlmEndpoint[];
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<VoiceClipAnalysisResult> {
+  const startedAt = Date.now();
+  const cleanB64 = cleanString(input.audioBase64).replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+  if (!cleanB64) {
+    return { ok: false, latencyMs: 0, error: "音频数据为空，请重新选择 5–15 秒音频片段。" };
+  }
+  const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+  if (approxBytes > 10 * 1024 * 1024) {
+    return { ok: false, latencyMs: 0, error: "参考音频过大（上限 10 MB），请截取 5–15 秒清晰干声片段。" };
+  }
+  const mimeType = cleanString(input.mimeType, "audio/wav").split(";")[0].trim() || "audio/wav";
+  const format = mimeType.includes("mp3") || mimeType.includes("mpeg")
+    ? "mp3"
+    : mimeType.includes("mp4") || mimeType.includes("m4a")
+      ? "mp4"
+      : mimeType.includes("ogg")
+        ? "ogg"
+        : mimeType.includes("webm")
+          ? "webm"
+          : "wav";
+
+  const prompt = [
+    "You are an expert voice casting director and acoustic vocal analyst for Gemini 3.8 TTS.",
+    "Carefully listen to the attached reference voice clip and describe ONLY permanent vocal identity (age impression, timbre, pitch register, breathiness, resonance, articulation, speaking cadence, warmth, emotional coloration) — never copy or reference real celebrities or copyrighted character names.",
+    "Return ONLY one strict JSON object (no markdown fences):",
+    '{"voiceDesignPrompt":"...","baseStyle":"...","recommendedPrebuilt":"Leda","remixInstruction":"...","tags":["..."],"summary":"..."}',
+    "- voiceDesignPrompt: 2-3 vivid English sentences crafted for Gemini 3.8 Voice Design (POST /v1beta/voices) to recreate an approximate vocal persona.",
+    "- baseStyle: 1 concise English line (<180 chars) for turn-level Gemini speech_metadata.style anchoring.",
+    `- recommendedPrebuilt: pick the single closest Gemini studio voice from [${VALID_GEMINI_PREBUILT_VOICES.join(", ")}].`,
+    "- remixInstruction: 1-2 English sentences describing relative adjustments from recommendedPrebuilt to approach this reference voice (for Voice Remixing).",
+    "- tags: 4-5 short Chinese vocal trait tags (e.g. 清甜少女音, 轻气声, 温暖近耳, 语速轻快).",
+    "- summary: 1 concise Chinese sentence describing this voice's character and texture.",
+    ...(cleanString(input.hint) ? [`- User refinement preference: ${cleanString(input.hint).slice(0, 240)}`] : [])
+  ].join("\n");
+
+  const errors: string[] = [];
+
+  // Path 1: Native Gemini API using the user's Gemini TTS API Key (zero extra setup).
+  const gemKey = cleanString(input.geminiApiKey);
+  if (gemKey) {
+    const baseUrl = (
+      cleanString(input.geminiBaseUrl) || "https://generativelanguage.googleapis.com"
+    ).replace(/\/+$/, "");
+    const geminiModels = ["gemini-2.5-flash", "gemini-2.0-flash"];
+    for (const model of geminiModels) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 30_000);
+      try {
+        const resp = await fetchImpl(
+          `${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-goog-api-key": gemKey
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [
+                    { text: prompt },
+                    { inlineData: { mimeType, data: cleanB64 } }
+                  ]
+                }
+              ],
+              generationConfig: { temperature: 0.25 }
+            }),
+            signal: controller.signal
+          }
+        );
+        if (!resp.ok) {
+          const rawErr = await resp.text().catch(() => "");
+          errors.push(`${model} HTTP ${resp.status}: ${tidySnippet(rawErr, gemKey)}`);
+          continue;
+        }
+        const payload = (await resp.json()) as unknown;
+        const candidates = isRecord(payload) && Array.isArray(payload.candidates) ? payload.candidates : [];
+        const parts =
+          isRecord(candidates[0]) && isRecord(candidates[0].content) && Array.isArray(candidates[0].content.parts)
+            ? candidates[0].content.parts
+            : [];
+        const textOut = parts
+          .map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : ""))
+          .join("");
+        const parsed = parseVoiceAnalysisJson(textOut);
+        if (parsed) {
+          return {
+            ok: true,
+            latencyMs: Date.now() - startedAt,
+            model,
+            ...parsed
+          };
+        }
+        errors.push(`${model} 未返回有效 JSON`);
+      } catch (err) {
+        errors.push(sanitizeHealthMessage(err instanceof Error ? err.message : String(err)));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  // Path 2: Configured OpenAI-compatible multimodal LLM endpoints (prefers Gemini/Flash).
+  const endpoints = (input.llmEndpoints || []).filter(
+    (ep) => ep && ep.enabled !== false && ep.baseUrl?.trim() && ep.model?.trim()
+  );
+  const ordered = [
+    ...endpoints.filter((ep) => /gemini|flash/i.test(ep.model)),
+    ...endpoints.filter((ep) => !/gemini|flash/i.test(ep.model))
+  ];
+  for (const ep of ordered) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const url = buildChatCompletionsUrl(ep.baseUrl).toString();
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+      const resp = await fetchImpl(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: ep.model,
+          stream: false,
+          temperature: 0.25,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                { type: "input_audio", input_audio: { data: cleanB64, format } }
+              ]
+            }
+          ]
+        }),
+        signal: controller.signal
+      });
+      if (!resp.ok) {
+        const rawErr = await resp.text().catch(() => "");
+        errors.push(`${ep.model} HTTP ${resp.status}: ${tidySnippet(rawErr, ep.apiKey || "")}`);
+        continue;
+      }
+      const payload = (await resp.json()) as unknown;
+      const choices = isRecord(payload) && Array.isArray(payload.choices) ? payload.choices : [];
+      const msg = isRecord(choices[0]) && isRecord(choices[0].message) ? choices[0].message : null;
+      const content = msg?.content;
+      const textOut =
+        typeof content === "string"
+          ? content
+          : Array.isArray(content)
+            ? content.map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : "")).join("")
+            : "";
+      const parsed = parseVoiceAnalysisJson(textOut);
+      if (parsed) {
+        return {
+          ok: true,
+          latencyMs: Date.now() - startedAt,
+          model: ep.model,
+          ...parsed
+        };
+      }
+      errors.push(`${ep.model} 未返回有效 JSON`);
+    } catch (err) {
+      errors.push(sanitizeHealthMessage(err instanceof Error ? err.message : String(err)));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    ok: false,
+    latencyMs: Date.now() - startedAt,
+    error: errors.join("；") || "请先填写 Gemini API Key 或配置支持音频输入的多模态模型端点。"
+  };
 }
 
 function sanitizeHealthMessage(value: string, maxLength = 320): string {

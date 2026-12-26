@@ -54,7 +54,12 @@ const state = {
   pwaTestResults: {},
   pwaHealth: null,
   pwaHealthLoading: false,
-  pwaOnboardingExpanded: null
+  pwaOnboardingExpanded: null,
+  activeTab: localStorage.getItem("cs_active_tab") || "overview",
+  pwaSubFilter: "all",
+  voiceAnalyzeFile: null,
+  voiceAnalyzeResult: null,
+  voiceAnalyzing: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -89,7 +94,14 @@ const UI_ICON_PATHS = {
   palette: '<path d="M12 22a10 10 0 1 1 10-10c0 3.5-2.5 5-5 5h-2a2 2 0 0 0-1.7 3c.3.5.4.9.4 1.2A1.8 1.8 0 0 1 12 22z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7" r="1"/><circle cx="17.5" cy="11.5" r="1"/>',
   moon: '<path d="M21 12.8A8.7 8.7 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
   tag: '<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V4a1 1 0 0 1 1-1h9l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>'
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>',
+  wave: '<path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/>',
+  book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>',
+  phone: '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+  arrowRight: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+  play: '<polygon fill="currentColor" points="6 4 20 12 6 20 6 4"/>'
 };
 
 function uiIcon(name, size = 13) {
@@ -1009,22 +1021,112 @@ function openThemeStudioModal() {
 
 $("btnThemeStudio").addEventListener("click", openThemeStudioModal);
 
+const TAB_TO_DOMAIN = {
+  overview: "overview",
+  personas: "companion",
+  memories: "companion",
+  assets: "companion",
+  voice: "voice",
+  cloud: "cloud",
+  pwa: "cloud"
+};
+const DOMAIN_ORDER = ["overview", "companion", "voice", "cloud"];
+const DOMAIN_LAST_TAB = {
+  overview: "overview",
+  companion: "personas",
+  voice: "voice",
+  cloud: "cloud"
+};
+
+function updateSpatialModePill() {
+  const pill = $("spatialModePill");
+  if (!pill) return;
+  const w = window.innerWidth;
+  if (w >= 1080) pill.textContent = "宽屏总览";
+  else if (w >= 640) pill.textContent = "图标引导";
+  else pill.textContent = "轻舱胶囊";
+}
+
+function syncMirroredCounts() {
+  const map = {
+    personas: $("cntPersonas")?.textContent || "0",
+    memories: $("cntMemories")?.textContent || "0",
+    assets: $("cntAssets")?.textContent || "0",
+    pwa: $("cntPwaPending")?.textContent || "0"
+  };
+  const pwaHidden = $("cntPwaPending")?.hidden !== false;
+  document.querySelectorAll("[data-count-for]").forEach((el) => {
+    const key = el.dataset.countFor;
+    if (!(key in map)) return;
+    el.textContent = map[key];
+    if (key === "pwa") el.hidden = pwaHidden;
+  });
+}
+
+function updateMobileDomainChrome(tabName) {
+  const domain = TAB_TO_DOMAIN[tabName] || "overview";
+  DOMAIN_LAST_TAB[domain] = tabName;
+  const idx = Math.max(0, DOMAIN_ORDER.indexOf(domain));
+  const slider = $("mobileDomainSlider");
+  if (slider) {
+    slider.style.transform = `translateX(${idx * 100}%)`;
+  }
+  document.querySelectorAll("#mobileDomainBar .domain-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.domain === domain);
+  });
+  const subBar = $("mobileSubPills");
+  if (subBar) {
+    const hasSub = domain === "companion" || domain === "cloud";
+    subBar.hidden = !hasSub;
+    subBar.querySelectorAll(".sub-pill").forEach((pill) => {
+      pill.hidden = pill.dataset.parentDomain !== domain;
+    });
+  }
+}
+
 function switchTab(tabName) {
+  const validTabs = new Set(["overview", "personas", "memories", "assets", "voice", "cloud", "pwa"]);
+  const nextTab = validTabs.has(tabName) ? tabName : "overview";
   closeActiveCustomDropdown();
-  document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-  document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "tab-" + tabName));
-  if (tabName === "pwa") {
+  state.activeTab = nextTab;
+  try { localStorage.setItem("cs_active_tab", nextTab); } catch {}
+  document.querySelectorAll(".tab[data-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === nextTab);
+  });
+  document.querySelectorAll(".section").forEach((s) => {
+    s.classList.toggle("active", s.id === "tab-" + nextTab);
+  });
+  updateMobileDomainChrome(nextTab);
+  if (nextTab === "pwa" || nextTab === "voice") {
     if (!state.pwaPublic) {
       initializePwa().catch(() => {});
-    } else {
+    } else if (nextTab === "pwa") {
       loadPwaApprovals({ silent: true }).catch(() => {});
     }
     renderPwaOnboarding();
+    if (nextTab === "voice") {
+      syncExpressionControlsFromDraft();
+      renderLiveCompanionPreview(false);
+    }
   }
+  if (nextTab === "overview") {
+    renderConsoleOverview();
+  }
+  renderSpatialStepper();
 }
-document.querySelectorAll(".tab").forEach((btn) => {
+
+document.querySelectorAll(".tab[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
+document.querySelectorAll("#mobileDomainBar .domain-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const domain = btn.dataset.domain;
+    const target = DOMAIN_LAST_TAB[domain] || btn.dataset.defaultTab || "overview";
+    switchTab(target);
+  });
+});
+window.addEventListener("resize", updateSpatialModePill);
+updateSpatialModePill();
 
 // ---- Modal Controller & Bounded Custom Select ----
 
@@ -4802,12 +4904,68 @@ function setPwaDraftFromPublic(config) {
       allowImageUpload: config?.features?.allowImageUpload !== false,
       allowHandoffWrite: config?.features?.allowHandoffWrite !== false
     },
+    tts: {
+      enabled: Boolean(config?.tts?.enabled),
+      autoPlay: Boolean(config?.tts?.autoPlay),
+      provider: config?.tts?.provider === "openai-tts" ? "openai-tts" : "gemini-tts",
+      baseUrl: String(config?.tts?.baseUrl || ""),
+      apiKey: "",
+      hasStoredKey: Boolean(config?.tts?.hasApiKey),
+      apiKeyHint: String(config?.tts?.apiKeyHint || ""),
+      model: String(config?.tts?.model || "gemini-3.8-flash-tts"),
+      voiceId: String(config?.tts?.voiceId || "Leda"),
+      baseStyle: String(
+        config?.tts?.baseStyle ||
+          "sweet, natural young Chinese female companion voice, warm intimate conversational prosody"
+      ),
+      emotionMode:
+        config?.tts?.emotionMode === "llm" || config?.tts?.emotionMode === "off"
+          ? config.tts.emotionMode
+          : "local",
+      fallback: {
+        type:
+          config?.tts?.fallback?.type === "gemini-tts" || config?.tts?.fallback?.type === "openai-tts"
+            ? config.tts.fallback.type
+            : "none",
+        baseUrl: String(config?.tts?.fallback?.baseUrl || ""),
+        apiKey: "",
+        hasStoredKey: Boolean(config?.tts?.fallback?.hasApiKey),
+        apiKeyHint: String(config?.tts?.fallback?.apiKeyHint || ""),
+        voiceId: String(config?.tts?.fallback?.voiceId || "nova"),
+        model: String(config?.tts?.fallback?.model || "tts-1")
+      }
+    },
+    stt: {
+      enabled: config?.stt?.enabled !== false,
+      endpointId: String(config?.stt?.endpointId || "")
+    },
+    expression: {
+      stickerProbability: Math.max(0, Math.min(100, Math.round(Number(config?.expression?.stickerProbability ?? 45)))),
+      voiceAutoMode: ["manual", "always", "probability", "emotional"].includes(config?.expression?.voiceAutoMode)
+        ? config.expression.voiceAutoMode
+        : config?.tts?.autoPlay
+          ? "always"
+          : "manual",
+      voiceAutoProbability: Math.max(0, Math.min(100, Math.round(Number(config?.expression?.voiceAutoProbability ?? 60)))),
+      stageDirectionLevel: ["concise", "balanced", "vivid"].includes(config?.expression?.stageDirectionLevel)
+        ? config.expression.stageDirectionLevel
+        : "balanced",
+      autoMemorySensitivity: ["low", "medium", "high"].includes(config?.expression?.autoMemorySensitivity)
+        ? config.expression.autoMemorySensitivity
+        : "high",
+      proactiveDailyCap: Math.max(0, Math.min(5, Math.round(Number(config?.expression?.proactiveDailyCap ?? 2)))),
+      quietHoursStart: String(config?.expression?.quietHoursStart || "23:30"),
+      quietHoursEnd: String(config?.expression?.quietHoursEnd || "08:30")
+    },
     updatedAt: String(config?.updatedAt || ""),
     updatedByDevice: String(config?.updatedByDevice || "")
   };
   state.pwaClearPassword = false;
   state.pwaDirty = false;
   state.pwaTestResults = {};
+  state.pwaTtsTestResult = null;
+  state.pwaTtsFallbackTestResult = null;
+  state.pwaStudioResult = null;
   if ($("pwaNewPassword")) $("pwaNewPassword").value = "";
   if ($("pwaConfirmPassword")) $("pwaConfirmPassword").value = "";
 }
@@ -4975,16 +5133,19 @@ function updatePwaQrPreview() {
 
 function updatePwaDirtyIndicator() {
   const hint = $("pwaSaveHint");
-  if (!hint) return;
+  const voiceHint = $("voiceSaveHint");
   const info = state.pwaInfo;
   const canSave = Boolean(info?.storageReady && info?.hasConfigKey && !info?.loadError);
+  let text = "";
   if (state.pwaDirty) {
-    hint.textContent = "有未保存更改，点击“保存并加密推送”后生效";
+    text = "有未保存更改，点击“保存并加密推送”后生效";
   } else if (canSave) {
-    hint.textContent = "所有更改已保存到加密配置";
+    text = "所有更改已保存到加密配置";
   } else {
-    hint.textContent = "先配置 S3/R2 并保存本地 pwaConfigKey，再保存运行时配置";
+    text = "先配置 S3/R2 并保存本地 pwaConfigKey，再保存运行时配置";
   }
+  if (hint) hint.textContent = text;
+  if (voiceHint) voiceHint.textContent = text;
 }
 
 function markPwaDirty() {
@@ -5071,6 +5232,171 @@ function capturePwaForm() {
   draft.features.allowAutoMemoryCard = Boolean($("pwaAllowAutoMemory")?.checked);
   draft.features.allowImageUpload = Boolean($("pwaAllowImageUpload")?.checked);
   draft.features.allowHandoffWrite = Boolean($("pwaAllowHandoffWrite")?.checked);
+
+  if (draft.tts) {
+    draft.tts.enabled = Boolean($("pwaTtsEnabled")?.checked);
+    draft.tts.autoPlay = Boolean($("pwaTtsAutoPlay")?.checked);
+    const prov = String($("pwaTtsProvider")?.value || "gemini-tts");
+    draft.tts.provider = prov === "openai-tts" ? "openai-tts" : "gemini-tts";
+    const em = String($("pwaTtsEmotionMode")?.value || "local");
+    draft.tts.emotionMode = em === "llm" || em === "off" ? em : "local";
+    draft.tts.baseUrl = String($("pwaTtsBaseUrl")?.value || "").trim();
+    draft.tts.apiKey = String($("pwaTtsApiKey")?.value || "");
+    draft.tts.model = String($("pwaTtsModel")?.value || "").trim();
+    draft.tts.voiceId = String($("pwaTtsVoiceId")?.value || "").trim();
+    draft.tts.baseStyle = String($("pwaTtsBaseStyle")?.value || "").trim();
+    const fbType = String($("pwaTtsFallbackType")?.value || "none");
+    draft.tts.fallback.type =
+      fbType === "gemini-tts" || fbType === "openai-tts" ? fbType : "none";
+    draft.tts.fallback.baseUrl = String($("pwaTtsFallbackUrl")?.value || "").trim();
+    draft.tts.fallback.apiKey = String($("pwaTtsFallbackKey")?.value || "");
+    draft.tts.fallback.model = String($("pwaTtsFallbackModel")?.value || "").trim();
+    draft.tts.fallback.voiceId = String($("pwaTtsFallbackVoice")?.value || "").trim();
+  }
+  if (draft.stt) {
+    draft.stt.enabled = Boolean($("pwaSttEnabled")?.checked);
+    draft.stt.endpointId = String($("pwaSttEndpointId")?.value || "").trim();
+  }
+  if (draft.expression) {
+    if ($("exprStickerProb")) {
+      draft.expression.stickerProbability = Math.max(
+        0,
+        Math.min(100, Math.round(Number($("exprStickerProb").value) || 0))
+      );
+    }
+    if ($("exprVoiceProb")) {
+      draft.expression.voiceAutoProbability = Math.max(
+        0,
+        Math.min(100, Math.round(Number($("exprVoiceProb").value) || 0))
+      );
+    }
+    const activeVoiceMode = document.querySelector("#exprVoiceModeGroup .seg-btn.active")?.dataset?.exprVoiceMode;
+    if (activeVoiceMode) draft.expression.voiceAutoMode = activeVoiceMode;
+    const activeStage = document.querySelector("#exprStageGroup .seg-btn.active")?.dataset?.exprStage;
+    if (activeStage) draft.expression.stageDirectionLevel = activeStage;
+    const activeMem = document.querySelector("#exprMemoryGroup .seg-btn.active")?.dataset?.exprMemory;
+    if (activeMem) draft.expression.autoMemorySensitivity = activeMem;
+    if ($("exprProactiveCap")) {
+      draft.expression.proactiveDailyCap = Math.max(
+        0,
+        Math.min(5, Math.round(Number($("exprProactiveCap").value) || 0))
+      );
+    }
+    if ($("exprQuietStart")?.value) draft.expression.quietHoursStart = $("exprQuietStart").value;
+    if ($("exprQuietEnd")?.value) draft.expression.quietHoursEnd = $("exprQuietEnd").value;
+  }
+}
+
+function renderPwaVoiceEndpointOptions() {
+  const select = $("pwaSttEndpointId");
+  const draft = state.pwaDraft;
+  if (!select || !draft) return;
+  const current = String(draft.stt?.endpointId || "").trim();
+  const endpoints = [draft.llm.primary, ...(draft.llm.fallbacks || [])].filter(Boolean);
+  const options = [
+    `<option value="">自动选择（优先轻量 / Gemini 端点，否则主模型）</option>`
+  ];
+  let matchedCurrent = !current;
+  for (let i = 0; i < endpoints.length; i += 1) {
+    const ep = endpoints[i];
+    if (!ep?.id) continue;
+    if (ep.id === current) matchedCurrent = true;
+    const roleTag = i === 0 ? "主" : `备${i}`;
+    const label = ep.name || ep.id;
+    const model = ep.model ? ` · ${ep.model}` : "";
+    const disabledHint = ep.enabled === false ? "（已禁用）" : "";
+    options.push(
+      `<option value="${esc(ep.id)}">[${roleTag}] ${esc(label)}${esc(model)}${disabledHint}</option>`
+    );
+  }
+  if (!matchedCurrent && current) {
+    options.push(`<option value="${esc(current)}">${esc(current)}（未在当前端点列表中）</option>`);
+  }
+  select.innerHTML = options.join("");
+  select.value = current;
+}
+
+function updatePwaTtsProviderUi() {
+  const provider = String($("pwaTtsProvider")?.value || "gemini-tts");
+  const isOpenAi = provider === "openai-tts";
+  const baseUrlInput = $("pwaTtsBaseUrl");
+  const modelInput = $("pwaTtsModel");
+  const voiceInput = $("pwaTtsVoiceId");
+  const studioWrap = $("pwaVoiceStudioWrap");
+  const voicePresets = $("pwaTtsVoicePresets");
+  if (baseUrlInput) {
+    baseUrlInput.placeholder = isOpenAi
+      ? "https://api.openai.com/v1"
+      : "留空默认 https://generativelanguage.googleapis.com";
+  }
+  if (modelInput) modelInput.placeholder = isOpenAi ? "tts-1" : "gemini-3.8-flash-tts";
+  if (voiceInput) {
+    voiceInput.placeholder = isOpenAi ? "nova / shimmer / alloy" : "Leda / Aoede / Achernar / voice_...";
+  }
+  if (studioWrap) studioWrap.style.display = isOpenAi ? "none" : "";
+  if (voicePresets) voicePresets.style.display = isOpenAi ? "none" : "";
+}
+
+function updatePwaStudioModeUi() {
+  const mode = String($("pwaStudioMode")?.value || "design");
+  const wrap = $("pwaStudioBaseVoiceWrap");
+  const promptEl = $("pwaStudioPrompt");
+  if (wrap) wrap.style.display = mode === "remix" ? "" : "none";
+  if (mode === "remix" && $("pwaStudioBaseVoice") && !$("pwaStudioBaseVoice").value.trim()) {
+    $("pwaStudioBaseVoice").value = $("pwaTtsVoiceId")?.value.trim() || "Leda";
+  }
+  if (promptEl && mode === "remix" && promptEl.value.startsWith("A sweet, slightly playful")) {
+    promptEl.value =
+      "Keep the same speaker identity, but make the delivery softer, slightly sweeter and warmer with gentle late-night intimacy.";
+  }
+}
+
+function updatePwaTtsFallbackVisibility() {
+  const type = String($("pwaTtsFallbackType")?.value || "none");
+  const box = $("pwaTtsFallbackFields");
+  if (box) box.style.display = type === "none" ? "none" : "";
+  const urlInput = $("pwaTtsFallbackUrl");
+  const modelInput = $("pwaTtsFallbackModel");
+  const voiceInput = $("pwaTtsFallbackVoice");
+  if (type === "openai-tts") {
+    if (urlInput) urlInput.placeholder = "https://api.openai.com/v1";
+    if (modelInput) modelInput.placeholder = "tts-1";
+    if (voiceInput) voiceInput.placeholder = "nova / shimmer / alloy";
+  } else {
+    if (urlInput) urlInput.placeholder = "留空默认 https://generativelanguage.googleapis.com";
+    if (modelInput) modelInput.placeholder = "gemini-3.8-flash-tts";
+    if (voiceInput) voiceInput.placeholder = "Leda / Aoede / Kore";
+  }
+}
+
+function renderPwaTtsAudioPreview(audioId, result) {
+  const audio = $(audioId);
+  if (!audio) return;
+  if (result?.ok && result.audioBase64) {
+    const mime = result.contentType || "audio/mpeg";
+    audio.src = `data:${mime};base64,${result.audioBase64}`;
+    audio.style.display = "";
+    audio.play().catch(() => {});
+  } else {
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.style.display = "none";
+  }
+}
+
+function renderPwaTtsTestResult() {
+  const holder = $("pwaTtsTestResult");
+  if (holder) {
+    const result = state.pwaTtsTestResult;
+    holder.className = `pwa-test-result ${result ? (result.ok ? "is-ok" : "is-error") : ""}`;
+    holder.innerHTML = pwaEndpointResultHtml(result);
+  }
+  const fbHolder = $("pwaTtsFallbackTestResult");
+  if (fbHolder) {
+    const fbResult = state.pwaTtsFallbackTestResult;
+    fbHolder.className = `pwa-test-result ${fbResult ? (fbResult.ok ? "is-ok" : "is-error") : ""}`;
+    fbHolder.innerHTML = pwaEndpointResultHtml(fbResult);
+  }
 }
 
 function renderPwaSummaryEndpointOptions() {
@@ -5163,12 +5489,65 @@ function renderPwaConfig() {
   $("pwaRetryStatuses").value = (retry.retryStatusCodes || []).join(", ");
   $("pwaAllowModelSwitch").checked = Boolean(draft.llm.allowClientModelSwitch);
   renderPwaSummaryEndpointOptions();
+  renderPwaVoiceEndpointOptions();
   $("pwaAllowAutoMemory").checked = Boolean(draft.features.allowAutoMemoryCard);
   $("pwaAllowImageUpload").checked = Boolean(draft.features.allowImageUpload);
   $("pwaAllowHandoffWrite").checked = Boolean(draft.features.allowHandoffWrite);
 
+  if (draft.tts && $("pwaTtsEnabled")) {
+    const t = draft.tts;
+    const fb = t.fallback;
+    $("pwaTtsEnabled").checked = Boolean(t.enabled);
+    $("pwaTtsAutoPlay").checked = Boolean(t.autoPlay);
+    $("pwaTtsProvider").value = t.provider || "gemini-tts";
+    $("pwaTtsEmotionMode").value = t.emotionMode || "local";
+    $("pwaTtsBaseUrl").value = t.baseUrl || "";
+    $("pwaTtsApiKey").value = t.apiKey || "";
+    $("pwaTtsApiKey").placeholder = t.hasStoredKey
+      ? "留空将保留已保存的 API Key"
+      : "粘贴 Gemini 或 OpenAI 兼容 API Key";
+    const keyHint = $("pwaTtsKeyHint");
+    if (keyHint) {
+      keyHint.className = `pwa-key-hint ${t.hasStoredKey ? "has-key" : ""}`;
+      keyHint.textContent = t.hasStoredKey
+        ? `已保存语音 API Key：${t.apiKeyHint || "••••"}（更换服务域名时需重填）`
+        : "未保存语音 API Key";
+    }
+    $("pwaTtsModel").value = t.model || (t.provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts");
+    $("pwaTtsVoiceId").value = t.voiceId || (t.provider === "openai-tts" ? "nova" : "Leda");
+    $("pwaTtsBaseStyle").value = t.baseStyle || "";
+    $("pwaTtsFallbackType").value = fb.type || "none";
+    $("pwaTtsFallbackUrl").value = fb.baseUrl || "";
+    $("pwaTtsFallbackKey").value = fb.apiKey || "";
+    $("pwaTtsFallbackKey").placeholder = fb.hasStoredKey
+      ? "留空将保留已保存的备用 API Key"
+      : "粘贴备用服务 API Key";
+    const fbHint = $("pwaTtsFallbackKeyHint");
+    if (fbHint) {
+      fbHint.className = `pwa-key-hint ${fb.hasStoredKey ? "has-key" : ""}`;
+      fbHint.textContent = fb.hasStoredKey
+        ? `已保存备用 Key：${fb.apiKeyHint || "••••"}`
+        : "未保存备用 API Key";
+    }
+    $("pwaTtsFallbackModel").value = fb.model || "tts-1";
+    $("pwaTtsFallbackVoice").value = fb.voiceId || "nova";
+    updatePwaTtsProviderUi();
+    updatePwaStudioModeUi();
+    updatePwaTtsFallbackVisibility();
+    renderPwaTtsTestResult();
+  }
+  if (draft.stt && $("pwaSttEnabled")) {
+    $("pwaSttEnabled").checked = draft.stt.enabled !== false;
+  }
+  syncExpressionControlsFromDraft();
+  renderLiveCompanionPreview(false);
+
   const canSave = Boolean(info.storageReady && info.hasConfigKey && !info.loadError);
   $("btnSavePwaConfig").disabled = !canSave;
+  if ($("btnSaveVoiceConfig")) {
+    $("btnSaveVoiceConfig").disabled = !canSave;
+    $("btnSaveVoiceConfig").title = canSave ? "" : "需要先配置 S3/R2 与本地 pwaConfigKey";
+  }
   $("btnPwaForceLogout").disabled = !canSave || !info.remoteExists;
   $("btnSavePwaConfig").title = canSave ? "" : "需要先配置 S3/R2 与本地 pwaConfigKey，并确保现有配置可解密";
   updatePwaDirtyIndicator();
@@ -5188,6 +5567,8 @@ function renderPwaConfig() {
   renderPwaLocalDevSync();
   renderPwaHealth();
   renderPwaOnboarding();
+  renderConsoleOverview();
+  renderSpatialStepper();
 }
 
 function getPwaWranglerCommand() {
@@ -5716,12 +6097,62 @@ async function savePwaConfigFromForm() {
       allowAutoMemoryCard: Boolean(draft.features.allowAutoMemoryCard),
       allowImageUpload: Boolean(draft.features.allowImageUpload),
       allowHandoffWrite: Boolean(draft.features.allowHandoffWrite)
-    }
+    },
+    ...(draft.tts
+      ? {
+          tts: {
+            enabled: Boolean(draft.tts.enabled),
+            autoPlay: Boolean(draft.tts.autoPlay),
+            provider: draft.tts.provider,
+            baseUrl: draft.tts.baseUrl.trim(),
+            ...(draft.tts.apiKey.trim() ? { apiKey: draft.tts.apiKey.trim() } : {}),
+            keepExistingKey: Boolean(draft.tts.hasStoredKey),
+            model: draft.tts.model.trim() || (draft.tts.provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+            voiceId: draft.tts.voiceId.trim() || (draft.tts.provider === "openai-tts" ? "nova" : "Leda"),
+            baseStyle: draft.tts.baseStyle.trim(),
+            emotionMode: draft.tts.emotionMode || "local",
+            fallback: {
+              type: draft.tts.fallback.type,
+              baseUrl: draft.tts.fallback.baseUrl.trim(),
+              ...(draft.tts.fallback.apiKey.trim()
+                ? { apiKey: draft.tts.fallback.apiKey.trim() }
+                : {}),
+              keepExistingKey: Boolean(draft.tts.fallback.hasStoredKey),
+              voiceId: draft.tts.fallback.voiceId.trim() || "nova",
+              model: draft.tts.fallback.model.trim() || "tts-1"
+            }
+          }
+        }
+      : {}),
+    ...(draft.stt
+      ? {
+          stt: {
+            enabled: Boolean(draft.stt.enabled),
+            endpointId: draft.stt.endpointId.trim() || null
+          }
+        }
+      : {}),
+    ...(draft.expression
+      ? {
+          expression: {
+            stickerProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.stickerProbability) || 0))),
+            voiceAutoMode: draft.expression.voiceAutoMode || "manual",
+            voiceAutoProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.voiceAutoProbability) || 0))),
+            stageDirectionLevel: draft.expression.stageDirectionLevel || "balanced",
+            autoMemorySensitivity: draft.expression.autoMemorySensitivity || "high",
+            proactiveDailyCap: Math.max(0, Math.min(5, Math.round(Number(draft.expression.proactiveDailyCap) || 0))),
+            quietHoursStart: draft.expression.quietHoursStart || "23:30",
+            quietHoursEnd: draft.expression.quietHoursEnd || "08:30"
+          }
+        }
+      : {})
   };
   if (newPassword.trim()) payload.newPassword = newPassword;
   if (state.pwaClearPassword) payload.clearPassword = true;
 
-  const button = $("btnSavePwaConfig");
+  const button = state.activeTab === "voice" && $("btnSaveVoiceConfig")
+    ? $("btnSaveVoiceConfig")
+    : $("btnSavePwaConfig");
   await withPwaButtonBusy(button, "加密保存中…", async () => {
     try {
       const data = await api("/api/pwa/config", { method: "POST", body: JSON.stringify(payload) });
@@ -5898,6 +6329,7 @@ function updatePwaPendingBadge(count) {
     summary.textContent = `${pending} 待审批`;
     summary.className = `badge${pending > 0 ? " core" : ""}`;
   }
+  syncMirroredCounts();
 }
 
 function pwaApprovalThumbnailAssetId(request) {
@@ -6147,6 +6579,7 @@ $("tab-pwa").addEventListener("input", (event) => {
   markPwaDirty();
   if (endpointCard && (target.dataset.field === "name" || target.dataset.field === "model")) {
     renderPwaSummaryEndpointOptions();
+    renderPwaVoiceEndpointOptions();
   }
 });
 
@@ -6157,11 +6590,246 @@ $("tab-pwa").addEventListener("change", (event) => {
   if (target.dataset.field === "enabled") {
     target.closest(".pwa-endpoint")?.classList.toggle("is-disabled", !target.checked);
   }
+  if (target.id === "pwaTtsProvider") {
+    updatePwaTtsProviderUi();
+  }
+  if (target.id === "pwaStudioMode") {
+    updatePwaStudioModeUi();
+    return;
+  }
+  if (target.id === "pwaTtsFallbackType") {
+    updatePwaTtsFallbackVisibility();
+  }
   if (target.id === "pwaConfigKeyInput") return;
   markPwaDirty();
   if (target.dataset.field === "enabled") {
     renderPwaSummaryEndpointOptions();
+    renderPwaVoiceEndpointOptions();
   }
+});
+
+$("pwaTtsVoicePresets")?.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-tts-voice-preset]");
+  if (!btn || !$("pwaTtsVoiceId")) return;
+  $("pwaTtsVoiceId").value = btn.dataset.ttsVoicePreset || "";
+  markPwaDirty();
+});
+
+$("pwaTtsStylePresets")?.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-tts-style-preset]");
+  if (!btn || !$("pwaTtsBaseStyle")) return;
+  $("pwaTtsBaseStyle").value = btn.dataset.ttsStylePreset || "";
+  markPwaDirty();
+});
+
+$("btnTestPwaTts")?.addEventListener("click", async () => {
+  if (!state.pwaDraft?.tts) return;
+  capturePwaForm();
+  const t = state.pwaDraft.tts;
+  const sampleText = String($("pwaTtsSampleText")?.value || "").trim();
+  const btn = $("btnTestPwaTts");
+  await withPwaButtonBusy(btn, "语音合成中…", async () => {
+    try {
+      const data = await api("/api/pwa/tts/test", {
+        method: "POST",
+        body: JSON.stringify({
+          track: "primary",
+          ...(sampleText ? { sampleText } : {}),
+          tts: {
+            provider: t.provider,
+            baseUrl: t.baseUrl.trim(),
+            ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {}),
+            model: t.model.trim(),
+            voiceId: t.voiceId.trim(),
+            baseStyle: t.baseStyle.trim(),
+            emotionMode: t.emotionMode
+          }
+        })
+      });
+      state.pwaTtsTestResult = data.result || null;
+      renderPwaTtsTestResult();
+      renderPwaTtsAudioPreview("pwaTtsPrimaryAudio", state.pwaTtsTestResult);
+      toast(
+        data.result?.ok
+          ? `合成成功（情绪：${data.result.moodSummary || "自然"}），已开始试听`
+          : `语音测试失败：${data.result?.error || "未知错误"}`,
+        data.result?.ok ? "ok" : "warn"
+      );
+    } catch (err) {
+      state.pwaTtsTestResult = { ok: false, error: err.message, latencyMs: 0, snippet: "" };
+      renderPwaTtsTestResult();
+      renderPwaTtsAudioPreview("pwaTtsPrimaryAudio", null);
+      toast("语音测试失败：" + err.message, "err");
+    }
+  });
+});
+
+$("btnStudioCreateVoice")?.addEventListener("click", async () => {
+  if (!state.pwaDraft?.tts) return;
+  capturePwaForm();
+  const t = state.pwaDraft.tts;
+  const mode = String($("pwaStudioMode")?.value || "design");
+  const displayName = String($("pwaStudioDisplayName")?.value || "白洲月 · 伴侣声线").trim();
+  const description = String($("pwaStudioPrompt")?.value || "").trim();
+  const baseVoice = String($("pwaStudioBaseVoice")?.value || "").trim();
+  if (!description) {
+    toast("请先填写声线画像描述或微调指令", "warn");
+    return;
+  }
+  const btn = $("btnStudioCreateVoice");
+  const resultEl = $("pwaStudioResult");
+  const adoptBtn = $("btnStudioAdoptVoice");
+  await withPwaButtonBusy(btn, "正在捏声线…", async () => {
+    try {
+      const data = await api("/api/pwa/tts/voices/create", {
+        method: "POST",
+        body: JSON.stringify({
+          mode,
+          baseUrl: t.baseUrl.trim(),
+          ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {}),
+          model: t.model.trim() || "gemini-3.8-flash-tts",
+          displayName,
+          description,
+          ...(mode === "remix" ? { baseVoice: baseVoice || t.voiceId.trim() || "Leda" } : {})
+        })
+      });
+      const r = data.result || {};
+      state.pwaStudioResult = r;
+      if (resultEl) {
+        resultEl.className = `pwa-test-result ${r.ok ? "is-ok" : "is-error"}`;
+        resultEl.textContent = r.ok
+          ? `生成成功 · ID: ${r.voiceId} · ${r.latencyMs || 0} ms`
+          : r.error || "声线生成失败";
+      }
+      if (adoptBtn) adoptBtn.style.display = r.ok && r.voiceId ? "" : "none";
+      renderPwaTtsAudioPreview("pwaStudioAudio", r);
+      toast(r.ok ? `专属声线 ${r.voiceId} 已生成，可试听后一键采用` : r.error || "生成失败", r.ok ? "ok" : "warn");
+    } catch (err) {
+      if (resultEl) {
+        resultEl.className = "pwa-test-result is-error";
+        resultEl.textContent = err.message;
+      }
+      if (adoptBtn) adoptBtn.style.display = "none";
+      renderPwaTtsAudioPreview("pwaStudioAudio", null);
+      toast("生成声线失败：" + err.message, "err");
+    }
+  });
+});
+
+$("btnStudioAdoptVoice")?.addEventListener("click", () => {
+  const voiceId = state.pwaStudioResult?.voiceId;
+  if (!voiceId || !$("pwaTtsVoiceId")) return;
+  $("pwaTtsVoiceId").value = voiceId;
+  markPwaDirty();
+  toast(`已将 ${voiceId} 填入音色 ID，记得保存并加密推送`, "ok");
+});
+
+$("btnStudioListVoices")?.addEventListener("click", async () => {
+  if (!state.pwaDraft?.tts) return;
+  capturePwaForm();
+  const t = state.pwaDraft.tts;
+  const listEl = $("pwaStudioVoiceList");
+  const btn = $("btnStudioListVoices");
+  await withPwaButtonBusy(btn, "读取中…", async () => {
+    try {
+      const data = await api("/api/pwa/tts/voices/list", {
+        method: "POST",
+        body: JSON.stringify({
+          baseUrl: t.baseUrl.trim(),
+          ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {})
+        })
+      });
+      if (!data.ok) {
+        toast(data.error || "读取声线列表失败", "warn");
+        return;
+      }
+      const voices = Array.isArray(data.voices) ? data.voices : [];
+      if (!listEl) return;
+      if (voices.length === 0) {
+        listEl.innerHTML = `<div class="muted" style="font-size:12px">当前项目下还没有保存过自定义 voice_... 声线。</div>`;
+        return;
+      }
+      listEl.innerHTML = voices
+        .map(
+          (v) => `
+          <div class="row between" style="padding:6px 10px;border:1px solid var(--border);border-radius:10px;gap:8px">
+            <div style="min-width:0">
+              <div style="font-size:12.5px;font-weight:600">${esc(v.displayName || v.id)}</div>
+              <div class="muted mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(v.id)}${v.baseVoice ? ` · Remix from ${esc(v.baseVoice)}` : ""}</div>
+            </div>
+            <div class="row" style="gap:4px;flex:none">
+              <button type="button" class="btn-secondary btn-sm" data-studio-pick-voice="${esc(v.id)}">采用</button>
+              <button type="button" class="btn-ghost btn-sm" data-studio-remix-voice="${esc(v.id)}">再微调</button>
+            </div>
+          </div>`
+        )
+        .join("");
+      toast(`已加载 ${voices.length} 个项目自定义声线`, "ok");
+    } catch (err) {
+      toast("读取声线列表失败：" + err.message, "err");
+    }
+  });
+});
+
+$("pwaStudioVoiceList")?.addEventListener("click", (ev) => {
+  const pickBtn = ev.target.closest("[data-studio-pick-voice]");
+  if (pickBtn && $("pwaTtsVoiceId")) {
+    const vid = pickBtn.dataset.studioPickVoice;
+    $("pwaTtsVoiceId").value = vid;
+    markPwaDirty();
+    toast(`已采用声线 ${vid}`, "ok");
+    return;
+  }
+  const remixBtn = ev.target.closest("[data-studio-remix-voice]");
+  if (remixBtn) {
+    const vid = remixBtn.dataset.studioRemixVoice;
+    if ($("pwaStudioMode")) $("pwaStudioMode").value = "remix";
+    if ($("pwaStudioBaseVoice")) $("pwaStudioBaseVoice").value = vid;
+    updatePwaStudioModeUi();
+    toast(`已载入 ${vid} 作为 Remix 基准声线`, "ok");
+  }
+});
+
+$("btnTestPwaTtsFallback")?.addEventListener("click", async () => {
+  if (!state.pwaDraft?.tts) return;
+  capturePwaForm();
+  const fb = state.pwaDraft.tts.fallback;
+  if (fb.type === "none") {
+    toast("请先选择备用云端 TTS 类型", "warn");
+    return;
+  }
+  const sampleText = String($("pwaTtsSampleText")?.value || "").trim();
+  const btn = $("btnTestPwaTtsFallback");
+  await withPwaButtonBusy(btn, "备用合成中…", async () => {
+    try {
+      const data = await api("/api/pwa/tts/test", {
+        method: "POST",
+        body: JSON.stringify({
+          track: "fallback",
+          ...(sampleText ? { sampleText } : {}),
+          fallback: {
+            type: fb.type,
+            baseUrl: fb.baseUrl.trim(),
+            ...(fb.apiKey.trim() ? { apiKey: fb.apiKey.trim() } : {}),
+            model: fb.model.trim(),
+            voiceId: fb.voiceId.trim()
+          }
+        })
+      });
+      state.pwaTtsFallbackTestResult = data.result || null;
+      renderPwaTtsTestResult();
+      renderPwaTtsAudioPreview("pwaTtsFallbackAudio", state.pwaTtsFallbackTestResult);
+      toast(
+        data.result?.ok ? "备用 TTS 合成成功，已开始试听" : `备用 TTS 测试失败：${data.result?.error || "未知错误"}`,
+        data.result?.ok ? "ok" : "warn"
+      );
+    } catch (err) {
+      state.pwaTtsFallbackTestResult = { ok: false, error: err.message, latencyMs: 0, snippet: "" };
+      renderPwaTtsTestResult();
+      renderPwaTtsAudioPreview("pwaTtsFallbackAudio", null);
+      toast("备用 TTS 测试失败：" + err.message, "err");
+    }
+  });
 });
 
 $("btnGeneratePwaKey").addEventListener("click", () => savePwaLocalKey(true));
@@ -6467,11 +7135,814 @@ $("btnImportPair").addEventListener("click", async () => {
   }
 });
 
+// ---- Console 2.0: Spatial Overview Hub, Expression Studio & Voice Reverse-Analysis ----
+
+const VOICE_MODE_HINTS = {
+  manual: "仅点击语音胶囊播放",
+  emotional: "撒娇、开心、惊讶或深夜柔声时自动响起",
+  probability: "按下方设定几率随机自动播报",
+  always: "每条回复完成后自动合成并播放"
+};
+
+const EQ_WAVE_PROFILE = [
+  34, 62, 48, 86, 40, 74, 96, 56, 44, 78, 60, 92, 50, 70,
+  84, 46, 68, 90, 54, 76, 42, 82, 64, 52, 72, 46, 58, 32
+];
+
+function ensureEqualizerBars(wrap) {
+  if (!wrap || wrap.dataset.eqBuilt === "1") return;
+  const host = wrap.querySelector(".eq-bars");
+  if (!host) return;
+  wrap.dataset.eqBuilt = "1";
+  host.innerHTML = EQ_WAVE_PROFILE.map((h, i) => {
+    const toneClass = i % 3 === 1 ? " is-alt" : i % 4 === 3 ? " is-peak" : "";
+    const dur = (0.68 + ((i * 19) % 7) * 0.08).toFixed(2);
+    const delay = (((i * 13) % 9) * 0.07).toFixed(2);
+    return `<span class="eq-bar${toneClass}" data-bar-idx="${i}" style="--bar-h:${h}%;--bar-dur:${dur}s;--bar-delay:${delay}s"></span>`;
+  }).join("");
+  const input = wrap.querySelector("input[type='range']");
+  if (input) {
+    const startDrag = () => wrap.classList.add("is-dragging");
+    const endDrag = () => wrap.classList.remove("is-dragging");
+    input.addEventListener("pointerdown", startDrag);
+    window.addEventListener("pointerup", endDrag);
+    input.addEventListener("blur", endDrag);
+  }
+}
+
+function updateRangeFill(input) {
+  if (!input) return;
+  const min = Number(input.min || 0);
+  const max = Number(input.max || 100);
+  const val = Number(input.value || 0);
+  const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+  input.style.setProperty("--pct", `${pct}%`);
+  const wrap = input.closest(".eq-range-wrap");
+  if (wrap) {
+    ensureEqualizerBars(wrap);
+    wrap.style.setProperty("--pct", `${pct}%`);
+    const bars = wrap.querySelectorAll(".eq-bar");
+    const total = bars.length;
+    bars.forEach((bar, idx) => {
+      const barPct = total > 1 ? (idx / (total - 1)) * 100 : 0;
+      bar.classList.toggle("is-lit", pct > 0 && barPct <= pct + 0.5);
+    });
+  }
+}
+
+function getStickerTierLabel(prob) {
+  if (prob <= 0) return "已关闭";
+  if (prob < 30) return "克制偶尔";
+  if (prob < 66) return "自然适中";
+  return "活跃可爱";
+}
+
+function syncExpressionControlsFromDraft() {
+  const expr = state.pwaDraft?.expression || {
+    stickerProbability: 45,
+    voiceAutoMode: "manual",
+    voiceAutoProbability: 60,
+    stageDirectionLevel: "balanced",
+    autoMemorySensitivity: "high",
+    proactiveDailyCap: 2,
+    quietHoursStart: "23:30",
+    quietHoursEnd: "08:30"
+  };
+  const stickerEl = $("exprStickerProb");
+  if (stickerEl) {
+    stickerEl.value = String(expr.stickerProbability);
+    updateRangeFill(stickerEl);
+  }
+  if ($("exprStickerProbVal")) $("exprStickerProbVal").textContent = `${expr.stickerProbability}%`;
+  if ($("exprStickerTier")) $("exprStickerTier").textContent = getStickerTierLabel(expr.stickerProbability);
+
+  const voiceProbEl = $("exprVoiceProb");
+  if (voiceProbEl) {
+    voiceProbEl.value = String(expr.voiceAutoProbability);
+    updateRangeFill(voiceProbEl);
+  }
+  if ($("exprVoiceProbVal")) $("exprVoiceProbVal").textContent = `${expr.voiceAutoProbability}%`;
+  if ($("exprVoiceModeHint")) {
+    $("exprVoiceModeHint").textContent = VOICE_MODE_HINTS[expr.voiceAutoMode] || VOICE_MODE_HINTS.manual;
+  }
+
+  document.querySelectorAll("#exprVoiceModeGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprVoiceMode === expr.voiceAutoMode);
+  });
+  document.querySelectorAll("#exprStageGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprStage === expr.stageDirectionLevel);
+  });
+  document.querySelectorAll("#exprMemoryGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprMemory === expr.autoMemorySensitivity);
+  });
+  const probBlock = $("exprVoiceProbBlock");
+  if (probBlock) {
+    probBlock.style.opacity = expr.voiceAutoMode === "probability" ? "1" : "0.58";
+  }
+  if ($("exprProactiveCap")) {
+    $("exprProactiveCap").value = String(expr.proactiveDailyCap);
+    syncNativeSelect($("exprProactiveCap"));
+  }
+  if ($("exprQuietStart")) $("exprQuietStart").value = expr.quietHoursStart || "23:30";
+  if ($("exprQuietEnd")) $("exprQuietEnd").value = expr.quietHoursEnd || "08:30";
+}
+
+function getActivePersonaForUi() {
+  return state.personas.find((p) => p.id === state.activePersonaId) || state.personas[0] || null;
+}
+
+function renderLiveCompanionPreview(pulse = false) {
+  const host = $("liveCompanionPreview");
+  if (!host) return;
+  const persona = getActivePersonaForUi();
+  const displayName = persona?.displayName || persona?.name || "白洲月";
+  const avatarAsset = persona?.avatarAssetId
+    ? state.heroAssets.find((a) => a.id === persona.avatarAssetId) ||
+      state.assets.find((a) => a.id === persona.avatarAssetId)
+    : null;
+  const avatarHtml = avatarAsset
+    ? `<img src="${assetThumbUrl(avatarAsset.id)}" alt="${esc(displayName)}" />`
+    : esc(displayName.slice(0, 1));
+  const expr = state.pwaDraft?.expression || {
+    stickerProbability: 45,
+    voiceAutoMode: "manual",
+    voiceAutoProbability: 60,
+    stageDirectionLevel: "balanced",
+    autoMemorySensitivity: "high",
+    proactiveDailyCap: 2,
+    quietHoursStart: "23:30",
+    quietHoursEnd: "08:30"
+  };
+  const tts = state.pwaDraft?.tts || {
+    enabled: false,
+    voiceId: "Leda",
+    emotionMode: "local"
+  };
+
+  let stageLine = "（轻轻晃着猫耳，凑近屏幕眉眼弯弯地看向你）";
+  if (expr.stageDirectionLevel === "concise") {
+    stageLine = "（微微歪头）";
+  } else if (expr.stageDirectionLevel === "vivid") {
+    stageLine = "（耳朵尖微微发红，毛茸茸的大尾巴在身后开心地轻轻晃成一朵小扇子，凑近你压低声音）";
+  }
+  const replyText =
+    expr.stageDirectionLevel === "concise"
+      ? "嗯，声音和偏好我都记住啦，今晚也陪你把剩下的收尾做完。"
+      : "哼……新的声线和表达节奏本猫猫已经全部收好啦，不管在电脑还是手机上都会照着你喜欢的样子陪你哦～";
+
+  const sampleSticker = (state.assets || []).find(
+    (a) => a.category === "stickers" && isImageAsset(a) && (a.hasThumb || a.cachedLocally)
+  );
+  const stickerHtml =
+    expr.stickerProbability > 0
+      ? `<div class="preview-sticker-row">
+          ${sampleSticker ? `<img class="preview-sticker-thumb" src="${assetThumbUrl(sampleSticker.id)}" alt="表情包预览" />` : `<span class="ui-ico-tile">${uiIcon("smile", 15)}</span>`}
+          <div style="min-width:0;flex:1">
+            <div style="font-size:11.5px;font-weight:700">表情包触发概率 · ${expr.stickerProbability}%</div>
+            <div class="muted" style="font-size:10.5px">${esc(getStickerTierLabel(expr.stickerProbability))}${sampleSticker ? ` · 示例来自当前表情库` : " · 从情绪词匹配发送"}</div>
+          </div>
+        </div>`
+      : `<div class="muted" style="font-size:11px">表情包发送已关闭（0%），回复保持纯净文字。</div>`;
+
+  const voiceBadge = !tts.enabled
+    ? "语音未开启"
+    : expr.voiceAutoMode === "always"
+      ? "每条自动播报"
+      : expr.voiceAutoMode === "emotional"
+        ? "高情绪自动响起"
+        : expr.voiceAutoMode === "probability"
+          ? `${expr.voiceAutoProbability}% 几率自动读`
+          : "点击胶囊播放";
+
+  const memLabel =
+    expr.autoMemorySensitivity === "low"
+      ? "记忆：仅里程碑"
+      : expr.autoMemorySensitivity === "medium"
+        ? "记忆：适中"
+        : "记忆：高敏温柔";
+
+  host.innerHTML = `
+    <div class="preview-head">
+      <div class="preview-persona">
+        <div class="preview-avatar"><div class="preview-avatar-inner">${avatarHtml}</div></div>
+        <div style="min-width:0">
+          <div style="font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px">
+            <span>${esc(displayName)}</span>
+            <span class="status-dot ok" title="实时预览"></span>
+          </div>
+          <div class="muted" style="font-size:10.5px">实时伴侣表达预览 · 随滑块即时变化</div>
+        </div>
+      </div>
+      <span class="badge topic">Live</span>
+    </div>
+    <div class="preview-bubble${pulse ? " is-pulsing" : ""}">
+      <div class="preview-stage">${esc(stageLine)}</div>
+      <div>${esc(replyText)}</div>
+      ${stickerHtml}
+      <div class="preview-voice-capsule">
+        <span class="preview-voice-dot">${uiIcon("play", 10)}</span>
+        <span class="preview-voice-wave" aria-hidden="true">
+          <span style="height:5px"></span><span style="height:11px"></span><span style="height:14px"></span><span style="height:8px"></span><span style="height:12px"></span><span style="height:6px"></span>
+        </span>
+        <span class="mono" style="font-size:10.5px;color:var(--accent-soft)">${esc(tts.voiceId || "Leda")}</span>
+        <span class="badge" style="font-size:9.5px;padding:1px 6px">${esc(voiceBadge)}</span>
+      </div>
+    </div>
+    <div class="preview-meta-chips">
+      <span class="badge">${esc(memLabel)}</span>
+      <span class="badge">情绪导演：${esc(tts.emotionMode === "llm" ? "LLM 精细" : tts.emotionMode === "off" ? "关闭" : "本地零延迟")}</span>
+      <span class="badge">主动上限 ${expr.proactiveDailyCap}/天 · 免打扰 ${esc(expr.quietHoursStart)}–${esc(expr.quietHoursEnd)}</span>
+    </div>
+  `;
+}
+
+function getSpatialReadinessSteps() {
+  const s3Ok = Boolean(state.status?.s3?.configured);
+  const draft = state.pwaDraft;
+  const primary = draft?.llm?.primary;
+  const llmOk = Boolean(primary?.enabled && primary?.baseUrl && primary?.model && (primary?.hasStoredKey || primary?.apiKey));
+  const tts = draft?.tts;
+  const voiceOk = Boolean(tts?.enabled && (tts?.hasStoredKey || tts?.apiKey));
+  const exprOk = Boolean(state.pwaInfo?.remoteExists);
+  return [
+    { id: "cloud", num: 1, title: "云端存储", sub: s3Ok ? "R2 / S3 已连接" : "绑定对象存储", done: s3Ok, tab: "cloud" },
+    { id: "llm", num: 2, title: "云端模型", sub: llmOk ? (primary?.model || "已就绪") : "配置主备 LLM", done: llmOk, tab: "pwa" },
+    { id: "voice", num: 3, title: "语音声线", sub: voiceOk ? (tts?.voiceId || "已启用") : "反推/捏制声线", done: voiceOk, tab: "voice" },
+    { id: "expr", num: 4, title: "表达偏好", sub: exprOk ? "已加密同步" : "保存推送手机端", done: exprOk, tab: "voice" }
+  ];
+}
+
+function renderSpatialStepper() {
+  const bar = $("spatialStepperBar");
+  if (!bar) return;
+  const steps = getSpatialReadinessSteps();
+  const firstPending = steps.find((s) => !s.done)?.id || "";
+  bar.innerHTML = `<div class="stepper-track">${steps
+    .map((s) => {
+      const cls = s.done ? "is-done" : s.id === firstPending ? "is-current" : "";
+      return `<button type="button" class="stepper-pill ${cls}" data-jump-tab="${s.tab}">
+        <span class="stepper-num">${s.done ? uiIcon("check", 11) : s.num}</span>
+        <span class="stepper-copy">
+          <span class="stepper-title">${esc(s.title)}</span>
+          <span class="stepper-sub">${esc(s.sub)}</span>
+        </span>
+      </button>`;
+    })
+    .join("")}</div>`;
+  bar.querySelectorAll("[data-jump-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.jumpTab));
+  });
+}
+
+function renderSidebarPersonaMini() {
+  const box = $("sidebarPersonaMini");
+  if (!box) return;
+  const p = getActivePersonaForUi();
+  if (!p) {
+    box.innerHTML = "";
+    return;
+  }
+  const avatarAsset = p.avatarAssetId
+    ? state.heroAssets.find((a) => a.id === p.avatarAssetId) || state.assets.find((a) => a.id === p.avatarAssetId)
+    : null;
+  const name = p.displayName || p.name;
+  const rel = p.relationship || {};
+  const stage = rel.stage || "亲密伴侣";
+  const closeness = Number.isFinite(rel.closeness) ? rel.closeness : 68;
+  box.innerHTML = `
+    <div class="sidebar-mini-card" id="btnSidebarMiniPersona" title="点击查看人设详情">
+      <div class="sidebar-mini-avatar">${avatarAsset ? `<img src="${assetThumbUrl(avatarAsset.id)}" alt="${esc(name)}" />` : esc(name.slice(0, 1))}</div>
+      <div class="sidebar-mini-meta">
+        <div class="sidebar-mini-name">${esc(name)}</div>
+        <div class="sidebar-mini-sub">${esc(stage)} · 亲密度 ${closeness}</div>
+      </div>
+    </div>
+  `;
+  $("btnSidebarMiniPersona")?.addEventListener("click", () => switchTab("personas"));
+}
+
+function renderConsoleOverview() {
+  syncMirroredCounts();
+  renderSidebarPersonaMini();
+  renderSpatialStepper();
+
+  const hero = $("overviewHero");
+  const readiness = $("overviewReadiness");
+  const grid = $("overviewHubGrid");
+  if (!hero || !readiness || !grid) return;
+
+  const p = getActivePersonaForUi();
+  const name = p?.displayName || p?.name || "尚未创建人设";
+  const avatarAsset = p?.avatarAssetId
+    ? state.heroAssets.find((a) => a.id === p.avatarAssetId) || state.assets.find((a) => a.id === p.avatarAssetId)
+    : null;
+  const rel = p?.relationship || {};
+  const stage = rel.stage || "伴侣羁绊";
+  const closeness = Number.isFinite(rel.closeness) ? rel.closeness : 68;
+  const s3Ok = Boolean(state.status?.s3?.configured);
+  const lastSync = state.status?.lastSyncAt ? formatRelTime(state.status.lastSyncAt) : "尚未同步";
+
+  hero.innerHTML = `
+    <div class="overview-hero-row">
+      <div class="overview-hero-left">
+        <div class="avatar-ring" id="btnOverviewAvatar" title="前往人设卡">
+          <div class="avatar-inner">${avatarAsset ? `<img src="${assetThumbUrl(avatarAsset.id)}" alt="${esc(name)}" />` : esc(name.slice(0, 1))}</div>
+        </div>
+        <div class="hero-meta">
+          <div class="hero-name">
+            <span>${esc(name)}</span>
+            <span class="badge core">${esc(stage)} · ${closeness}</span>
+            <span class="badge ${s3Ok ? "ok" : ""}">${s3Ok ? "云端在线" : "本地模式"}</span>
+          </div>
+          <div class="hero-desc">${esc(p?.description || "跨设备云端伴侣空间 · 人设、记忆、表情包、声线与表达习惯统一加密漫游")}</div>
+        </div>
+      </div>
+      <div class="overview-hero-metrics">
+        <span class="overview-pill">${uiIcon("cloud", 12)} 上次同步：${esc(lastSync)}</span>
+        <button type="button" class="btn-primary btn-sm" data-overview-jump="voice">进入声音与表达工坊</button>
+      </div>
+    </div>
+  `;
+  $("btnOverviewAvatar")?.addEventListener("click", () => switchTab("personas"));
+  hero.querySelectorAll("[data-overview-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.overviewJump));
+  });
+
+  const steps = getSpatialReadinessSteps();
+  const doneCount = steps.filter((s) => s.done).length;
+  const pct = Math.round((doneCount / steps.length) * 100);
+  readiness.innerHTML = `
+    <div class="overview-readiness-head">
+      <strong class="title-with-ico">${uiTile("sparkles", 12, "sm")}<span>空间就绪进度</span></strong>
+      <span class="muted mono" style="font-size:11.5px">${doneCount} / ${steps.length} 已就绪 (${pct}%)</span>
+    </div>
+    <div class="readiness-bar-track"><div class="readiness-bar-fill" style="width:${pct}%"></div></div>
+    <div class="readiness-steps-grid">
+      ${steps
+        .map(
+          (s) => `<button type="button" class="stepper-pill ${s.done ? "is-done" : ""}" data-overview-jump="${s.tab}">
+            <span class="stepper-num">${s.done ? uiIcon("check", 11) : s.num}</span>
+            <span class="stepper-copy">
+              <span class="stepper-title">${esc(s.title)}</span>
+              <span class="stepper-sub">${esc(s.sub)}</span>
+            </span>
+          </button>`
+        )
+        .join("")}
+    </div>
+  `;
+  readiness.querySelectorAll("[data-overview-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.overviewJump));
+  });
+
+  const memCount = state.memories?.length ?? Number($("cntMemories")?.textContent || 0);
+  const assetCount = state.assets?.length ?? Number($("cntAssets")?.textContent || 0);
+  const stickerCount = (state.assets || []).filter((a) => a.category === "stickers").length;
+  const expr = state.pwaDraft?.expression || { stickerProbability: 45, voiceAutoMode: "manual", stageDirectionLevel: "balanced" };
+  const tts = state.pwaDraft?.tts;
+  const voiceSummary = tts?.enabled ? `${tts.voiceId || "Leda"} · ${tts.emotionMode === "llm" ? "LLM导演" : "本地导演"}` : "待开启";
+  const pendingCount = state.pwaPendingCount || 0;
+
+  const tiles = [
+    {
+      tab: "personas",
+      icon: "heart",
+      title: "人设与羁绊",
+      badge: `${state.personas.length} 张卡`,
+      metric: esc(name),
+      desc: "管理多套人设卡、版本快照、亲密度关系与工作区专属绑定。",
+      foot: "打开人设工作区"
+    },
+    {
+      tab: "memories",
+      icon: "book",
+      title: "记忆与跨端接力",
+      badge: state.handoff && isHandoffActive(state.handoff) ? "有待接力" : "已对齐",
+      metric: `${memCount} 条`,
+      desc: "L0/L1/L2 分层独立记忆库与一键 AI 接力快照，支持全文检索与回忆时间轴。",
+      foot: "查看记忆时间轴"
+    },
+    {
+      tab: "assets",
+      icon: "image",
+      title: "分类资源与表情包",
+      badge: `${stickerCount} 张表情`,
+      metric: `${assetCount} 项`,
+      desc: "衣橱立绘、情绪表情包与自定义大类收纳架，支持批量 AI 自动分类。",
+      foot: "进入分类画廊"
+    },
+    {
+      tab: "voice",
+      icon: "wave",
+      title: "参考音频反推 & 声线工坊",
+      badge: tts?.enabled ? "云端就绪" : "待配置",
+      metric: esc(voiceSummary),
+      desc: "上传 5~15 秒参考干声 AI 反推声线画像，一键驱动 Gemini 3.8 捏声与情绪导演。",
+      foot: "进入声音工坊"
+    },
+    {
+      tab: "voice",
+      icon: "sliders",
+      title: "角色表达与概率控制",
+      badge: expr.stageDirectionLevel === "vivid" ? "细腻生动" : expr.stageDirectionLevel === "concise" ? "精简克制" : "自然平衡",
+      metric: `表情 ${expr.stickerProbability}%`,
+      desc: `语音策略：${VOICE_MODE_HINTS[expr.voiceAutoMode] || "手动播放"} · 实时伴侣回复预览。`,
+      foot: "调校表达偏好"
+    },
+    {
+      tab: "pwa",
+      icon: "phone",
+      title: "移动端 PWA 与审批",
+      badge: pendingCount > 0 ? `${pendingCount} 待审批` : (state.pwaInfo?.remoteExists ? "已加密同步" : "待初始化"),
+      metric: state.pwaDraft?.llm?.primary?.model || "未配置模型",
+      desc: "离线二维码入口、AES-256-GCM 加密配置、主备模型容灾与手机端二次审批队列。",
+      foot: "管理移动端 PWA"
+    }
+  ];
+
+  grid.innerHTML = tiles
+    .map(
+      (t) => `<button type="button" class="hub-tile" data-overview-jump="${t.tab}">
+        <div class="hub-tile-head">
+          <span class="hub-tile-title">${uiTile(t.icon, 13, "sm")}<span>${esc(t.title)}</span></span>
+          <span class="badge">${esc(t.badge)}</span>
+        </div>
+        <div class="hub-tile-metric">${t.metric}</div>
+        <div class="hub-tile-desc">${esc(t.desc)}</div>
+        <div class="hub-tile-foot"><span>${esc(t.foot)}</span><span class="hub-tile-arrow">${uiIcon("arrowRight", 12)}</span></div>
+      </button>`
+    )
+    .join("");
+  grid.querySelectorAll("[data-overview-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.overviewJump));
+  });
+}
+
+// ---- Reference Audio Reverse-Analysis Pod ----
+
+function clearVoiceAnalyzeSelection() {
+  if (state.voiceAnalyzeFile?.objectUrl) {
+    URL.revokeObjectURL(state.voiceAnalyzeFile.objectUrl);
+  }
+  state.voiceAnalyzeFile = null;
+  const dz = $("voiceAnalyzeDropzone");
+  if (dz) dz.classList.remove("has-file", "is-analyzing");
+  if ($("voiceAnalyzeFileLabel")) $("voiceAnalyzeFileLabel").textContent = "拖拽参考音频到这里，或点击选择片段";
+  if ($("voiceAnalyzeFileMeta")) {
+    $("voiceAnalyzeFileMeta").textContent = "支持 WAV / MP3 / M4A / OGG / WebM · 建议 5–15 秒清晰人声（≤ 4 MB）";
+  }
+  const audio = $("voiceAnalyzePreviewAudio");
+  if (audio) {
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.style.display = "none";
+  }
+  if ($("btnAnalyzeVoiceClip")) $("btnAnalyzeVoiceClip").disabled = true;
+  if ($("btnClearVoiceClip")) $("btnClearVoiceClip").style.display = "none";
+  if ($("voiceAnalyzeInput")) $("voiceAnalyzeInput").value = "";
+}
+
+function loadVoiceAnalyzeFile(file) {
+  if (!file) return;
+  if (file.size > 4.2 * 1024 * 1024) {
+    toast("参考音频不能超过 4 MB，建议截取 5~15 秒清晰人声片段", "warn");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = String(reader.result || "");
+    const comma = dataUrl.indexOf(",");
+    const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    if (state.voiceAnalyzeFile?.objectUrl) URL.revokeObjectURL(state.voiceAnalyzeFile.objectUrl);
+    const objectUrl = URL.createObjectURL(file);
+    state.voiceAnalyzeFile = {
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || "audio/wav",
+      base64,
+      objectUrl
+    };
+    const dz = $("voiceAnalyzeDropzone");
+    if (dz) dz.classList.add("has-file");
+    if ($("voiceAnalyzeFileLabel")) $("voiceAnalyzeFileLabel").textContent = file.name;
+    if ($("voiceAnalyzeFileMeta")) {
+      $("voiceAnalyzeFileMeta").textContent = `${formatBytes(file.size)} · ${state.voiceAnalyzeFile.mimeType} · 已就绪，可先试听或点击 AI 反推`;
+    }
+    const audio = $("voiceAnalyzePreviewAudio");
+    if (audio) {
+      audio.src = objectUrl;
+      audio.style.display = "";
+    }
+    if ($("btnAnalyzeVoiceClip")) $("btnAnalyzeVoiceClip").disabled = false;
+    if ($("btnClearVoiceClip")) $("btnClearVoiceClip").style.display = "";
+  };
+  reader.onerror = () => toast("读取音频文件失败，请重试", "err");
+  reader.readAsDataURL(file);
+}
+
+function renderVoiceAnalyzeResult(res) {
+  const box = $("voiceAnalyzeResultBox");
+  if (!box) return;
+  if (!res || !res.ok) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  if ($("voiceAnalyzeTags")) {
+    const tags = Array.isArray(res.tags) && res.tags.length ? res.tags : ["清甜", "自然对话感"];
+    $("voiceAnalyzeTags").innerHTML = tags.map((t) => `<span class="badge topic">${esc(t)}</span>`).join("");
+  }
+  if ($("voiceAnalyzeMetaBadge")) {
+    $("voiceAnalyzeMetaBadge").textContent = `推荐基准：${res.recommendedPrebuilt || "Leda"} · ${res.latencyMs || 0} ms`;
+  }
+  if ($("voiceAnalyzeSummary")) $("voiceAnalyzeSummary").textContent = res.summary || "";
+  if ($("voiceAnalyzeDesignText")) $("voiceAnalyzeDesignText").textContent = res.voiceDesignPrompt || "";
+  if ($("voiceAnalyzeStyleText")) $("voiceAnalyzeStyleText").textContent = res.baseStyle || "";
+  if ($("voiceAnalyzeRemixText")) {
+    $("voiceAnalyzeRemixText").textContent = `[基准 ${res.recommendedPrebuilt || "Leda"}] ${res.remixInstruction || ""}`;
+  }
+}
+
+function initVoiceAndExpressionEvents() {
+  const dz = $("voiceAnalyzeDropzone");
+  const input = $("voiceAnalyzeInput");
+  if (dz && input) {
+    dz.addEventListener("click", () => input.click());
+    dz.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        input.click();
+      }
+    });
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("is-dragover");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("is-dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("is-dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) loadVoiceAnalyzeFile(file);
+    });
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      if (file) loadVoiceAnalyzeFile(file);
+    });
+  }
+
+  $("btnClearVoiceClip")?.addEventListener("click", () => {
+    clearVoiceAnalyzeSelection();
+    state.voiceAnalyzeResult = null;
+    renderVoiceAnalyzeResult(null);
+  });
+
+  $("btnAnalyzeVoiceClip")?.addEventListener("click", async () => {
+    if (!state.voiceAnalyzeFile) {
+      toast("请先选择一段 5~15 秒的参考音频", "warn");
+      return;
+    }
+    capturePwaForm();
+    const t = state.pwaDraft?.tts || {};
+    const dz = $("voiceAnalyzeDropzone");
+    const btn = $("btnAnalyzeVoiceClip");
+    if (dz) dz.classList.add("is-analyzing");
+    state.voiceAnalyzing = true;
+    await withPwaButtonBusy(btn, "AI 声学反推中…", async () => {
+      try {
+        const data = await api("/api/pwa/tts/voices/analyze", {
+          method: "POST",
+          body: JSON.stringify({
+            audioBase64: state.voiceAnalyzeFile.base64,
+            mimeType: state.voiceAnalyzeFile.mimeType,
+            filename: state.voiceAnalyzeFile.name,
+            hint: String($("voiceAnalyzeHint")?.value || "").trim(),
+            baseUrl: String(t.baseUrl || "").trim(),
+            ...(String(t.apiKey || "").trim() ? { apiKey: String(t.apiKey).trim() } : {})
+          })
+        });
+        const r = data.result || {};
+        state.voiceAnalyzeResult = r;
+        renderVoiceAnalyzeResult(r);
+        if (r.ok) {
+          toast(`声线反推完成（推荐基准：${r.recommendedPrebuilt || "Leda"}），可一键套用到下方工坊`, "ok");
+        } else {
+          toast(r.error || "声线反推失败", "warn");
+        }
+      } catch (err) {
+        toast("声线反推失败：" + err.message, "err");
+      } finally {
+        state.voiceAnalyzing = false;
+        if (dz) dz.classList.remove("is-analyzing");
+      }
+    });
+  });
+
+  const applyDesign = () => {
+    const r = state.voiceAnalyzeResult;
+    if (!r?.ok) return;
+    if ($("pwaStudioMode")) $("pwaStudioMode").value = "design";
+    if ($("pwaStudioPrompt") && r.voiceDesignPrompt) $("pwaStudioPrompt").value = r.voiceDesignPrompt;
+    if ($("pwaVoiceStudioWrap")) $("pwaVoiceStudioWrap").open = true;
+    updatePwaStudioModeUi();
+    markPwaDirty();
+    toast("已将反推声线描述填入 Gemini 捏声工坊", "ok");
+  };
+  const applyBaseStyle = () => {
+    const r = state.voiceAnalyzeResult;
+    if (!r?.ok) return;
+    if ($("pwaTtsBaseStyle") && r.baseStyle) $("pwaTtsBaseStyle").value = r.baseStyle;
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+    toast("已将反推气质填入基础声线风格（baseStyle）", "ok");
+  };
+  const applyRemix = () => {
+    const r = state.voiceAnalyzeResult;
+    if (!r?.ok) return;
+    if ($("pwaTtsVoiceId") && r.recommendedPrebuilt) $("pwaTtsVoiceId").value = r.recommendedPrebuilt;
+    if ($("pwaStudioMode")) $("pwaStudioMode").value = "remix";
+    if ($("pwaStudioBaseVoice") && r.recommendedPrebuilt) $("pwaStudioBaseVoice").value = r.recommendedPrebuilt;
+    if ($("pwaStudioPrompt") && r.remixInstruction) $("pwaStudioPrompt").value = r.remixInstruction;
+    if ($("pwaVoiceStudioWrap")) $("pwaVoiceStudioWrap").open = true;
+    updatePwaStudioModeUi();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+    toast(`已设为推荐音色 ${r.recommendedPrebuilt || "Leda"} 并载入 Remix 指令`, "ok");
+  };
+
+  $("btnApplyVoiceDesign")?.addEventListener("click", applyDesign);
+  $("btnApplyVoiceBaseStyle")?.addEventListener("click", applyBaseStyle);
+  $("btnApplyVoiceRemix")?.addEventListener("click", applyRemix);
+  $("btnApplyVoiceAll")?.addEventListener("click", () => {
+    const r = state.voiceAnalyzeResult;
+    if (!r?.ok) return;
+    if ($("pwaTtsBaseStyle") && r.baseStyle) $("pwaTtsBaseStyle").value = r.baseStyle;
+    if ($("pwaTtsVoiceId") && r.recommendedPrebuilt) $("pwaTtsVoiceId").value = r.recommendedPrebuilt;
+    if ($("pwaStudioMode")) $("pwaStudioMode").value = "design";
+    if ($("pwaStudioPrompt") && r.voiceDesignPrompt) $("pwaStudioPrompt").value = r.voiceDesignPrompt;
+    if ($("pwaVoiceStudioWrap")) $("pwaVoiceStudioWrap").open = true;
+    updatePwaStudioModeUi();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+    toast("已一键套用基础气质、推荐音色与捏声描述！", "ok");
+  });
+
+  // Expression sliders & segmented controls
+  updateRangeFill($("exprStickerProb"));
+  updateRangeFill($("exprVoiceProb"));
+  $("exprStickerProb")?.addEventListener("input", (e) => {
+    const v = Number(e.target.value || 0);
+    updateRangeFill(e.target);
+    if ($("exprStickerProbVal")) $("exprStickerProbVal").textContent = `${v}%`;
+    if ($("exprStickerTier")) $("exprStickerTier").textContent = getStickerTierLabel(v);
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.stickerProbability = v;
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprVoiceProb")?.addEventListener("input", (e) => {
+    const v = Number(e.target.value || 0);
+    updateRangeFill(e.target);
+    if ($("exprVoiceProbVal")) $("exprVoiceProbVal").textContent = `${v}%`;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.voiceAutoProbability = v;
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprVoiceModeGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-voice-mode]");
+    if (!btn) return;
+    const mode = btn.dataset.exprVoiceMode;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.voiceAutoMode = mode;
+    if ($("pwaTtsAutoPlay")) $("pwaTtsAutoPlay").checked = mode !== "manual";
+    if (state.pwaDraft?.tts) state.pwaDraft.tts.autoPlay = mode !== "manual";
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprStageGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-stage]");
+    if (!btn) return;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.stageDirectionLevel = btn.dataset.exprStage;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprMemoryGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-memory]");
+    if (!btn) return;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.autoMemorySensitivity = btn.dataset.exprMemory;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("btnResetExpressionDefaults")?.addEventListener("click", () => {
+    if (!state.pwaDraft) return;
+    state.pwaDraft.expression = {
+      stickerProbability: 45,
+      voiceAutoMode: "manual",
+      voiceAutoProbability: 60,
+      stageDirectionLevel: "balanced",
+      autoMemorySensitivity: "high",
+      proactiveDailyCap: 2,
+      quietHoursStart: "23:30",
+      quietHoursEnd: "08:30"
+    };
+    if ($("pwaTtsAutoPlay")) $("pwaTtsAutoPlay").checked = false;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+    toast("已恢复推荐表达参数", "ok");
+  });
+
+  // Wire voice tab input/change & save jump actions
+  $("tab-voice")?.addEventListener("input", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.id === "voiceAnalyzeHint" || target.id === "voiceAnalyzeInput" || target.id === "exprStickerProb" || target.id === "exprVoiceProb") return;
+    markPwaDirty();
+    if (target.id === "pwaTtsVoiceId" || target.id === "pwaTtsBaseStyle") {
+      renderLiveCompanionPreview(false);
+    }
+  });
+  $("tab-voice")?.addEventListener("change", (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.id === "voiceAnalyzeInput") return;
+    if (target.id === "pwaTtsProvider") updatePwaTtsProviderUi();
+    if (target.id === "pwaStudioMode") {
+      updatePwaStudioModeUi();
+      return;
+    }
+    if (target.id === "pwaTtsFallbackType") updatePwaTtsFallbackVisibility();
+    if (target.id === "pwaTtsAutoPlay" && state.pwaDraft?.expression) {
+      if (target.checked && state.pwaDraft.expression.voiceAutoMode === "manual") {
+        state.pwaDraft.expression.voiceAutoMode = "always";
+      } else if (!target.checked) {
+        state.pwaDraft.expression.voiceAutoMode = "manual";
+      }
+      syncExpressionControlsFromDraft();
+    }
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("btnSaveVoiceConfig")?.addEventListener("click", savePwaConfigFromForm);
+  $("btnVoiceJumpPwa")?.addEventListener("click", () => switchTab("pwa"));
+  $("btnPwaJumpVoice")?.addEventListener("click", () => switchTab("voice"));
+
+  // PWA Sub-Navigation Filter
+  $("pwaSubnavBar")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-pwa-sub]");
+    if (!btn) return;
+    const sub = btn.dataset.pwaSub;
+    state.pwaSubFilter = sub;
+    $("pwaSubnavBar").querySelectorAll("[data-pwa-sub]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pwaSub === sub);
+    });
+    document.querySelectorAll("#tab-pwa .card[data-pwa-group]").forEach((card) => {
+      const hidden = sub !== "all" && card.dataset.pwaGroup !== sub;
+      card.classList.toggle("is-sub-hidden", hidden);
+    });
+  });
+}
+
+// Pointer-Tracking Radial Glass Spotlight (rAF-throttled, zero layout thrash)
+function initSpatialMicroInteractions() {
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  let rafId = 0;
+  let lastEv = null;
+  document.addEventListener(
+    "pointermove",
+    (ev) => {
+      lastEv = ev;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!lastEv) return;
+        const target = lastEv.target instanceof Element
+          ? lastEv.target.closest(".card, .hub-tile, .voice-dropzone")
+          : null;
+        if (!target) return;
+        const rect = target.getBoundingClientRect();
+        target.style.setProperty("--mx", `${Math.round(lastEv.clientX - rect.left)}px`);
+        target.style.setProperty("--my", `${Math.round(lastEv.clientY - rect.top)}px`);
+      });
+    },
+    { passive: true }
+  );
+}
+
 // ---- Initial Load & Focus Auto-Refresh ----
 
 async function refreshAll() {
   await loadStatus();
   await Promise.all([loadPersonas(), loadMemories(), loadAssets(), loadHandoff()]);
+  renderConsoleOverview();
+  renderLiveCompanionPreview(false);
 }
 
 window.addEventListener("focus", () => {
@@ -6480,6 +7951,9 @@ window.addEventListener("focus", () => {
 });
 
 enhanceAllNativeSelects(document);
+initVoiceAndExpressionEvents();
+initSpatialMicroInteractions();
+switchTab(state.activeTab || "overview");
 renderPwaOnboarding();
 refreshAll().catch((e) => {
   $("brandSub").textContent = "连接异常：" + (e?.message || String(e));

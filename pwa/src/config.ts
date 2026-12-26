@@ -60,6 +60,62 @@ export interface PwaFeaturesConfig {
   allowHandoffWrite: boolean;
 }
 
+export type PwaTtsProvider = "gemini-tts" | "openai-tts";
+export type PwaTtsFallbackType = "none" | "gemini-tts" | "openai-tts";
+export type PwaTtsEmotionMode = "local" | "llm" | "off";
+
+export interface PwaTtsFallbackConfig {
+  type: PwaTtsFallbackType;
+  baseUrl?: string;
+  apiKey?: string;
+  voiceId?: string;
+  model?: string;
+}
+
+export interface PwaTtsConfig {
+  enabled: boolean;
+  autoPlay: boolean;
+  provider: PwaTtsProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  model: string;
+  voiceId: string;
+  baseStyle?: string;
+  emotionMode: PwaTtsEmotionMode;
+  fallback?: PwaTtsFallbackConfig;
+}
+
+export interface PwaSttConfig {
+  enabled: boolean;
+  endpointId?: string;
+}
+
+export type PwaStageDirectionLevel = "concise" | "balanced" | "vivid";
+export type PwaVoiceAutoMode = "manual" | "always" | "probability" | "emotional";
+export type PwaAutoMemorySensitivity = "low" | "medium" | "high";
+
+export interface PwaExpressionConfig {
+  stickerProbability: number;
+  voiceAutoMode: PwaVoiceAutoMode;
+  voiceAutoProbability: number;
+  stageDirectionLevel: PwaStageDirectionLevel;
+  autoMemorySensitivity: PwaAutoMemorySensitivity;
+  proactiveDailyCap: number;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+}
+
+export interface RedactedVoiceCapabilities {
+  ttsEnabled: boolean;
+  ttsAutoPlay: boolean;
+  ttsProvider: PwaTtsProvider;
+  ttsEmotionMode: PwaTtsEmotionMode;
+  ttsFallbackType: PwaTtsFallbackType;
+  sttEnabled: boolean;
+  sttEndpointId: string | null;
+  expression: PwaExpressionConfig;
+}
+
 export interface PwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
@@ -72,6 +128,9 @@ export interface PwaRuntimeConfig {
     allowClientModelSwitch: boolean;
   };
   features: PwaFeaturesConfig;
+  tts?: PwaTtsConfig;
+  stt?: PwaSttConfig;
+  expression?: PwaExpressionConfig;
   updatedAt: string;
   updatedByDevice: string;
 }
@@ -261,6 +320,100 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
   const pwaUrl = text(input.pwaUrl);
   const summaryEndpointId = text(input.summaryEndpointId).slice(0, 120);
 
+  const ttsRaw = isRecord(input.tts) ? input.tts : null;
+  const ttsFallbackRaw = ttsRaw && isRecord(ttsRaw.fallback) ? ttsRaw.fallback : {};
+  const hasTopProvider =
+    ttsRaw && (ttsRaw.provider === "gemini-tts" || ttsRaw.provider === "openai-tts");
+  const legacyMigrated =
+    Boolean(ttsRaw) &&
+    !hasTopProvider &&
+    (ttsFallbackRaw.type === "gemini-tts" || ttsFallbackRaw.type === "openai-tts");
+  const rawFallbackType = legacyMigrated ? "none" : text(ttsFallbackRaw.type);
+  const fallbackType: PwaTtsFallbackType =
+    rawFallbackType === "gemini-tts" || rawFallbackType === "openai-tts"
+      ? rawFallbackType
+      : "none";
+  const provider: PwaTtsProvider =
+    ttsRaw?.provider === "openai-tts" || (legacyMigrated && ttsFallbackRaw.type === "openai-tts")
+      ? "openai-tts"
+      : "gemini-tts";
+  const rawEmotion = ttsRaw ? text(ttsRaw.emotionMode) : "";
+  const emotionMode: PwaTtsEmotionMode =
+    rawEmotion === "llm" || rawEmotion === "off" ? rawEmotion : "local";
+
+  const tts: PwaTtsConfig | undefined = ttsRaw
+    ? {
+        enabled: ttsRaw.enabled === true,
+        autoPlay: ttsRaw.autoPlay === true,
+        provider,
+        baseUrl: text(hasTopProvider ? ttsRaw.baseUrl : legacyMigrated ? ttsFallbackRaw.baseUrl : "").replace(
+          /\/+$/,
+          ""
+        ),
+        apiKey:
+          typeof (hasTopProvider ? ttsRaw.apiKey : legacyMigrated ? ttsFallbackRaw.apiKey : "") === "string"
+            ? String(hasTopProvider ? ttsRaw.apiKey : legacyMigrated ? ttsFallbackRaw.apiKey : "").trim()
+            : "",
+        model:
+          text(hasTopProvider ? ttsRaw.model : legacyMigrated ? ttsFallbackRaw.model : "") ||
+          (provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+        voiceId:
+          text(hasTopProvider ? ttsRaw.voiceId : legacyMigrated ? ttsFallbackRaw.voiceId : "") ||
+          (provider === "openai-tts" ? "nova" : "Leda"),
+        baseStyle: text(ttsRaw.baseStyle),
+        emotionMode,
+        fallback: {
+          type: fallbackType,
+          baseUrl: legacyMigrated ? "" : text(ttsFallbackRaw.baseUrl).replace(/\/+$/, ""),
+          apiKey:
+            !legacyMigrated && typeof ttsFallbackRaw.apiKey === "string"
+              ? ttsFallbackRaw.apiKey.trim()
+              : "",
+          voiceId: text(ttsFallbackRaw.voiceId) || (fallbackType === "openai-tts" ? "nova" : "Aoede"),
+          model:
+            text(ttsFallbackRaw.model) ||
+            (fallbackType === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts")
+        }
+      }
+    : undefined;
+
+  const sttRaw = isRecord(input.stt) ? input.stt : null;
+  const sttEndpointId = sttRaw ? text(sttRaw.endpointId).slice(0, 120) : "";
+  const stt: PwaSttConfig | undefined = sttRaw
+    ? {
+        enabled: sttRaw.enabled !== false,
+        ...(sttEndpointId ? { endpointId: sttEndpointId } : {})
+      }
+    : undefined;
+
+  const exprRaw = isRecord(input.expression) ? input.expression : null;
+  const exprVoiceMode = exprRaw ? text(exprRaw.voiceAutoMode) : "";
+  const exprStage = exprRaw ? text(exprRaw.stageDirectionLevel) : "";
+  const exprMemSens = exprRaw ? text(exprRaw.autoMemorySensitivity) : "";
+  const hhmm = (v: unknown, fb: string) => {
+    const s = text(v);
+    return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : fb;
+  };
+  const expression: PwaExpressionConfig | undefined = exprRaw
+    ? {
+        stickerProbability: boundedNumber(exprRaw.stickerProbability, 45, 0, 100),
+        voiceAutoMode:
+          exprVoiceMode === "always" ||
+          exprVoiceMode === "probability" ||
+          exprVoiceMode === "emotional"
+            ? exprVoiceMode
+            : "manual",
+        voiceAutoProbability: boundedNumber(exprRaw.voiceAutoProbability, 60, 0, 100),
+        stageDirectionLevel:
+          exprStage === "concise" || exprStage === "vivid" ? exprStage : "balanced",
+        autoMemorySensitivity:
+          exprMemSens === "low" || exprMemSens === "medium" ? exprMemSens : "high",
+        proactiveDailyCap: boundedNumber(exprRaw.proactiveDailyCap, 2, 0, 5),
+        quietHoursStart: hhmm(exprRaw.quietHoursStart, "23:30"),
+        quietHoursEnd: hhmm(exprRaw.quietHoursEnd, "08:30")
+      }
+    : undefined;
+
   return {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
@@ -277,6 +430,9 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
       allowImageUpload: featuresRaw.allowImageUpload !== false,
       allowHandoffWrite: featuresRaw.allowHandoffWrite !== false
     },
+    ...(tts ? { tts } : {}),
+    ...(stt ? { stt } : {}),
+    ...(expression ? { expression } : {}),
     updatedAt: text(input.updatedAt) || new Date().toISOString(),
     updatedByDevice: text(input.updatedByDevice) || "unknown"
   };
@@ -570,4 +726,62 @@ export function listEndpointSummaries(config: PwaRuntimeConfig): RedactedEndpoin
     isPrimary: index === 0,
     enabled: endpoint.enabled !== false
   }));
+}
+
+export function resolveExpressionConfig(config: PwaRuntimeConfig): PwaExpressionConfig {
+  const expr = config.expression;
+  return {
+    stickerProbability: expr ? boundedNumber(expr.stickerProbability, 45, 0, 100) : 45,
+    voiceAutoMode:
+      expr?.voiceAutoMode === "always" ||
+      expr?.voiceAutoMode === "probability" ||
+      expr?.voiceAutoMode === "emotional"
+        ? expr.voiceAutoMode
+        : expr?.voiceAutoMode === "manual"
+          ? "manual"
+          : config.tts?.autoPlay
+            ? "always"
+            : "manual",
+    voiceAutoProbability: expr ? boundedNumber(expr.voiceAutoProbability, 60, 0, 100) : 60,
+    stageDirectionLevel:
+      expr?.stageDirectionLevel === "concise" || expr?.stageDirectionLevel === "vivid"
+        ? expr.stageDirectionLevel
+        : "balanced",
+    autoMemorySensitivity:
+      expr?.autoMemorySensitivity === "low" || expr?.autoMemorySensitivity === "medium"
+        ? expr.autoMemorySensitivity
+        : "high",
+    proactiveDailyCap: expr ? boundedNumber(expr.proactiveDailyCap, 2, 0, 5) : 2,
+    quietHoursStart: expr?.quietHoursStart || "23:30",
+    quietHoursEnd: expr?.quietHoursEnd || "08:30"
+  };
+}
+
+/** Secret-free voice & expression capability flags exposed to authenticated PWA clients. */
+export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVoiceCapabilities {
+  const tts = config.tts;
+  const primaryConfigured = Boolean(tts?.apiKey?.trim());
+  const fbType: PwaTtsFallbackType =
+    tts?.fallback?.type === "gemini-tts" || tts?.fallback?.type === "openai-tts"
+      ? tts.fallback.type
+      : "none";
+  const fallbackConfigured = fbType !== "none" && Boolean(tts?.fallback?.apiKey?.trim());
+  const provider: PwaTtsProvider = tts?.provider === "openai-tts" ? "openai-tts" : "gemini-tts";
+  const emotionMode: PwaTtsEmotionMode =
+    tts?.emotionMode === "llm" || tts?.emotionMode === "off" ? tts.emotionMode : "local";
+  const expression = resolveExpressionConfig(config);
+  return {
+    ttsEnabled: Boolean(tts?.enabled && (primaryConfigured || fallbackConfigured)),
+    ttsAutoPlay: Boolean(
+      tts?.enabled &&
+        expression.voiceAutoMode !== "manual" &&
+        (primaryConfigured || fallbackConfigured)
+    ),
+    ttsProvider: provider,
+    ttsEmotionMode: emotionMode,
+    ttsFallbackType: fallbackConfigured ? fbType : "none",
+    sttEnabled: config.stt?.enabled !== false && isLlmConfigured(config),
+    sttEndpointId: config.stt?.endpointId?.trim() || null,
+    expression
+  };
 }

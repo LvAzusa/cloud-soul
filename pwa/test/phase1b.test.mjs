@@ -12,8 +12,18 @@ import {
   clearRuntimeConfigCache,
   createDefaultPwaRetryPolicy,
   decryptRuntimeConfigEnvelope,
-  loadRuntimeConfig
+  loadRuntimeConfig,
+  resolveExpressionConfig,
+  summarizeVoiceCapabilities
 } from "../src/config.ts";
+import {
+  buildLocalDirectedSpeech,
+  directSpeechWithLlm,
+  sanitizeTextForTts,
+  synthesizeSpeechWithFailover,
+  transcribeAudioWithLlm,
+  wrapPcm16ToWav
+} from "../src/voice.ts";
 import {
   createSessionCookie,
   hashPwaPassword,
@@ -23,7 +33,9 @@ import {
   verifySessionToken
 } from "../src/auth.ts";
 import {
+  buildExpressionStyleSection,
   buildHandoffFallback,
+  buildStickerInstruction,
   extractStickerCatalog,
   generateRollingSummary,
   isStickerAsset,
@@ -2900,4 +2912,247 @@ test("Token optimization: stable prefix-cache system prompt, timestamp on latest
       assert.equal(calls[1].body.messages[3].content, "[2026-12-26 15:02] 喝茶了吗");
     }
   );
+});
+
+test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local + LLM), failover, PCM->WAV & STT", async () => {
+  // 1. Sanitizer strips stage directions, tags, stickers, markdown & URLs cleanly.
+  const cleaned = sanitizeTextForTts(
+    "（开心地摇了摇尾巴）**早安主人！**快看 https://example.com <sticker:S1> <cloud_soul_memory>{\"title\":\"x\"}</cloud_soul_memory>"
+  );
+  assert.equal(cleaned.includes("摇了摇尾巴"), false);
+  assert.equal(cleaned.includes("sticker"), false);
+  assert.equal(cleaned.includes("cloud_soul_memory"), false);
+  assert.equal(cleaned.includes("https://"), false);
+  assert.ok(cleaned.includes("早安主人！"));
+  assert.equal(sanitizeTextForTts("（轻轻抱住你）"), "（轻轻抱住你）");
+
+  // 2. Local emotion director extracts multi-segment moods + inline vocal tags + late-night warmth.
+  const plan = buildLocalDirectedSpeech(
+    "（得意地叉腰哼了一声）哼……算你识相！\n\n（轻笑一声，压低声音凑近耳边）深夜还不睡，猫猫会心疼的哦。",
+    { localHour: 5 }
+  );
+  assert.equal(plan.director, "local");
+  assert.equal(plan.segments.length, 2);
+  assert.ok(plan.segments[0].text.includes("<short pause>"));
+  assert.ok(plan.segments[0].style.includes("tsundere"));
+  assert.ok(plan.segments[0].style.includes("late-night"));
+  assert.ok(plan.segments[1].text.startsWith("<giggle> "));
+  assert.ok(plan.segments[1].style.includes("whispering"));
+  assert.equal(plan.moodSummary, "傲娇打趣 → 轻声耳语");
+
+  // 3. PCM -> WAV header check.
+  const wav = wrapPcm16ToWav(new Uint8Array(100), 24000, 1);
+  assert.equal(wav.byteLength, 144);
+  assert.equal(String.fromCharCode(wav[0], wav[1], wav[2], wav[3]), "RIFF");
+  assert.equal(String.fromCharCode(wav[8], wav[9], wav[10], wav[11]), "WAVE");
+
+  const ttsConfig = {
+    enabled: true,
+    autoPlay: true,
+    provider: "gemini-tts",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    apiKey: "gem-tts-key",
+    model: "gemini-3.8-flash-tts",
+    voiceId: "Leda",
+    baseStyle: "sweet young Chinese female companion",
+    emotionMode: "local",
+    fallback: {
+      type: "openai-tts",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "openai-backup-key",
+      model: "tts-1",
+      voiceId: "nova"
+    }
+  };
+
+  // 4. Primary Gemini 3.8 TTS succeeds with multi-segment speech_metadata.style + PCM->WAV wrapping.
+  const fakePcmB64 = Buffer.from(new Uint8Array(128)).toString("base64");
+  const primaryRes = await synthesizeSpeechWithFailover(
+    ttsConfig,
+    "（轻笑一声，压低声音）早安主人！",
+    async (url, init) => {
+      assert.equal(String(url), "https://generativelanguage.googleapis.com/v1beta/interactions");
+      assert.equal(init.headers["x-goog-api-key"], "gem-tts-key");
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.generation_config.speech_config[0].voice, "Leda");
+      assert.ok(body.input[0].content[0].text.includes("<giggle>"));
+      assert.ok(body.input[0].content[0].annotations[0].style.includes("whispering"));
+      return new Response(
+        JSON.stringify({
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "audio", mime_type: "audio/L16;codec=pcm;rate=24000", data: fakePcmB64 }]
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    },
+    { localHour: 5 }
+  );
+  assert.equal(primaryRes.ok, true);
+  assert.equal(primaryRes.track, "primary");
+  assert.equal(primaryRes.director, "local");
+  assert.equal(primaryRes.moodSummary, "轻声耳语");
+  assert.equal(primaryRes.contentType, "audio/wav");
+  assert.equal(String.fromCharCode(...primaryRes.audio.slice(0, 4)), "RIFF");
+
+  // 5. Primary fails (503) -> auto failover to OpenAI-compatible backup TTS.
+  let callIdx = 0;
+  const failoverRes = await synthesizeSpeechWithFailover(
+    ttsConfig,
+    "备轨切换测试。",
+    async (url, init) => {
+      callIdx += 1;
+      if (callIdx === 1) return new Response("overloaded", { status: 503 });
+      assert.equal(String(url), "https://api.openai.com/v1/audio/speech");
+      assert.equal(init.headers.authorization, "Bearer openai-backup-key");
+      return new Response(new Uint8Array(256), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" }
+      });
+    }
+  );
+  assert.equal(failoverRes.ok, true);
+  assert.equal(failoverRes.track, "fallback");
+  assert.equal(failoverRes.contentType, "audio/mpeg");
+
+  // 6. Both fail -> silent degradation (never throws).
+  const silentRes = await synthesizeSpeechWithFailover(
+    { ...ttsConfig, fallback: { type: "none" } },
+    "静默降级。",
+    async () => {
+      throw new Error("network down");
+    }
+  );
+  assert.equal(silentRes.ok, false);
+  assert.equal(silentRes.fallback, "silent");
+  assert.deepEqual(silentRes.tried, ["primary:gemini-tts"]);
+
+  // 7. LLM emotion director produces directed segments & falls back cleanly on error.
+  const runtimeCfg = {
+    schemaVersion: 1,
+    auth: { enabled: false, authVersion: 1 },
+    llm: {
+      primary: {
+        id: "primary",
+        name: "主模型",
+        baseUrl: "https://api.primary.test/v1",
+        apiKey: "k1",
+        model: "gpt-4o-mini",
+        enabled: true
+      },
+      fallbacks: [
+        {
+          id: "flash",
+          name: "Gemini Flash",
+          baseUrl: "https://api.flash.test/v1",
+          apiKey: "k2",
+          model: "gemini-3.5-flash-lite",
+          enabled: true
+        }
+      ],
+      retryPolicy: createDefaultPwaRetryPolicy(),
+      allowClientModelSwitch: true
+    },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true },
+    tts: { ...ttsConfig, emotionMode: "llm" },
+    stt: { enabled: true, endpointId: "flash" },
+    updatedAt: "2026-12-27T05:30:00.000Z",
+    updatedByDevice: "test"
+  };
+
+  const llmPlan = await directSpeechWithLlm(
+    runtimeCfg,
+    "（耳朵红红地低头）笨蛋主人……快去休息啦。",
+    { baseStyle: ttsConfig.baseStyle, localHour: 5 },
+    async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  segments: [
+                    {
+                      text: "<sigh> 笨蛋主人 <short pause> 快去休息啦。",
+                      style: "shy, flustered yet tenderly caring, soft late-night whisper",
+                      mood: "害羞心疼"
+                    }
+                  ]
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+  );
+  assert.equal(llmPlan.director, "llm");
+  assert.equal(llmPlan.moodSummary, "害羞心疼");
+  assert.ok(llmPlan.segments[0].text.includes("<sigh>"));
+
+  const cap = summarizeVoiceCapabilities(runtimeCfg);
+  assert.equal(cap.ttsEnabled, true);
+  assert.equal(cap.ttsProvider, "gemini-tts");
+  assert.equal(cap.ttsEmotionMode, "llm");
+  assert.equal(cap.ttsFallbackType, "openai-tts");
+  assert.equal(cap.sttEnabled, true);
+  assert.equal(JSON.stringify(cap).includes("gem-tts-key"), false);
+  assert.equal(JSON.stringify(cap).includes("openai-backup-key"), false);
+
+  // 8. STT transcription selects configured endpoint, sends input_audio, and strips surrounding quotes.
+  const sttRes = await transcribeAudioWithLlm(
+    runtimeCfg,
+    new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+    "audio/mp4",
+    async (url, init) => {
+      assert.equal(String(url), "https://api.flash.test/v1/chat/completions");
+      const body = JSON.parse(String(init.body));
+      assert.equal(body.model, "gemini-3.5-flash-lite");
+      assert.equal(body.messages[0].content[1].type, "input_audio");
+      assert.equal(body.messages[0].content[1].input_audio.format, "mp4");
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "「猫猫早安，今天测试语音！」" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+  );
+  assert.equal(sttRes.ok, true);
+  assert.equal(sttRes.endpointId, "flash");
+  assert.equal(sttRes.text, "猫猫早安，今天测试语音！");
+
+  // 9. Expression probability config & prompt directives
+  const defaultExpr = resolveExpressionConfig(runtimeCfg);
+  assert.equal(defaultExpr.stickerProbability, 45);
+  assert.equal(defaultExpr.stageDirectionLevel, "balanced");
+  assert.equal(buildExpressionStyleSection(defaultExpr), "");
+
+  const customCfg = {
+    ...runtimeCfg,
+    expression: {
+      stickerProbability: 80,
+      voiceAutoMode: "emotional",
+      voiceAutoProbability: 70,
+      stageDirectionLevel: "vivid",
+      autoMemorySensitivity: "low",
+      proactiveDailyCap: 3,
+      quietHoursStart: "23:00",
+      quietHoursEnd: "08:00"
+    }
+  };
+  const customCap = summarizeVoiceCapabilities(customCfg);
+  assert.equal(customCap.expression.stickerProbability, 80);
+  assert.equal(customCap.expression.voiceAutoMode, "emotional");
+  assert.equal(customCap.expression.stageDirectionLevel, "vivid");
+
+  const sampleCatalog = [{ code: "S1", id: "ast-1", sha256: "a".repeat(64), filename: "s1.png", cue: "开心" }];
+  assert.equal(buildStickerInstruction(sampleCatalog, 0), "");
+  assert.ok(buildStickerInstruction(sampleCatalog, 15).includes("15%"));
+  assert.ok(buildStickerInstruction(sampleCatalog, 80).includes("80%"));
+
+  const styleSection = buildExpressionStyleSection(customCfg.expression);
+  assert.ok(styleSection.includes("vivid"));
+  assert.ok(styleSection.includes("major milestones"));
 });

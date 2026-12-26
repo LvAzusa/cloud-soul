@@ -140,6 +140,9 @@
         <symbol id="i-hanger" viewBox="0 0 24 24"><path d="M12 6a2 2 0 1 0-2-2c0 1.4 2 2 2 3.5V9"/><path d="M12 9 3.8 14.8A1.5 1.5 0 0 0 4.7 17.5h14.6a1.5 1.5 0 0 0 .9-2.7L12 9Z"/></symbol>
         <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V4a1 1 0 0 1 1-1h9l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/></symbol>
         <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v17l-6-4-6 4z"/></symbol>
+        <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
+        <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
       </defs>
     </svg>
 
@@ -342,11 +345,20 @@
               <div class="attachment-preview" id="attachmentPreview"></div>
             </div>
 
+            <div class="voice-record-bar glass-panel" id="voiceRecordBar" hidden role="status" aria-live="polite">
+              <span class="voice-rec-dot" aria-hidden="true"></span>
+              <span class="voice-rec-text" id="voiceRecordText">录音中 0:00 · 轻点麦克风或松开即可转写</span>
+              <button type="button" class="btn-ghost btn-xs" id="btnCancelVoiceRecord">取消</button>
+            </div>
+
             <form class="chat-composer" id="chatForm" autocomplete="off">
               <button type="button" id="btnComposerAdd" class="composer-icon-btn" aria-label="添加图片附件" aria-expanded="false" title="添加图片附件">
                 <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
               </button>
               <textarea id="chatInput" rows="1" placeholder="发一句话开始对话..." autocomplete="off" aria-label="消息输入框"></textarea>
+              <button type="button" id="btnVoiceInput" class="composer-icon-btn voice-mic-btn" aria-label="语音输入" aria-pressed="false" title="点击或按住说话" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+              </button>
               <button type="submit" class="send-btn" id="btnSendChat" aria-label="发送消息">
                 <span id="btnSendLabel" class="sr-only">发送</span>
                 <svg class="icon send-icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
@@ -589,6 +601,19 @@
                 <span class="group-count mono" id="approvalCount">0 项</span>
               </div>
               <div class="approval-list" id="approvalList"></div>
+            </section>
+
+            <section class="glass-card settings-group" id="voiceSettingsGroup" aria-label="语音与朗读" hidden>
+              <div class="toggle-row">
+                <div class="toggle-copy">
+                  <strong>AI 回复自动朗读</strong>
+                  <span id="voiceSettingsSub">双轨容灾 · 优先家用 RTX 5080 专属音色</span>
+                </div>
+                <label class="ios-switch">
+                  <input type="checkbox" id="chkVoiceAutoPlay" aria-label="AI 回复自动朗读" />
+                  <span class="ios-switch-track" aria-hidden="true"><span class="ios-switch-thumb"></span></span>
+                </label>
+              </div>
             </section>
 
             <section class="glass-card settings-group" aria-label="跨端与跨对话接力">
