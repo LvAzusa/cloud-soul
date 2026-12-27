@@ -17,12 +17,16 @@ import {
   createDefaultPwaRuntimeConfig,
   createGeminiCustomVoice,
   createPwaApprovalId,
+  createQwenCustomVoice,
   decryptPwaRuntimeConfig,
   encryptPwaRuntimeConfig,
+  fetchProviderModels,
   generatePwaPasswordSalt,
   generateVapidKeyPair,
   hashPwaPassword,
+  importExistingApiProfilesFromConfig,
   listPwaApprovals,
+  listQwenCustomVoices,
   pwaApprovalObjectKey,
   readWranglerR2Summary,
   redactPwaRuntimeConfig,
@@ -1378,4 +1382,346 @@ test("webPush VAPID key generation, encrypted config redaction, and desktop RFC 
   const remaining = await listDesktopPushSubscriptions(storage);
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].id, "dev-ok");
+});
+
+test("Qwen3-TTS DashScope provider supports config round-trip, VoiceDesign, Voice Cloning, list, and synthesis", async () => {
+  const base = createDefaultPwaRuntimeConfig();
+  const cfg = buildUpdatedPwaRuntimeConfig(
+    {
+      tts: {
+        enabled: true,
+        provider: "qwen-tts",
+        apiKey: "sk-dashscope-fake-1234",
+        model: "qwen3-tts-instruct-flash",
+        voiceId: "Cherry",
+        baseStyle: "清透柔软的少女声音"
+      }
+    },
+    base,
+    { deviceId: "desktop-test", now: "2026-12-27T15:10:00.000Z" }
+  );
+  assert.equal(cfg.tts?.provider, "qwen-tts");
+  assert.equal(cfg.tts?.model, "qwen3-tts-instruct-flash");
+  assert.equal(cfg.tts?.voiceId, "Cherry");
+  const redacted = redactPwaRuntimeConfig(cfg);
+  assert.equal(redacted.tts.provider, "qwen-tts");
+  assert.equal(redacted.tts.hasApiKey, true);
+
+  const fakeWav = Buffer.concat([Buffer.from("RIFF0000WAVEfmt "), Buffer.alloc(96)]);
+  const ttsRes = await testPwaTtsEndpoint(
+    cfg.tts!,
+    "（开心晃尾巴）主人回来啦！",
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/multimodal-generation/generation")) {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          model: string;
+          input: { voice: string; instructions?: string };
+        };
+        assert.equal(body.model, "qwen3-tts-instruct-flash");
+        assert.equal(body.input.voice, "Cherry");
+        assert.ok(body.input.instructions && body.input.instructions.length > 0);
+        return new Response(
+          JSON.stringify({ output: { audio: { url: "https://oss.dashscope.test/out.wav" } } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      assert.equal(u, "https://oss.dashscope.test/out.wav");
+      return new Response(fakeWav, { status: 200, headers: { "content-type": "audio/wav" } });
+    }) as typeof fetch
+  );
+  assert.equal(ttsRes.ok, true);
+  assert.equal(ttsRes.contentType, "audio/wav");
+
+  const designRes = await createQwenCustomVoice(
+    {
+      apiKey: "sk-dashscope-fake-1234",
+      mode: "design",
+      displayName: "白洲月 · 融合版",
+      voicePrompt: "清澈柔软的17岁少女音色",
+      previewText: "主人回来啦！"
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.ok(String(url).endsWith("/api/v1/services/audio/tts/customization"));
+      const body = JSON.parse(String(init?.body || "{}")) as { model: string; input: { target_model: string } };
+      assert.equal(body.model, "qwen-voice-design");
+      assert.equal(body.input.target_model, "qwen3-tts-vd-2026-01-26");
+      return new Response(
+        JSON.stringify({
+          output: {
+            voice: "qwen3-tts-vd-2026-01-26-neko-001",
+            preview_audio: { data: fakeWav.toString("base64") }
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(designRes.ok, true);
+  assert.equal(designRes.voiceId, "qwen3-tts-vd-2026-01-26-neko-001");
+  assert.equal(designRes.targetModel, "qwen3-tts-vd-2026-01-26");
+  assert.ok(designRes.audioBase64);
+
+  const cloneRes = await createQwenCustomVoice(
+    {
+      apiKey: "sk-dashscope-fake-1234",
+      mode: "clone",
+      displayName: "mornye_clip",
+      audioBase64: fakeWav.toString("base64"),
+      mimeType: "audio/wav"
+    },
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}")) as { model: string; input: { audio: { data: string } } };
+      assert.equal(body.model, "qwen-voice-enrollment");
+      assert.ok(body.input.audio.data.startsWith("data:audio/wav;base64,"));
+      return new Response(
+        JSON.stringify({ output: { voice: "qwen3-tts-vc-2026-01-22-mornye-001" } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(cloneRes.ok, true);
+  assert.equal(cloneRes.targetModel, "qwen3-tts-vc-2026-01-22");
+
+  const listRes = await listQwenCustomVoices(
+    { apiKey: "sk-dashscope-fake-1234" },
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || "{}")) as { model: string };
+      return new Response(
+        JSON.stringify({
+          output: {
+            voice_list:
+              body.model === "qwen-voice-design"
+                ? [{ voice: "qwen-vd-1", preferred_name: "neko_vd", target_model: "qwen3-tts-vd-2026-01-26" }]
+                : body.model === "qwen-voice-enrollment"
+                  ? [{ voice: "qwen-vc-1", preferred_name: "neko_vc", target_model: "qwen3-tts-vc-2026-01-22" }]
+                  : [{ voice_id: "qwen-audio-vd-1", prefix: "neko31", target_model: "qwen-audio-3.1-tts-flash" }]
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(listRes.ok, true);
+  assert.equal(listRes.voices.length, 3);
+  assert.equal(listRes.voices[0].kind, "design");
+  assert.equal(listRes.voices[1].kind, "clone");
+  assert.equal(listRes.voices[2].targetModel, "qwen-audio-3.1-tts-flash");
+
+  // 404 cascade: qwen-voice-design 404 -> falls back to voice-enrollment (qwen-audio-3.1-tts-flash)
+  const cascadeAttempts: string[] = [];
+  const cascadeRes = await createQwenCustomVoice(
+    {
+      apiKey: "sk-dashscope-fake-1234",
+      baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      mode: "design",
+      displayName: "白洲月 · 3.1",
+      voicePrompt: "清透少女声线"
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization");
+      const body = JSON.parse(String(init?.body || "{}")) as {
+        model: string;
+        input: { target_model: string; action: string; prefix?: string };
+      };
+      cascadeAttempts.push(`${body.model}:${body.input.target_model}`);
+      if (body.model === "qwen-voice-design") {
+        return new Response(
+          JSON.stringify({ code: "InvalidParameter", message: "Model not exist." }),
+          { status: 404, headers: { "content-type": "application/json" } }
+        );
+      }
+      assert.equal(body.model, "voice-enrollment");
+      assert.equal(body.input.action, "create_voice");
+      assert.match(body.input.prefix || "", /^[a-zA-Z0-9]{1,10}$/);
+      return new Response(
+        JSON.stringify({
+          output: {
+            voice_id: "qwen-audio-3.1-tts-flash-vd-neko-001",
+            preview_audio: { data: fakeWav.toString("base64") }
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(cascadeRes.ok, true);
+  assert.equal(cascadeRes.targetModel, "qwen-audio-3.1-tts-flash");
+  assert.equal(cascadeRes.voiceId, "qwen-audio-3.1-tts-flash-vd-neko-001");
+  assert.deepEqual(cascadeAttempts, [
+    "qwen-voice-design:qwen3-tts-vd-2026-01-26",
+    "qwen-voice-design:qwen3-tts-vd",
+    "voice-enrollment:qwen-audio-3.1-tts-flash"
+  ]);
+
+  // SpeechSynthesizer endpoint for qwen-audio-3.1-tts-flash with direct binary audio/mpeg
+  const fakeMp3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(128, 0xaa)]);
+  const synthRes = await testPwaTtsEndpoint(
+    {
+      provider: "qwen-tts",
+      apiKey: "sk-dashscope-fake-1234",
+      model: "qwen-audio-3.1-tts-flash",
+      voiceId: "qwen-audio-3.1-tts-flash-vd-neko-001"
+    },
+    "主人回来啦！",
+    (async (url: string | URL | Request) => {
+      assert.equal(String(url), "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer");
+      return new Response(fakeMp3, { status: 200, headers: { "content-type": "audio/mpeg" } });
+    }) as typeof fetch
+  );
+  assert.equal(synthRes.ok, true);
+  assert.equal(synthRes.contentType, "audio/mpeg");
+});
+
+test("API Credential Vault profiles hydrate slots across domain switches, import existing keys, and live-fetch models", async () => {
+  const base = createDefaultPwaRuntimeConfig();
+  // Save 2 reusable profiles (Gemini + DashScope) and bind LLM + TTS via credentialId
+  const cfg1 = buildUpdatedPwaRuntimeConfig(
+    {
+      apiProfiles: [
+        {
+          id: "cred-gem",
+          name: "Google Gemini 官方",
+          kind: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com",
+          apiKey: "AIza-fake-gemini-key-9999"
+        },
+        {
+          id: "cred-qwen",
+          name: "阿里云百炼 DashScope",
+          kind: "dashscope",
+          baseUrl: "https://dashscope.aliyuncs.com",
+          apiKey: "sk-fake-dashscope-key-8888"
+        }
+      ],
+      llm: {
+        primary: {
+          id: "primary",
+          name: "主对话",
+          credentialId: "cred-gem",
+          model: "gemini-2.5-flash",
+          enabled: true
+        }
+      },
+      tts: {
+        enabled: true,
+        provider: "qwen-tts",
+        credentialId: "cred-qwen",
+        model: "qwen3-tts-instruct-flash",
+        voiceId: "Cherry"
+      }
+    },
+    base,
+    { deviceId: "desktop-test", now: "2026-12-27T16:10:00.000Z" }
+  );
+
+  // LLM slot auto-resolved Gemini OpenAI-compat URL & hydrated key; TTS hydrated DashScope key!
+  assert.equal(cfg1.llm.primary.baseUrl, "https://generativelanguage.googleapis.com/v1beta/openai");
+  assert.equal(cfg1.llm.primary.apiKey, "AIza-fake-gemini-key-9999");
+  assert.equal(cfg1.tts?.baseUrl, "https://dashscope.aliyuncs.com");
+  assert.equal(cfg1.tts?.apiKey, "sk-fake-dashscope-key-8888");
+
+  // Switching TTS from DashScope -> Gemini via credentialId requires ZERO re-entry of apiKey!
+  const cfg2 = buildUpdatedPwaRuntimeConfig(
+    {
+      tts: {
+        provider: "gemini-tts",
+        credentialId: "cred-gem",
+        model: "gemini-3.8-flash-tts",
+        voiceId: "Leda"
+      }
+    },
+    cfg1,
+    { deviceId: "desktop-test", now: "2026-12-27T16:11:00.000Z" }
+  );
+  assert.equal(cfg2.tts?.baseUrl, "https://generativelanguage.googleapis.com");
+  assert.equal(cfg2.tts?.apiKey, "AIza-fake-gemini-key-9999");
+  // And DashScope key is STILL preserved in apiProfiles!
+  assert.equal(cfg2.apiProfiles?.find((p) => p.id === "cred-qwen")?.apiKey, "sk-fake-dashscope-key-8888");
+
+  // Redaction never exposes raw profile keys
+  const redacted = redactPwaRuntimeConfig(cfg2);
+  assert.equal(redacted.apiProfiles.length, 2);
+  assert.equal(redacted.apiProfiles[0].hasApiKey, true);
+  assert.equal(redacted.apiProfiles[0].apiKeyHint, "••••9999");
+  assert.equal(JSON.stringify(redacted).includes("AIza-fake-gemini-key-9999"), false);
+  assert.equal(JSON.stringify(redacted).includes("sk-fake-dashscope-key-8888"), false);
+
+  // Zero-retype migration from legacy config without apiProfiles
+  const legacyCfg = buildUpdatedPwaRuntimeConfig(
+    {
+      llm: {
+        primary: {
+          id: "primary",
+          name: "DeepSeek 主力",
+          baseUrl: "https://api.deepseek.com/v1",
+          apiKey: "sk-ds-legacy-1111",
+          model: "deepseek-chat",
+          enabled: true
+        }
+      },
+      tts: {
+        enabled: true,
+        provider: "qwen-tts",
+        apiKey: "sk-qwen-legacy-2222",
+        model: "qwen3-tts-instruct-flash",
+        voiceId: "Cherry"
+      }
+    },
+    createDefaultPwaRuntimeConfig(),
+    { deviceId: "desktop-test", now: "2026-12-27T16:12:00.000Z" }
+  );
+  const migrated = importExistingApiProfilesFromConfig(legacyCfg, "2026-12-27T16:13:00.000Z");
+  assert.equal(migrated.importedCount, 2);
+  assert.equal(migrated.boundSlots, 2);
+  assert.ok(migrated.config.llm.primary.credentialId);
+  assert.ok(migrated.config.tts?.credentialId);
+
+  // Live model discovery: Gemini /v1beta/models + DashScope /compatible-mode/v1/models + curated merge
+  const gemModels = await fetchProviderModels(
+    {
+      kind: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      apiKey: "AIza-fake-gemini-key-9999",
+      purpose: "tts"
+    },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("x-goog-api-key"), "AIza-fake-gemini-key-9999");
+      return new Response(
+        JSON.stringify({
+          models: [
+            { name: "models/gemini-3.8-flash-tts" },
+            { name: "models/gemini-2.5-flash" }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(gemModels.ok, true);
+  assert.equal(gemModels.liveCount, 2);
+  assert.equal(gemModels.models[0].id, "gemini-3.8-flash-tts");
+  assert.equal(gemModels.models[0].group, "live");
+
+  const qwenModels = await fetchProviderModels(
+    {
+      kind: "dashscope",
+      baseUrl: "https://dashscope.aliyuncs.com",
+      apiKey: "sk-fake-dashscope-key-8888",
+      purpose: "tts"
+    },
+    (async (url: string | URL | Request) => {
+      assert.equal(String(url), "https://dashscope.aliyuncs.com/compatible-mode/v1/models");
+      return new Response(
+        JSON.stringify({ data: [{ id: "qwen-plus" }, { id: "qwen3-tts-flash" }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch
+  );
+  assert.equal(qwenModels.ok, true);
+  assert.equal(qwenModels.liveCount, 2);
+  assert.ok(qwenModels.models.some((m) => m.id === "qwen3-tts-flash" && m.group === "live"));
+  assert.ok(qwenModels.models.some((m) => m.id === "qwen3-tts-instruct-flash" && m.group === "preset"));
 });

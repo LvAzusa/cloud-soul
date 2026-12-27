@@ -696,6 +696,107 @@ async function requestCloudTtsProvider(
     return { audio, contentType, provider: `openai-tts:${model}`, latencyMs: Date.now() - startedAt };
   }
 
+  if (target.provider === "qwen-tts") {
+    const rawBase = (target.baseUrl?.trim() || "https://dashscope.aliyuncs.com").replace(/\/+$/, "");
+    let baseUrl = /^https?:\/\//i.test(rawBase) ? rawBase : `https://${rawBase}`;
+    try {
+      const parsed = new URL(baseUrl);
+      if (
+        /\/compatible-mode(\/v1)?$/i.test(parsed.pathname) ||
+        /\/api\/v1(\/services\/.*)?$/i.test(parsed.pathname)
+      ) {
+        baseUrl = parsed.origin;
+      }
+    } catch {
+      // keep raw
+    }
+    const model = target.model?.trim() || "qwen3-tts-instruct-flash";
+    const voice = target.voiceId?.trim() || "Cherry";
+    const styleInstruction =
+      /instruct/i.test(model) && plan.segments[0]?.style
+        ? `${plan.moodSummary ? `语气情绪：${plan.moodSummary}。` : ""}${plan.segments[0].style}`.slice(0, 320)
+        : "";
+    const callMultimodal = () => {
+      const url = baseUrl.endsWith("/multimodal-generation/generation")
+        ? baseUrl
+        : `${baseUrl}/api/v1/services/aigc/multimodal-generation/generation`;
+      return fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model,
+            input: {
+              text: plan.plainText,
+              voice,
+              language_type: "Chinese",
+              ...(styleInstruction ? { instructions: styleInstruction } : {})
+            }
+          })
+        },
+        22_000,
+        fetchImpl
+      );
+    };
+    const callSpeechSynthesizer = () => {
+      const url = baseUrl.endsWith("/SpeechSynthesizer")
+        ? baseUrl
+        : `${baseUrl}/api/v1/services/audio/tts/SpeechSynthesizer`;
+      return fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            model,
+            input: {
+              text: plan.plainText,
+              voice,
+              format: "mp3",
+              sample_rate: 24000
+            }
+          })
+        },
+        22_000,
+        fetchImpl
+      );
+    };
+
+    let resp = /^qwen-audio-/i.test(model) ? await callSpeechSynthesizer() : await callMultimodal();
+    if (resp.status === 404 && !/^qwen-audio-/i.test(model)) {
+      resp = await callSpeechSynthesizer();
+    }
+    if (!resp.ok) throw new Error(`Qwen3-TTS HTTP ${resp.status}`);
+    const respMime = (resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    let audio: Uint8Array | null = null;
+    let contentType = "audio/wav";
+    if (respMime.startsWith("audio/") || respMime === "application/octet-stream") {
+      contentType = respMime === "application/octet-stream" ? "audio/mpeg" : respMime;
+      audio = new Uint8Array(await resp.arrayBuffer());
+    } else {
+      const payload = (await resp.json()) as Record<string, unknown>;
+      const out = payload && typeof payload.output === "object" ? (payload.output as Record<string, unknown>) : null;
+      const audioObj = out && typeof out.audio === "object" ? (out.audio as Record<string, unknown>) : null;
+      if (audioObj && typeof audioObj.data === "string" && audioObj.data.trim()) {
+        audio = base64ToBytes(audioObj.data.trim());
+      } else if (audioObj && typeof audioObj.url === "string" && /^https?:\/\//i.test(audioObj.url)) {
+        const dl = await fetchWithTimeout(audioObj.url, { method: "GET" }, 18_000, fetchImpl);
+        if (!dl.ok) throw new Error(`Qwen3-TTS 音频下载失败 HTTP ${dl.status}`);
+        contentType = (dl.headers.get("content-type") || "audio/wav").split(";")[0].trim();
+        audio = new Uint8Array(await dl.arrayBuffer());
+      }
+    }
+    if (!audio || audio.byteLength < 64) throw new Error("Qwen3-TTS 未返回有效音频");
+    return { audio, contentType, provider: `qwen-tts:${model}`, latencyMs: Date.now() - startedAt };
+  }
+
   // Gemini TTS (3.8 Interactions API with multi-segment speech_metadata.style + inline tags;
   // auto-falls back to generateContent for gemini-2.x or proxy 404).
   const baseUrl = (
@@ -847,7 +948,11 @@ export async function synthesizeSpeechWithFailover(
 
   if (tts.apiKey?.trim()) {
     const primaryProvider: PwaTtsProvider =
-      tts.provider === "openai-tts" ? "openai-tts" : "gemini-tts";
+      tts.provider === "openai-tts"
+        ? "openai-tts"
+        : tts.provider === "qwen-tts"
+          ? "qwen-tts"
+          : "gemini-tts";
     tried.push(`primary:${primaryProvider}`);
     try {
       const res = await requestCloudTtsProvider(

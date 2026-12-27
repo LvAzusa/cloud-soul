@@ -3391,4 +3391,40 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
   });
   assert.equal(gateDenied.eligible, false);
   assert.equal(gateDenied.reason, "no_subscriptions");
+
+  // 6. Qwen3-TTS cloud synthesis via DashScope multimodal-generation + OSS audio URL fetch
+  const fakeQwenWav = new Uint8Array(128);
+  fakeQwenWav.set([0x52, 0x49, 0x46, 0x46], 0);
+  const qwenSynth = await synthesizeSpeechWithFailover(
+    {
+      enabled: true,
+      autoPlay: false,
+      provider: "qwen-tts",
+      baseUrl: "https://dashscope.aliyuncs.com",
+      apiKey: "sk-qwen-test",
+      model: "qwen3-tts-instruct-flash",
+      voiceId: "Cherry",
+      baseStyle: "清透少女",
+      emotionMode: "local"
+    },
+    "（开心晃尾巴）主人回来啦！",
+    async (url, init) => {
+      const u = String(url);
+      if (u.includes("/multimodal-generation/generation")) {
+        const body = JSON.parse(String(init.body));
+        assert.equal(body.model, "qwen3-tts-instruct-flash");
+        assert.equal(body.input.voice, "Cherry");
+        assert.ok(body.input.instructions);
+        return new Response(
+          JSON.stringify({ output: { audio: { url: "https://oss.qwen.test/audio.wav" } } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      assert.equal(u, "https://oss.qwen.test/audio.wav");
+      return new Response(fakeQwenWav, { status: 200, headers: { "content-type": "audio/wav" } });
+    }
+  );
+  assert.equal(qwenSynth.ok, true);
+  assert.equal(qwenSynth.provider, "qwen-tts:qwen3-tts-instruct-flash");
+  assert.equal(qwenSynth.contentType, "audio/wav");
 });

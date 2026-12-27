@@ -60,6 +60,7 @@ const state = {
   voiceAnalyzeFile: null,
   voiceAnalyzeResult: null,
   voiceAnalyzing: false,
+  voiceSubModule: localStorage.getItem("cs_voice_module") || "engine",
   desktopPushStatus: { subscriptionCount: 0, devices: [] }
 };
 
@@ -1028,6 +1029,7 @@ const TAB_TO_DOMAIN = {
   memories: "companion",
   assets: "companion",
   voice: "voice",
+  api: "cloud",
   cloud: "cloud",
   pwa: "cloud"
 };
@@ -1053,6 +1055,7 @@ function syncMirroredCounts() {
     personas: $("cntPersonas")?.textContent || "0",
     memories: $("cntMemories")?.textContent || "0",
     assets: $("cntAssets")?.textContent || "0",
+    api: $("cntApiProfiles")?.textContent || "0",
     pwa: $("cntPwaPending")?.textContent || "0"
   };
   const pwaHidden = $("cntPwaPending")?.hidden !== false;
@@ -1086,9 +1089,10 @@ function updateMobileDomainChrome(tabName) {
 }
 
 function switchTab(tabName) {
-  const validTabs = new Set(["overview", "personas", "memories", "assets", "voice", "cloud", "pwa"]);
+  const validTabs = new Set(["overview", "personas", "memories", "assets", "voice", "api", "cloud", "pwa"]);
   const nextTab = validTabs.has(tabName) ? tabName : "overview";
   closeActiveCustomDropdown();
+  if (typeof closeModelComboPortal === "function") closeModelComboPortal();
   state.activeTab = nextTab;
   try { localStorage.setItem("cs_active_tab", nextTab); } catch {}
   document.querySelectorAll(".tab[data-tab]").forEach((b) => {
@@ -1098,7 +1102,7 @@ function switchTab(tabName) {
     s.classList.toggle("active", s.id === "tab-" + nextTab);
   });
   updateMobileDomainChrome(nextTab);
-  if (nextTab === "pwa" || nextTab === "voice") {
+  if (nextTab === "pwa" || nextTab === "voice" || nextTab === "api") {
     if (!state.pwaPublic) {
       initializePwa().catch(() => {});
     } else if (nextTab === "pwa") {
@@ -1108,6 +1112,9 @@ function switchTab(tabName) {
     if (nextTab === "voice") {
       syncExpressionControlsFromDraft();
       renderLiveCompanionPreview(false);
+    }
+    if (nextTab === "api") {
+      renderApiOverview();
     }
   }
   if (nextTab === "overview") {
@@ -4844,7 +4851,25 @@ function pwaDraftEndpoint(endpoint, fallbackId) {
     model: String(endpoint?.model || ""),
     enabled: endpoint?.enabled !== false,
     hasStoredKey: Boolean(endpoint?.hasApiKey),
-    apiKeyHint: String(endpoint?.apiKeyHint || "")
+    apiKeyHint: String(endpoint?.apiKeyHint || ""),
+    credentialId: String(endpoint?.credentialId || "")
+  };
+}
+
+function pwaDraftApiProfile(profile, index = 0) {
+  return {
+    id: String(profile?.id || `cred-${index + 1}`),
+    name: String(profile?.name || `凭证 ${index + 1}`),
+    kind: ["gemini", "dashscope", "openai", "openai-compat"].includes(profile?.kind)
+      ? profile.kind
+      : "openai-compat",
+    baseUrl: String(profile?.baseUrl || ""),
+    apiKey: "",
+    hasStoredKey: Boolean(profile?.hasApiKey),
+    apiKeyHint: String(profile?.apiKeyHint || ""),
+    cachedModels: Array.isArray(profile?.cachedModels) ? [...profile.cachedModels] : [],
+    modelsFetchedAt: String(profile?.modelsFetchedAt || ""),
+    updatedAt: String(profile?.updatedAt || "")
   };
 }
 
@@ -4887,6 +4912,9 @@ function setPwaDraftFromPublic(config) {
   state.pwaDraft = {
     pwaUrl: String(config?.pwaUrl || ""),
     summaryEndpointId: String(config?.summaryEndpointId || ""),
+    apiProfiles: Array.isArray(config?.apiProfiles)
+      ? config.apiProfiles.map((p, idx) => pwaDraftApiProfile(p, idx))
+      : [],
     auth: {
       enabled: Boolean(config?.auth?.enabled),
       hasPassword: Boolean(config?.auth?.hasPassword),
@@ -4908,11 +4936,17 @@ function setPwaDraftFromPublic(config) {
     tts: {
       enabled: Boolean(config?.tts?.enabled),
       autoPlay: Boolean(config?.tts?.autoPlay),
-      provider: config?.tts?.provider === "openai-tts" ? "openai-tts" : "gemini-tts",
+      provider:
+        config?.tts?.provider === "openai-tts"
+          ? "openai-tts"
+          : config?.tts?.provider === "qwen-tts"
+            ? "qwen-tts"
+            : "gemini-tts",
       baseUrl: String(config?.tts?.baseUrl || ""),
       apiKey: "",
       hasStoredKey: Boolean(config?.tts?.hasApiKey),
       apiKeyHint: String(config?.tts?.apiKeyHint || ""),
+      credentialId: String(config?.tts?.credentialId || ""),
       model: String(config?.tts?.model || "gemini-3.8-flash-tts"),
       voiceId: String(config?.tts?.voiceId || "Leda"),
       baseStyle: String(
@@ -4925,13 +4959,16 @@ function setPwaDraftFromPublic(config) {
           : "local",
       fallback: {
         type:
-          config?.tts?.fallback?.type === "gemini-tts" || config?.tts?.fallback?.type === "openai-tts"
+          config?.tts?.fallback?.type === "gemini-tts" ||
+          config?.tts?.fallback?.type === "qwen-tts" ||
+          config?.tts?.fallback?.type === "openai-tts"
             ? config.tts.fallback.type
             : "none",
         baseUrl: String(config?.tts?.fallback?.baseUrl || ""),
         apiKey: "",
         hasStoredKey: Boolean(config?.tts?.fallback?.hasApiKey),
         apiKeyHint: String(config?.tts?.fallback?.apiKeyHint || ""),
+        credentialId: String(config?.tts?.fallback?.credentialId || ""),
         voiceId: String(config?.tts?.fallback?.voiceId || "nova"),
         model: String(config?.tts?.fallback?.model || "tts-1")
       }
@@ -5004,13 +5041,85 @@ function pwaEndpointPlaceholder(endpoint) {
   return "输入 API Key（本地免鉴权服务可留空）";
 }
 
+function buildApiProfileSelectOptionsHtml(selectedId, emptyLabel = "手动填写 URL 与 Key") {
+  const profiles = Array.isArray(state.pwaDraft?.apiProfiles) ? state.pwaDraft.apiProfiles : [];
+  const opts = [`<option value="">${esc(emptyLabel)}</option>`];
+  let matched = !selectedId;
+  for (const p of profiles) {
+    if (p.id === selectedId) matched = true;
+    const hint = p.apiKey ? "待保存新Key" : p.hasStoredKey ? (p.apiKeyHint || "已存Key") : "未填Key";
+    const mCount = Array.isArray(p.cachedModels) && p.cachedModels.length ? ` · ${p.cachedModels.length}模型` : "";
+    opts.push(
+      `<option value="${esc(p.id)}" ${p.id === selectedId ? "selected" : ""}>${esc(p.name)}（${esc(hint)}${esc(mCount)}）</option>`
+    );
+  }
+  if (!matched && selectedId) {
+    opts.push(`<option value="${esc(selectedId)}" selected>${esc(selectedId)}（已移除）</option>`);
+  }
+  return opts.join("");
+}
+
+function getApiProfileById(id) {
+  const clean = String(id || "").trim();
+  if (!clean) return null;
+  return (state.pwaDraft?.apiProfiles || []).find((p) => p.id === clean) || null;
+}
+
+function resolveProfileBaseUrlClient(profile, slot) {
+  if (!profile) return "";
+  const defaults = {
+    gemini: "https://generativelanguage.googleapis.com",
+    dashscope: "https://dashscope.aliyuncs.com",
+    openai: "https://api.openai.com/v1",
+    "openai-compat": ""
+  };
+  const raw = String(profile.baseUrl || defaults[profile.kind] || "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  if (slot === "tts-qwen") {
+    try {
+      const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+      if (/\/compatible-mode(\/v1)?$/i.test(u.pathname) || /\/api\/v1/i.test(u.pathname)) return u.origin;
+    } catch {}
+    return raw;
+  }
+  if (slot === "tts-gemini") {
+    try {
+      const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+      if (/\/v1beta(\/openai)?/i.test(u.pathname)) return u.origin;
+    } catch {}
+    return raw;
+  }
+  if (slot === "llm") {
+    if (profile.kind === "dashscope") {
+      try {
+        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+        return /\/compatible-mode/i.test(u.pathname) ? raw : `${u.origin}/compatible-mode/v1`;
+      } catch {}
+    }
+    if (profile.kind === "gemini") {
+      try {
+        const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+        if (!/\/openai/i.test(u.pathname)) return `${u.origin}/v1beta/openai`;
+      } catch {}
+    }
+  }
+  return raw;
+}
+
 function pwaEndpointHtml(endpoint, role, index) {
   const isPrimary = role === "primary";
   const label = isPrimary ? "主模型" : `备用 ${String(index + 1).padStart(2, "0")}`;
-  const keyHint = endpoint.hasStoredKey
-    ? `已保存 API Key ${endpoint.apiKeyHint || "••••"}；留空会保留`
-    : "尚未保存 API Key";
-  const placeholder = esc(pwaEndpointPlaceholder(endpoint));
+  const linkedProfile = getApiProfileById(endpoint.credentialId);
+  const keyHint = linkedProfile
+    ? `已绑定凭证「${linkedProfile.name}」${linkedProfile.apiKeyHint || "••••"}（切域名免重填）`
+    : endpoint.hasStoredKey
+      ? `已保存 API Key ${endpoint.apiKeyHint || "••••"}；留空会保留`
+      : "尚未保存 API Key";
+  const placeholder = esc(
+    linkedProfile
+      ? `已引用「${linkedProfile.name}」的加密 Key（留空即复用）`
+      : pwaEndpointPlaceholder(endpoint)
+  );
   const result = state.pwaTestResults[endpoint.id];
   const disabled = endpoint.enabled ? "" : " is-disabled";
   return `
@@ -5028,8 +5137,8 @@ function pwaEndpointHtml(endpoint, role, index) {
         </label>
       </div>
       <div class="grid2">
-        <label class="field">Endpoint ID
-          <input data-field="id" value="${esc(endpoint.id)}" readonly title="Endpoint ID 用于在更新时保留已保存的 API Key" />
+        <label class="field">引用已存 API 凭证
+          <select data-field="credentialId">${buildApiProfileSelectOptionsHtml(endpoint.credentialId || "", "手动填写下方 URL 与 Key")}</select>
         </label>
         <label class="field">显示名称
           <input data-field="name" value="${esc(endpoint.name)}" placeholder="例如：主力网关" autocomplete="off" />
@@ -5041,10 +5150,14 @@ function pwaEndpointHtml(endpoint, role, index) {
       <div class="grid2">
         <label class="field">API Key
           <input data-field="apiKey" type="password" value="${esc(endpoint.apiKey)}" placeholder="${placeholder}" autocomplete="off" spellcheck="false" />
-          <span class="pwa-key-hint ${endpoint.hasStoredKey ? "has-key" : ""}">${esc(keyHint)}</span>
+          <span class="pwa-key-hint ${linkedProfile || endpoint.hasStoredKey ? "has-key" : ""}">${esc(keyHint)}</span>
         </label>
-        <label class="field">模型 ID
-          <input data-field="model" value="${esc(endpoint.model)}" placeholder="例如：deepseek-chat" spellcheck="false" autocomplete="off" />
+        <label class="field">模型 ID（支持下拉选择与在线拉取）
+          <div class="model-combo-wrap" data-model-combo="llm-card" data-endpoint-id="${esc(endpoint.id)}">
+            <input data-field="model" class="model-combo-input" value="${esc(endpoint.model)}" placeholder="例如：deepseek-chat / gemini-2.5-flash" spellcheck="false" autocomplete="off" />
+            <button type="button" class="model-combo-btn" data-combo-toggle title="展开模型列表" aria-label="展开模型列表"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+            <button type="button" class="model-combo-btn" data-combo-fetch title="在线拉取可用模型列表" aria-label="在线拉取可用模型列表"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></button>
+          </div>
         </label>
       </div>
       <div class="pwa-test-row">
@@ -5144,6 +5257,7 @@ function updatePwaQrPreview() {
 function updatePwaDirtyIndicator() {
   const hint = $("pwaSaveHint");
   const voiceHint = $("voiceSaveHint");
+  const apiHint = $("apiSaveHint");
   const info = state.pwaInfo;
   const canSave = Boolean(info?.storageReady && info?.hasConfigKey && !info?.loadError);
   let text = "";
@@ -5156,6 +5270,7 @@ function updatePwaDirtyIndicator() {
   }
   if (hint) hint.textContent = text;
   if (voiceHint) voiceHint.textContent = text;
+  if (apiHint) apiHint.textContent = text;
 }
 
 function markPwaDirty() {
@@ -5193,6 +5308,7 @@ function capturePwaEndpoint(card, previous) {
     baseUrl: value("baseUrl").trim(),
     apiKey: value("apiKey").trim(),
     model: value("model").trim(),
+    credentialId: value("credentialId").trim(),
     enabled: Boolean(card.querySelector('[data-field="enabled"]')?.checked)
   };
 }
@@ -5247,19 +5363,28 @@ function capturePwaForm() {
     draft.tts.enabled = Boolean($("pwaTtsEnabled")?.checked);
     draft.tts.autoPlay = Boolean($("pwaTtsAutoPlay")?.checked);
     const prov = String($("pwaTtsProvider")?.value || "gemini-tts");
-    draft.tts.provider = prov === "openai-tts" ? "openai-tts" : "gemini-tts";
+    draft.tts.provider =
+      prov === "openai-tts" ? "openai-tts" : prov === "qwen-tts" ? "qwen-tts" : "gemini-tts";
     const em = String($("pwaTtsEmotionMode")?.value || "local");
     draft.tts.emotionMode = em === "llm" || em === "off" ? em : "local";
     draft.tts.baseUrl = String($("pwaTtsBaseUrl")?.value || "").trim();
     draft.tts.apiKey = String($("pwaTtsApiKey")?.value || "");
+    if ($("pwaTtsCredentialId")) {
+      draft.tts.credentialId = String($("pwaTtsCredentialId").value || "").trim();
+    }
     draft.tts.model = String($("pwaTtsModel")?.value || "").trim();
     draft.tts.voiceId = String($("pwaTtsVoiceId")?.value || "").trim();
     draft.tts.baseStyle = String($("pwaTtsBaseStyle")?.value || "").trim();
     const fbType = String($("pwaTtsFallbackType")?.value || "none");
     draft.tts.fallback.type =
-      fbType === "gemini-tts" || fbType === "openai-tts" ? fbType : "none";
+      fbType === "gemini-tts" || fbType === "qwen-tts" || fbType === "openai-tts"
+        ? fbType
+        : "none";
     draft.tts.fallback.baseUrl = String($("pwaTtsFallbackUrl")?.value || "").trim();
     draft.tts.fallback.apiKey = String($("pwaTtsFallbackKey")?.value || "");
+    if ($("pwaTtsFallbackCredentialId")) {
+      draft.tts.fallback.credentialId = String($("pwaTtsFallbackCredentialId").value || "").trim();
+    }
     draft.tts.fallback.model = String($("pwaTtsFallbackModel")?.value || "").trim();
     draft.tts.fallback.voiceId = String($("pwaTtsFallbackVoice")?.value || "").trim();
   }
@@ -5344,29 +5469,68 @@ function renderPwaVoiceEndpointOptions() {
 function updatePwaTtsProviderUi() {
   const provider = String($("pwaTtsProvider")?.value || "gemini-tts");
   const isOpenAi = provider === "openai-tts";
+  const isQwen = provider === "qwen-tts";
   const baseUrlInput = $("pwaTtsBaseUrl");
   const modelInput = $("pwaTtsModel");
   const voiceInput = $("pwaTtsVoiceId");
   const studioWrap = $("pwaVoiceStudioWrap");
-  const voicePresets = $("pwaTtsVoicePresets");
+  const geminiPresets = $("pwaTtsVoicePresets");
+  const qwenPresets = $("pwaQwenVoicePresets");
+  const activeBadge = $("voiceActiveProviderBadge");
+  const studioPill = $("voiceStudioProviderPill");
+  const studioHeading = $("voiceStudioHeading");
+  const previewWrap = $("pwaStudioPreviewTextWrap");
   if (baseUrlInput) {
     baseUrlInput.placeholder = isOpenAi
       ? "https://api.openai.com/v1"
-      : "留空默认 https://generativelanguage.googleapis.com";
+      : isQwen
+        ? "留空默认 https://dashscope.aliyuncs.com（国际版填 dashscope-intl）"
+        : "留空默认 https://generativelanguage.googleapis.com";
   }
-  if (modelInput) modelInput.placeholder = isOpenAi ? "tts-1" : "gemini-3.8-flash-tts";
+  if (modelInput) {
+    modelInput.placeholder = isOpenAi
+      ? "tts-1"
+      : isQwen
+        ? "qwen3-tts-instruct-flash / qwen3-tts-vd-2026-01-26"
+        : "gemini-3.8-flash-tts";
+  }
   if (voiceInput) {
-    voiceInput.placeholder = isOpenAi ? "nova / shimmer / alloy" : "Leda / Aoede / Achernar / voice_...";
+    voiceInput.placeholder = isOpenAi
+      ? "nova / shimmer / alloy"
+      : isQwen
+        ? "Cherry / Chelsie / qwen3-tts-vd-..."
+        : "Leda / Aoede / Achernar / voice_...";
   }
   if (studioWrap) studioWrap.style.display = isOpenAi ? "none" : "";
-  if (voicePresets) voicePresets.style.display = isOpenAi ? "none" : "";
+  if (geminiPresets) geminiPresets.style.display = provider === "gemini-tts" ? "" : "none";
+  if (qwenPresets) qwenPresets.style.display = isQwen ? "" : "none";
+  if (previewWrap) previewWrap.style.display = isQwen ? "" : "none";
+  if (activeBadge) {
+    activeBadge.textContent = isQwen ? "Qwen3-TTS · 百炼" : isOpenAi ? "OpenAI TTS" : "Gemini 3.8 TTS";
+  }
+  if (studioPill) {
+    studioPill.textContent = isQwen ? "Qwen3-TTS 中文捏声/复刻" : isOpenAi ? "OpenAI 模式" : "Gemini 3.8 捏声/微调";
+  }
+  if (studioHeading) {
+    studioHeading.textContent = isQwen
+      ? "Qwen3-TTS 专属声线工坊（中文捏声 VoiceDesign / 云端音频复刻）"
+      : "Gemini 3.8 专属声线工坊（文字捏声 Voice Design / 微调 Remix）";
+  }
+  updatePwaStudioModeUi();
 }
 
 function updatePwaStudioModeUi() {
+  const provider = String($("pwaTtsProvider")?.value || "gemini-tts");
   const mode = String($("pwaStudioMode")?.value || "design");
   const wrap = $("pwaStudioBaseVoiceWrap");
+  const designFields = $("pwaStudioDesignFields");
+  const cloneHint = $("pwaStudioCloneHint");
+  const previewWrap = $("pwaStudioPreviewTextWrap");
   const promptEl = $("pwaStudioPrompt");
   if (wrap) wrap.style.display = mode === "remix" ? "" : "none";
+  if (designFields) designFields.style.display = mode === "clone" ? "none" : "";
+  if (cloneHint) cloneHint.style.display = mode === "clone" ? "" : "none";
+  if (previewWrap) previewWrap.style.display = provider === "qwen-tts" && mode === "design" ? "" : "none";
   if (mode === "remix" && $("pwaStudioBaseVoice") && !$("pwaStudioBaseVoice").value.trim()) {
     $("pwaStudioBaseVoice").value = $("pwaTtsVoiceId")?.value.trim() || "Leda";
   }
@@ -5387,6 +5551,10 @@ function updatePwaTtsFallbackVisibility() {
     if (urlInput) urlInput.placeholder = "https://api.openai.com/v1";
     if (modelInput) modelInput.placeholder = "tts-1";
     if (voiceInput) voiceInput.placeholder = "nova / shimmer / alloy";
+  } else if (type === "qwen-tts") {
+    if (urlInput) urlInput.placeholder = "留空默认 https://dashscope.aliyuncs.com";
+    if (modelInput) modelInput.placeholder = "qwen3-tts-instruct-flash";
+    if (voiceInput) voiceInput.placeholder = "Cherry / Chelsie / qwen3-tts-...";
   } else {
     if (urlInput) urlInput.placeholder = "留空默认 https://generativelanguage.googleapis.com";
     if (modelInput) modelInput.placeholder = "gemini-3.8-flash-tts";
@@ -5505,6 +5673,8 @@ function renderPwaConfig() {
   fallbackList.innerHTML = draft.llm.fallbacks.length > 0
     ? draft.llm.fallbacks.map((endpoint, index) => pwaEndpointHtml(endpoint, "fallback", index)).join("")
     : `<div class="pwa-approval-empty">尚未添加备用模型。主模型不可用或返回可重试错误时，将没有 Fallback 可切换。</div>`;
+  enhanceAllNativeSelects($("pwaPrimaryEndpoint"));
+  enhanceAllNativeSelects(fallbackList);
 
   $("pwaRequestTimeoutMs").value = String(retry.requestTimeoutMs);
   $("pwaRetryCount").value = String(retry.retryCount);
@@ -5525,34 +5695,70 @@ function renderPwaConfig() {
     $("pwaTtsEnabled").checked = Boolean(t.enabled);
     $("pwaTtsAutoPlay").checked = Boolean(t.autoPlay);
     $("pwaTtsProvider").value = t.provider || "gemini-tts";
+    syncNativeSelect($("pwaTtsProvider"));
     $("pwaTtsEmotionMode").value = t.emotionMode || "local";
+    syncNativeSelect($("pwaTtsEmotionMode"));
     $("pwaTtsBaseUrl").value = t.baseUrl || "";
     $("pwaTtsApiKey").value = t.apiKey || "";
-    $("pwaTtsApiKey").placeholder = t.hasStoredKey
-      ? "留空将保留已保存的 API Key"
-      : "粘贴 Gemini 或 OpenAI 兼容 API Key";
+    if ($("pwaTtsCredentialId")) {
+      $("pwaTtsCredentialId").innerHTML = buildApiProfileSelectOptionsHtml(
+        t.credentialId || "",
+        "手动填写下方 URL 与 Key"
+      );
+      $("pwaTtsCredentialId").value = t.credentialId || "";
+      syncNativeSelect($("pwaTtsCredentialId"));
+    }
+    const linkedTtsProf = getApiProfileById(t.credentialId);
+    $("pwaTtsApiKey").placeholder = linkedTtsProf
+      ? `已引用「${linkedTtsProf.name}」的加密 Key（留空即复用）`
+      : t.hasStoredKey
+        ? "留空将保留已保存的 API Key"
+        : "粘贴 DashScope / Gemini / OpenAI API Key";
     const keyHint = $("pwaTtsKeyHint");
     if (keyHint) {
-      keyHint.className = `pwa-key-hint ${t.hasStoredKey ? "has-key" : ""}`;
-      keyHint.textContent = t.hasStoredKey
-        ? `已保存语音 API Key：${t.apiKeyHint || "••••"}（更换服务域名时需重填）`
-        : "未保存语音 API Key";
+      keyHint.className = `pwa-key-hint ${linkedTtsProf || t.hasStoredKey ? "has-key" : ""}`;
+      keyHint.textContent = linkedTtsProf
+        ? `已绑定凭证「${linkedTtsProf.name}」${linkedTtsProf.apiKeyHint || "••••"}（切服务商免重填）`
+        : t.hasStoredKey
+          ? `已保存语音 API Key：${t.apiKeyHint || "••••"}（建议在「API 总览」入库以防切域名丢失）`
+          : "未保存语音 API Key";
     }
-    $("pwaTtsModel").value = t.model || (t.provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts");
-    $("pwaTtsVoiceId").value = t.voiceId || (t.provider === "openai-tts" ? "nova" : "Leda");
+    $("pwaTtsModel").value =
+      t.model ||
+      (t.provider === "openai-tts"
+        ? "tts-1"
+        : t.provider === "qwen-tts"
+          ? "qwen3-tts-instruct-flash"
+          : "gemini-3.8-flash-tts");
+    $("pwaTtsVoiceId").value =
+      t.voiceId || (t.provider === "openai-tts" ? "nova" : t.provider === "qwen-tts" ? "Cherry" : "Leda");
     $("pwaTtsBaseStyle").value = t.baseStyle || "";
     $("pwaTtsFallbackType").value = fb.type || "none";
+    syncNativeSelect($("pwaTtsFallbackType"));
+    if ($("pwaTtsFallbackCredentialId")) {
+      $("pwaTtsFallbackCredentialId").innerHTML = buildApiProfileSelectOptionsHtml(
+        fb.credentialId || "",
+        "手动填写下方 URL 与 Key"
+      );
+      $("pwaTtsFallbackCredentialId").value = fb.credentialId || "";
+      syncNativeSelect($("pwaTtsFallbackCredentialId"));
+    }
+    const linkedFbProf = getApiProfileById(fb.credentialId);
     $("pwaTtsFallbackUrl").value = fb.baseUrl || "";
     $("pwaTtsFallbackKey").value = fb.apiKey || "";
-    $("pwaTtsFallbackKey").placeholder = fb.hasStoredKey
-      ? "留空将保留已保存的备用 API Key"
-      : "粘贴备用服务 API Key";
+    $("pwaTtsFallbackKey").placeholder = linkedFbProf
+      ? `已引用「${linkedFbProf.name}」的加密 Key（留空即复用）`
+      : fb.hasStoredKey
+        ? "留空将保留已保存的备用 API Key"
+        : "粘贴备用服务 API Key";
     const fbHint = $("pwaTtsFallbackKeyHint");
     if (fbHint) {
-      fbHint.className = `pwa-key-hint ${fb.hasStoredKey ? "has-key" : ""}`;
-      fbHint.textContent = fb.hasStoredKey
-        ? `已保存备用 Key：${fb.apiKeyHint || "••••"}`
-        : "未保存备用 API Key";
+      fbHint.className = `pwa-key-hint ${linkedFbProf || fb.hasStoredKey ? "has-key" : ""}`;
+      fbHint.textContent = linkedFbProf
+        ? `已绑定凭证「${linkedFbProf.name}」${linkedFbProf.apiKeyHint || "••••"}`
+        : fb.hasStoredKey
+          ? `已保存备用 Key：${fb.apiKeyHint || "••••"}`
+          : "未保存备用 API Key";
     }
     $("pwaTtsFallbackModel").value = fb.model || "tts-1";
     $("pwaTtsFallbackVoice").value = fb.voiceId || "nova";
@@ -5589,9 +5795,14 @@ function renderPwaConfig() {
   } else {
     meta.textContent = "尚未写入 R2 加密运行时配置";
   }
+  if ($("btnSaveApiConfig")) {
+    $("btnSaveApiConfig").disabled = !canSave;
+    $("btnSaveApiConfig").title = canSave ? "" : "需要先配置 S3/R2 与本地 pwaConfigKey";
+  }
   renderPwaLocalDevSync();
   renderPwaHealth();
   renderPwaOnboarding();
+  if (typeof renderApiOverview === "function") renderApiOverview();
   renderConsoleOverview();
   renderSpatialStepper();
   loadDesktopPushSubscribers({ silent: true }).catch(() => {});
@@ -6107,11 +6318,23 @@ async function savePwaConfigFromForm() {
     apiKey: endpoint.apiKey.trim(),
     model: endpoint.model.trim(),
     enabled: Boolean(endpoint.enabled),
+    credentialId: endpoint.credentialId ? String(endpoint.credentialId).trim() : null,
     keepExistingKey: Boolean(endpoint.hasStoredKey)
+  });
+  const profilePayload = (profile) => ({
+    id: profile.id,
+    name: profile.name.trim(),
+    kind: profile.kind,
+    baseUrl: profile.baseUrl.trim(),
+    ...(profile.apiKey.trim() ? { apiKey: profile.apiKey.trim() } : {}),
+    keepExistingKey: Boolean(profile.hasStoredKey),
+    cachedModels: Array.isArray(profile.cachedModels) ? profile.cachedModels : [],
+    modelsFetchedAt: profile.modelsFetchedAt || null
   });
   const payload = {
     pwaUrl: draft.pwaUrl.trim(),
     summaryEndpointId: String(draft.summaryEndpointId || "").trim() || null,
+    apiProfiles: Array.isArray(draft.apiProfiles) ? draft.apiProfiles.map(profilePayload) : [],
     auth: { enabled: Boolean(draft.auth.enabled) },
     llm: {
       primary: endpointPayload(draft.llm.primary),
@@ -6132,9 +6355,22 @@ async function savePwaConfigFromForm() {
             provider: draft.tts.provider,
             baseUrl: draft.tts.baseUrl.trim(),
             ...(draft.tts.apiKey.trim() ? { apiKey: draft.tts.apiKey.trim() } : {}),
+            credentialId: draft.tts.credentialId ? String(draft.tts.credentialId).trim() : null,
             keepExistingKey: Boolean(draft.tts.hasStoredKey),
-            model: draft.tts.model.trim() || (draft.tts.provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
-            voiceId: draft.tts.voiceId.trim() || (draft.tts.provider === "openai-tts" ? "nova" : "Leda"),
+            model:
+              draft.tts.model.trim() ||
+              (draft.tts.provider === "openai-tts"
+                ? "tts-1"
+                : draft.tts.provider === "qwen-tts"
+                  ? "qwen3-tts-instruct-flash"
+                  : "gemini-3.8-flash-tts"),
+            voiceId:
+              draft.tts.voiceId.trim() ||
+              (draft.tts.provider === "openai-tts"
+                ? "nova"
+                : draft.tts.provider === "qwen-tts"
+                  ? "Cherry"
+                  : "Leda"),
             baseStyle: draft.tts.baseStyle.trim(),
             emotionMode: draft.tts.emotionMode || "local",
             fallback: {
@@ -6143,6 +6379,9 @@ async function savePwaConfigFromForm() {
               ...(draft.tts.fallback.apiKey.trim()
                 ? { apiKey: draft.tts.fallback.apiKey.trim() }
                 : {}),
+              credentialId: draft.tts.fallback.credentialId
+                ? String(draft.tts.fallback.credentialId).trim()
+                : null,
               keepExistingKey: Boolean(draft.tts.fallback.hasStoredKey),
               voiceId: draft.tts.fallback.voiceId.trim() || "nova",
               model: draft.tts.fallback.model.trim() || "tts-1"
@@ -6187,9 +6426,12 @@ async function savePwaConfigFromForm() {
   if (newPassword.trim()) payload.newPassword = newPassword;
   if (state.pwaClearPassword) payload.clearPassword = true;
 
-  const button = state.activeTab === "voice" && $("btnSaveVoiceConfig")
-    ? $("btnSaveVoiceConfig")
-    : $("btnSavePwaConfig");
+  const button =
+    state.activeTab === "voice" && $("btnSaveVoiceConfig")
+      ? $("btnSaveVoiceConfig")
+      : state.activeTab === "api" && $("btnSaveApiConfig")
+        ? $("btnSaveApiConfig")
+        : $("btnSavePwaConfig");
   await withPwaButtonBusy(button, "加密保存中…", async () => {
     try {
       const data = await api("/api/pwa/config", { method: "POST", body: JSON.stringify(payload) });
@@ -6270,6 +6512,7 @@ async function testPwaEndpointFromCard(card, button) {
           id: endpoint.id,
           baseUrl: endpoint.baseUrl,
           apiKey: endpoint.apiKey || undefined,
+          credentialId: endpoint.credentialId || undefined,
           model: endpoint.model
         }
       })
@@ -6627,6 +6870,19 @@ $("tab-pwa").addEventListener("change", (event) => {
   if (target.dataset.field === "enabled") {
     target.closest(".pwa-endpoint")?.classList.toggle("is-disabled", !target.checked);
   }
+  if (target.dataset.field === "credentialId") {
+    const card = target.closest(".pwa-endpoint");
+    const prof = getApiProfileById(target.value);
+    if (card && prof) {
+      const nextUrl = resolveProfileBaseUrlClient(prof, "llm");
+      const urlInput = card.querySelector('[data-field="baseUrl"]');
+      const keyInput = card.querySelector('[data-field="apiKey"]');
+      if (urlInput && nextUrl) urlInput.value = nextUrl;
+      if (keyInput) keyInput.value = "";
+      capturePwaForm();
+      renderPwaConfig();
+    }
+  }
   if (target.id === "pwaTtsProvider") {
     updatePwaTtsProviderUi();
   }
@@ -6650,6 +6906,52 @@ $("pwaTtsVoicePresets")?.addEventListener("click", (ev) => {
   if (!btn || !$("pwaTtsVoiceId")) return;
   $("pwaTtsVoiceId").value = btn.dataset.ttsVoicePreset || "";
   markPwaDirty();
+  renderLiveCompanionPreview(false);
+});
+
+$("pwaQwenVoicePresets")?.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-tts-voice-preset]");
+  if (!btn || !$("pwaTtsVoiceId")) return;
+  $("pwaTtsVoiceId").value = btn.dataset.ttsVoicePreset || "";
+  if (btn.dataset.ttsModelPreset && $("pwaTtsModel")) {
+    $("pwaTtsModel").value = btn.dataset.ttsModelPreset;
+  }
+  markPwaDirty();
+  renderLiveCompanionPreview(false);
+});
+
+const VOICE_STUDIO_RECIPES = {
+  mornye_izuna: {
+    zh: "清澈柔软的17岁二次元少女音色，声底像月光一样干净通透、带一丝轻柔气声与丝滑咬字，绝不沉稳老气；说到开心处或呼唤主人时尾音自然轻巧地上扬，带着小狐猫般明亮雀跃的元气甜度与亲昵黏人感。",
+    en: "A clear, light young East Asian female voice with translucent delicate head-voice resonance and zero mature heaviness. Calm and silky-soft when speaking gently, brightening effortlessly into nimble, cheerful upward inflections like an affectionate kitten-fox companion.",
+    preview: "刚才一直在帮你看着星图，时间过得真安静呀……诶？！主人回来啦！快看快看，猫猫今天也有超级认真地等你哦～",
+    baseStyle: "清透柔软的少女声音，安静时温柔贴耳，开心时尾音轻快灵动上扬"
+  },
+  izuna_bright: {
+    zh: "灵动元气的17岁甜美二次元少女音，声音清脆透亮、充满笑意与朝气，语调轻快富有弹性，带着小狐狸/小猫般满怀热忱的雀跃感与撒娇甜度，完全不刺耳也不老气。",
+    en: "A bright, crystalline, bubbly young East Asian female voice with feather-light head resonance, joyful bouncy melodic arcs, crisp playful articulation, and earnest affectionate energy.",
+    preview: "主人主人！猫猫刚刚学会了一招超厉害的新魔法，快夸夸我嘛～诶嘿嘿！",
+    baseStyle: "清脆元气的甜美少女语调，灵动俏皮充满笑意"
+  },
+  midnight_soft: {
+    zh: "轻柔细腻的年轻少女近耳声线，声音清甜软糯、带着淡淡空气感与温柔气声，语速舒缓治愈，像深夜窝在身旁轻声细语的亲密猫娘伴侣，温柔不压抑。",
+    en: "A tender, airy, close-mic young female voice with delicate breathy softness, clean sweet vowels, and an unhurried soothing late-night intimacy.",
+    preview: "都这么晚啦还不睡呀……快过来靠着猫猫歇一会儿，今晚什么都别想，好好做个美梦哦。",
+    baseStyle: "轻柔近耳的清甜少女气声，舒缓治愈的深夜陪伴感"
+  }
+};
+
+$("voiceStudioRecipeBar")?.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-studio-recipe]");
+  if (!btn) return;
+  const recipe = VOICE_STUDIO_RECIPES[btn.dataset.studioRecipe];
+  if (!recipe) return;
+  const isQwen = String($("pwaTtsProvider")?.value || "") === "qwen-tts";
+  if ($("pwaStudioPrompt")) $("pwaStudioPrompt").value = isQwen ? recipe.zh : recipe.en;
+  if ($("pwaStudioPreviewText")) $("pwaStudioPreviewText").value = recipe.preview;
+  if ($("pwaTtsBaseStyle")) $("pwaTtsBaseStyle").value = recipe.baseStyle;
+  markPwaDirty();
+  toast(`已填入「${btn.textContent.trim()}」配方`, "ok");
 });
 
 $("pwaTtsStylePresets")?.addEventListener("click", (ev) => {
@@ -6676,6 +6978,7 @@ $("btnTestPwaTts")?.addEventListener("click", async () => {
             provider: t.provider,
             baseUrl: t.baseUrl.trim(),
             ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {}),
+            ...(t.credentialId ? { credentialId: t.credentialId } : {}),
             model: t.model.trim(),
             voiceId: t.voiceId.trim(),
             baseStyle: t.baseStyle.trim(),
@@ -6706,27 +7009,49 @@ $("btnStudioCreateVoice")?.addEventListener("click", async () => {
   capturePwaForm();
   const t = state.pwaDraft.tts;
   const mode = String($("pwaStudioMode")?.value || "design");
-  const displayName = String($("pwaStudioDisplayName")?.value || "白洲月 · 伴侣声线").trim();
+  const provider = t.provider === "qwen-tts" ? "qwen-tts" : "gemini-tts";
+  const displayName = String($("pwaStudioDisplayName")?.value || "baizhouyue_v1").trim();
   const description = String($("pwaStudioPrompt")?.value || "").trim();
+  const previewText = String($("pwaStudioPreviewText")?.value || "").trim();
   const baseVoice = String($("pwaStudioBaseVoice")?.value || "").trim();
-  if (!description) {
+
+  if (mode === "clone") {
+    if (provider !== "qwen-tts") {
+      toast("云端音频复刻请先在「语音引擎」将主服务商切换为 Qwen3-TTS（阿里云百炼）", "warn");
+      return;
+    }
+    if (!state.voiceAnalyzeFile?.base64) {
+      toast("请先在下方「参考音频舱」上传 3~15 秒清晰角色干声片段", "warn");
+      return;
+    }
+  } else if (!description) {
     toast("请先填写声线画像描述或微调指令", "warn");
     return;
   }
+
   const btn = $("btnStudioCreateVoice");
   const resultEl = $("pwaStudioResult");
   const adoptBtn = $("btnStudioAdoptVoice");
-  await withPwaButtonBusy(btn, "正在捏声线…", async () => {
+  await withPwaButtonBusy(btn, mode === "clone" ? "正在云端复刻…" : "正在捏声线…", async () => {
     try {
       const data = await api("/api/pwa/tts/voices/create", {
         method: "POST",
         body: JSON.stringify({
+          provider,
           mode,
           baseUrl: t.baseUrl.trim(),
           ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {}),
-          model: t.model.trim() || "gemini-3.8-flash-tts",
+          ...(t.credentialId ? { credentialId: t.credentialId } : {}),
+          model: t.model.trim() || (provider === "qwen-tts" ? "qwen3-tts-vd-2026-01-26" : "gemini-3.8-flash-tts"),
           displayName,
           description,
+          ...(previewText ? { previewText } : {}),
+          ...(mode === "clone" && state.voiceAnalyzeFile
+            ? {
+                audioBase64: state.voiceAnalyzeFile.base64,
+                mimeType: state.voiceAnalyzeFile.mimeType
+              }
+            : {}),
           ...(mode === "remix" ? { baseVoice: baseVoice || t.voiceId.trim() || "Leda" } : {})
         })
       });
@@ -6735,12 +7060,17 @@ $("btnStudioCreateVoice")?.addEventListener("click", async () => {
       if (resultEl) {
         resultEl.className = `pwa-test-result ${r.ok ? "is-ok" : "is-error"}`;
         resultEl.textContent = r.ok
-          ? `生成成功 · ID: ${r.voiceId} · ${r.latencyMs || 0} ms`
+          ? `生成成功 · ID: ${r.voiceId}${r.targetModel ? ` · 模型: ${r.targetModel}` : ""} · ${r.latencyMs || 0} ms`
           : r.error || "声线生成失败";
       }
       if (adoptBtn) adoptBtn.style.display = r.ok && r.voiceId ? "" : "none";
       renderPwaTtsAudioPreview("pwaStudioAudio", r);
-      toast(r.ok ? `专属声线 ${r.voiceId} 已生成，可试听后一键采用` : r.error || "生成失败", r.ok ? "ok" : "warn");
+      toast(
+        r.ok
+          ? `专属声线 ${r.voiceId} 已就绪！点击「采用此声线 ID」即可一键配置`
+          : r.error || "生成失败",
+        r.ok ? "ok" : "warn"
+      );
     } catch (err) {
       if (resultEl) {
         resultEl.className = "pwa-test-result is-error";
@@ -6755,16 +7085,27 @@ $("btnStudioCreateVoice")?.addEventListener("click", async () => {
 
 $("btnStudioAdoptVoice")?.addEventListener("click", () => {
   const voiceId = state.pwaStudioResult?.voiceId;
+  const targetModel = state.pwaStudioResult?.targetModel;
   if (!voiceId || !$("pwaTtsVoiceId")) return;
   $("pwaTtsVoiceId").value = voiceId;
+  if (targetModel && $("pwaTtsModel")) {
+    $("pwaTtsModel").value = targetModel;
+  }
   markPwaDirty();
-  toast(`已将 ${voiceId} 填入音色 ID，记得保存并加密推送`, "ok");
+  renderLiveCompanionPreview(true);
+  toast(
+    targetModel
+      ? `已采用声线 ${voiceId} 并自动绑定模型 ${targetModel}，记得保存并加密推送`
+      : `已将 ${voiceId} 填入音色 ID，记得保存并加密推送`,
+    "ok"
+  );
 });
 
 $("btnStudioListVoices")?.addEventListener("click", async () => {
   if (!state.pwaDraft?.tts) return;
   capturePwaForm();
   const t = state.pwaDraft.tts;
+  const provider = t.provider === "qwen-tts" ? "qwen-tts" : "gemini-tts";
   const listEl = $("pwaStudioVoiceList");
   const btn = $("btnStudioListVoices");
   await withPwaButtonBusy(btn, "读取中…", async () => {
@@ -6772,8 +7113,10 @@ $("btnStudioListVoices")?.addEventListener("click", async () => {
       const data = await api("/api/pwa/tts/voices/list", {
         method: "POST",
         body: JSON.stringify({
+          provider,
           baseUrl: t.baseUrl.trim(),
-          ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {})
+          ...(t.apiKey.trim() ? { apiKey: t.apiKey.trim() } : {}),
+          ...(t.credentialId ? { credentialId: t.credentialId } : {})
         })
       });
       if (!data.ok) {
@@ -6783,7 +7126,7 @@ $("btnStudioListVoices")?.addEventListener("click", async () => {
       const voices = Array.isArray(data.voices) ? data.voices : [];
       if (!listEl) return;
       if (voices.length === 0) {
-        listEl.innerHTML = `<div class="muted" style="font-size:12px">当前项目下还没有保存过自定义 voice_... 声线。</div>`;
+        listEl.innerHTML = `<div class="muted" style="font-size:12px">当前云端账号下还没有保存过自定义声线。</div>`;
         return;
       }
       listEl.innerHTML = voices
@@ -6791,17 +7134,17 @@ $("btnStudioListVoices")?.addEventListener("click", async () => {
           (v) => `
           <div class="row between" style="padding:6px 10px;border:1px solid var(--border);border-radius:10px;gap:8px">
             <div style="min-width:0">
-              <div style="font-size:12.5px;font-weight:600">${esc(v.displayName || v.id)}</div>
-              <div class="muted mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(v.id)}${v.baseVoice ? ` · Remix from ${esc(v.baseVoice)}` : ""}</div>
+              <div style="font-size:12.5px;font-weight:600">${esc(v.displayName || v.id)}${v.kind ? ` <span class="badge" style="font-size:10px">${v.kind === "clone" ? "复刻" : "捏声"}</span>` : ""}</div>
+              <div class="muted mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(v.id)}${v.targetModel ? ` · ${esc(v.targetModel)}` : v.baseVoice ? ` · Remix from ${esc(v.baseVoice)}` : ""}</div>
             </div>
             <div class="row" style="gap:4px;flex:none">
-              <button type="button" class="btn-secondary btn-sm" data-studio-pick-voice="${esc(v.id)}">采用</button>
-              <button type="button" class="btn-ghost btn-sm" data-studio-remix-voice="${esc(v.id)}">再微调</button>
+              <button type="button" class="btn-secondary btn-sm" data-studio-pick-voice="${esc(v.id)}" data-studio-pick-model="${esc(v.targetModel || "")}">采用</button>
+              ${provider === "gemini-tts" ? `<button type="button" class="btn-ghost btn-sm" data-studio-remix-voice="${esc(v.id)}">再微调</button>` : ""}
             </div>
           </div>`
         )
         .join("");
-      toast(`已加载 ${voices.length} 个项目自定义声线`, "ok");
+      toast(`已加载 ${voices.length} 个云端自定义声线`, "ok");
     } catch (err) {
       toast("读取声线列表失败：" + err.message, "err");
     }
@@ -6812,15 +7155,21 @@ $("pwaStudioVoiceList")?.addEventListener("click", (ev) => {
   const pickBtn = ev.target.closest("[data-studio-pick-voice]");
   if (pickBtn && $("pwaTtsVoiceId")) {
     const vid = pickBtn.dataset.studioPickVoice;
+    const tModel = pickBtn.dataset.studioPickModel;
     $("pwaTtsVoiceId").value = vid;
+    if (tModel && $("pwaTtsModel")) $("pwaTtsModel").value = tModel;
     markPwaDirty();
-    toast(`已采用声线 ${vid}`, "ok");
+    renderLiveCompanionPreview(true);
+    toast(tModel ? `已采用 ${vid} 并同步模型 ${tModel}` : `已采用声线 ${vid}`, "ok");
     return;
   }
   const remixBtn = ev.target.closest("[data-studio-remix-voice]");
   if (remixBtn) {
     const vid = remixBtn.dataset.studioRemixVoice;
-    if ($("pwaStudioMode")) $("pwaStudioMode").value = "remix";
+    if ($("pwaStudioMode")) {
+      $("pwaStudioMode").value = "remix";
+      syncNativeSelect($("pwaStudioMode"));
+    }
     if ($("pwaStudioBaseVoice")) $("pwaStudioBaseVoice").value = vid;
     updatePwaStudioModeUi();
     toast(`已载入 ${vid} 作为 Remix 基准声线`, "ok");
@@ -6848,6 +7197,7 @@ $("btnTestPwaTtsFallback")?.addEventListener("click", async () => {
             type: fb.type,
             baseUrl: fb.baseUrl.trim(),
             ...(fb.apiKey.trim() ? { apiKey: fb.apiKey.trim() } : {}),
+            ...(fb.credentialId ? { credentialId: fb.credentialId } : {}),
             model: fb.model.trim(),
             voiceId: fb.voiceId.trim()
           }
@@ -7707,6 +8057,7 @@ function clearVoiceAnalyzeSelection() {
     audio.style.display = "none";
   }
   if ($("btnAnalyzeVoiceClip")) $("btnAnalyzeVoiceClip").disabled = true;
+  if ($("btnCloneClipToQwen")) $("btnCloneClipToQwen").disabled = true;
   if ($("btnClearVoiceClip")) $("btnClearVoiceClip").style.display = "none";
   if ($("voiceAnalyzeInput")) $("voiceAnalyzeInput").value = "";
 }
@@ -7743,6 +8094,7 @@ function loadVoiceAnalyzeFile(file) {
       audio.style.display = "";
     }
     if ($("btnAnalyzeVoiceClip")) $("btnAnalyzeVoiceClip").disabled = false;
+    if ($("btnCloneClipToQwen")) $("btnCloneClipToQwen").disabled = false;
     if ($("btnClearVoiceClip")) $("btnClearVoiceClip").style.display = "";
   };
   reader.onerror = () => toast("读取音频文件失败，请重试", "err");
@@ -7981,7 +8333,95 @@ function initVoiceAndExpressionEvents() {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
     if (target.id === "voiceAnalyzeInput") return;
-    if (target.id === "pwaTtsProvider") updatePwaTtsProviderUi();
+    if (target.id === "pwaTtsCredentialId") {
+      const prof = getApiProfileById(target.value);
+      if (prof) {
+        const prov = String($("pwaTtsProvider")?.value || "gemini-tts");
+        const slot = prov === "qwen-tts" ? "tts-qwen" : prov === "openai-tts" ? "tts-openai" : "tts-gemini";
+        const resolved = resolveProfileBaseUrlClient(prof, slot);
+        if ($("pwaTtsBaseUrl")) $("pwaTtsBaseUrl").value = resolved;
+        if ($("pwaTtsApiKey")) $("pwaTtsApiKey").value = "";
+        if (state.pwaDraft?.tts) {
+          state.pwaDraft.tts.credentialId = prof.id;
+          state.pwaDraft.tts.baseUrl = resolved;
+          state.pwaDraft.tts.apiKey = "";
+        }
+        renderPwaConfig();
+      }
+      markPwaDirty();
+      return;
+    }
+    if (target.id === "pwaTtsFallbackCredentialId") {
+      const prof = getApiProfileById(target.value);
+      if (prof) {
+        const fbType = String($("pwaTtsFallbackType")?.value || "gemini-tts");
+        const slot = fbType === "qwen-tts" ? "tts-qwen" : fbType === "openai-tts" ? "tts-openai" : "tts-gemini";
+        const resolved = resolveProfileBaseUrlClient(prof, slot);
+        if ($("pwaTtsFallbackUrl")) $("pwaTtsFallbackUrl").value = resolved;
+        if ($("pwaTtsFallbackKey")) $("pwaTtsFallbackKey").value = "";
+        if (state.pwaDraft?.tts?.fallback) {
+          state.pwaDraft.tts.fallback.credentialId = prof.id;
+          state.pwaDraft.tts.fallback.baseUrl = resolved;
+          state.pwaDraft.tts.fallback.apiKey = "";
+        }
+        renderPwaConfig();
+      }
+      markPwaDirty();
+      return;
+    }
+    if (target.id === "pwaTtsProvider") {
+      const nextProv = String(target.value || "gemini-tts");
+      const baseEl = $("pwaTtsBaseUrl");
+      const modelEl = $("pwaTtsModel");
+      const voiceEl = $("pwaTtsVoiceId");
+      const credEl = $("pwaTtsCredentialId");
+      const wantedKind = nextProv === "qwen-tts" ? "dashscope" : nextProv === "openai-tts" ? "openai" : "gemini";
+      const matchedProf = (state.pwaDraft?.apiProfiles || []).find(
+        (p) => p.kind === wantedKind && (p.hasStoredKey || p.apiKey)
+      );
+      if (matchedProf && credEl) {
+        credEl.value = matchedProf.id;
+        syncNativeSelect(credEl);
+        const slot = nextProv === "qwen-tts" ? "tts-qwen" : nextProv === "openai-tts" ? "tts-openai" : "tts-gemini";
+        if (baseEl) baseEl.value = resolveProfileBaseUrlClient(matchedProf, slot);
+        if ($("pwaTtsApiKey")) $("pwaTtsApiKey").value = "";
+      } else if (baseEl && baseEl.value.trim()) {
+        const cur = baseEl.value.trim().toLowerCase();
+        const mismatch =
+          (nextProv === "qwen-tts" && (cur.includes("googleapis.com") || cur.includes("openai.com") || cur.includes("127.0.0.1"))) ||
+          (nextProv === "gemini-tts" && (cur.includes("aliyuncs.com") || cur.includes("openai.com") || cur.includes("127.0.0.1"))) ||
+          (nextProv === "openai-tts" && (cur.includes("aliyuncs.com") || cur.includes("googleapis.com")));
+        if (mismatch) baseEl.value = "";
+        if (credEl && credEl.value) {
+          const curProf = getApiProfileById(credEl.value);
+          if (curProf && curProf.kind !== wantedKind && curProf.kind !== "openai-compat") {
+            credEl.value = "";
+            syncNativeSelect(credEl);
+          }
+        }
+      }
+      if (modelEl) {
+        const cm = modelEl.value.trim();
+        if (nextProv === "qwen-tts" && (!cm || /^gemini-|^tts-/i.test(cm))) {
+          modelEl.value = "qwen3-tts-instruct-flash";
+        } else if (nextProv === "gemini-tts" && (!cm || /^qwen|^tts-/i.test(cm))) {
+          modelEl.value = "gemini-3.8-flash-tts";
+        } else if (nextProv === "openai-tts" && (!cm || /^qwen|^gemini-/i.test(cm))) {
+          modelEl.value = "tts-1";
+        }
+      }
+      if (voiceEl) {
+        const cv = voiceEl.value.trim();
+        const geminiSet = new Set(["Leda", "Aoede", "Achernar", "Vindemiatrix", "Zephyr", "Sulafat", "Kore"]);
+        const qwenSet = new Set(["Cherry", "Serena", "Chelsie", "Nini", "Momo", "Vivian"]);
+        if (nextProv === "qwen-tts" && (!cv || geminiSet.has(cv) || cv.startsWith("voice_"))) {
+          voiceEl.value = "Cherry";
+        } else if (nextProv === "gemini-tts" && (!cv || qwenSet.has(cv) || cv.startsWith("qwen"))) {
+          voiceEl.value = "Leda";
+        }
+      }
+      updatePwaTtsProviderUi();
+    }
     if (target.id === "pwaStudioMode") {
       updatePwaStudioModeUi();
       return;
@@ -8001,7 +8441,62 @@ function initVoiceAndExpressionEvents() {
 
   $("btnSaveVoiceConfig")?.addEventListener("click", savePwaConfigFromForm);
   $("btnVoiceJumpPwa")?.addEventListener("click", () => switchTab("pwa"));
+  $("btnVoiceJumpApi")?.addEventListener("click", () => switchTab("api"));
   $("btnPwaJumpVoice")?.addEventListener("click", () => switchTab("voice"));
+
+  // Modular Voice Mini-Console Switcher
+  const VOICE_MOD_ORDER = ["engine", "studio", "expression", "push"];
+  const switchVoiceModule = (modName) => {
+    const next = VOICE_MOD_ORDER.includes(modName) ? modName : "engine";
+    state.voiceSubModule = next;
+    try { localStorage.setItem("cs_voice_module", next); } catch {}
+    const idx = VOICE_MOD_ORDER.indexOf(next);
+    if ($("voiceModuleSlider")) {
+      $("voiceModuleSlider").style.transform = `translateX(${idx * 100}%)`;
+    }
+    document.querySelectorAll("#voiceModuleBar .voice-mod-btn").forEach((btn) => {
+      const active = btn.dataset.voiceMod === next;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    document.querySelectorAll("#tab-voice .voice-module-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.voicePane === next);
+    });
+    if (next === "expression") {
+      updateRangeFill($("exprStickerProb"));
+      updateRangeFill($("exprVoiceProb"));
+    }
+    if (next === "push") {
+      loadDesktopPushSubscribers({ silent: true }).catch(() => {});
+    }
+  };
+  $("voiceModuleBar")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-voice-mod]");
+    if (btn) switchVoiceModule(btn.dataset.voiceMod);
+  });
+  document.querySelectorAll("[data-voice-mod-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => switchVoiceModule(btn.dataset.voiceModJump));
+  });
+  switchVoiceModule(state.voiceSubModule || "engine");
+
+  // 1-click direct Qwen3-TTS Voice Cloning from the Reference Audio Pod
+  $("btnCloneClipToQwen")?.addEventListener("click", async () => {
+    if (!state.voiceAnalyzeFile?.base64) {
+      toast("请先上传 3~15 秒清晰参考音频片段", "warn");
+      return;
+    }
+    if ($("pwaTtsProvider") && $("pwaTtsProvider").value !== "qwen-tts") {
+      $("pwaTtsProvider").value = "qwen-tts";
+      syncNativeSelect($("pwaTtsProvider"));
+      updatePwaTtsProviderUi();
+    }
+    if ($("pwaStudioMode")) {
+      $("pwaStudioMode").value = "clone";
+      syncNativeSelect($("pwaStudioMode"));
+      updatePwaStudioModeUi();
+    }
+    $("btnStudioCreateVoice")?.click();
+  });
 
   $("btnGenerateVapidKeys")?.addEventListener("click", async () => {
     const hasExisting = Boolean(state.pwaDraft?.webPush?.hasPrivateKey);
@@ -8101,6 +8596,1040 @@ function initSpatialMicroInteractions() {
   );
 }
 
+// ---- API Overview Tab (Encrypted Credential Vault + Slot Map) & Smart Model Combobox ----
+
+const API_PROFILE_KIND_META = {
+  dashscope: { label: "阿里云百炼", cls: "topic", defaultUrl: "https://dashscope.aliyuncs.com" },
+  gemini: { label: "Google Gemini", cls: "core", defaultUrl: "https://generativelanguage.googleapis.com" },
+  openai: { label: "OpenAI 官方", cls: "ok", defaultUrl: "https://api.openai.com/v1" },
+  "openai-compat": { label: "OpenAI 兼容", cls: "", defaultUrl: "" }
+};
+
+const API_PROFILE_QUICK_PRESETS = [
+  { id: "dashscope-cn", label: "阿里云百炼 (北京)", kind: "dashscope", name: "阿里云百炼 DashScope", baseUrl: "https://dashscope.aliyuncs.com" },
+  { id: "dashscope-intl", label: "阿里云百炼 (国际)", kind: "dashscope", name: "阿里云百炼 (国际)", baseUrl: "https://dashscope-intl.aliyuncs.com" },
+  { id: "gemini-official", label: "Google Gemini 官方", kind: "gemini", name: "Google Gemini 官方", baseUrl: "https://generativelanguage.googleapis.com" },
+  { id: "openai-official", label: "OpenAI 官方", kind: "openai", name: "OpenAI 官方", baseUrl: "https://api.openai.com/v1" },
+  { id: "deepseek", label: "DeepSeek", kind: "openai-compat", name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
+  { id: "openrouter", label: "OpenRouter", kind: "openai-compat", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
+  { id: "siliconflow", label: "硅基流动", kind: "openai-compat", name: "硅基流动", baseUrl: "https://api.siliconflow.cn/v1" }
+];
+
+const CURATED_MODELS_CLIENT = {
+  dashscope: {
+    tts: [
+      { id: "qwen3-tts-instruct-flash", group: "preset", tag: "指令情绪 TTS" },
+      { id: "qwen3-tts-flash", group: "preset", tag: "标准 TTS" },
+      { id: "qwen3-tts-vd-2026-01-26", group: "preset", tag: "捏声定制 VD" },
+      { id: "qwen3-tts-vc-2026-01-22", group: "preset", tag: "声音复刻 VC" },
+      { id: "qwen-audio-3.1-tts-flash", group: "preset", tag: "3.1 统一语音" }
+    ],
+    llm: [
+      { id: "qwen-plus", group: "preset", tag: "对话推荐" },
+      { id: "qwen-turbo", group: "preset", tag: "轻量摘要" },
+      { id: "qwen-max", group: "preset", tag: "旗舰对话" },
+      { id: "qwen-vl-max", group: "preset", tag: "多模态" }
+    ]
+  },
+  gemini: {
+    tts: [
+      { id: "gemini-3.8-flash-tts", group: "preset", tag: "3.8 语音推荐" },
+      { id: "gemini-3.8-pro-tts", group: "preset", tag: "3.8 Pro 语音" },
+      { id: "gemini-2.5-flash-preview-tts", group: "preset", tag: "2.5 Flash TTS" },
+      { id: "gemini-2.5-pro-preview-tts", group: "preset", tag: "2.5 Pro TTS" }
+    ],
+    llm: [
+      { id: "gemini-2.5-flash", group: "preset", tag: "轻量多模态" },
+      { id: "gemini-2.5-pro", group: "preset", tag: "旗舰推理" },
+      { id: "gemini-2.5-flash-lite", group: "preset", tag: "省流提炼" }
+    ]
+  },
+  openai: {
+    tts: [
+      { id: "gpt-4o-mini-tts", group: "preset", tag: "情感 TTS" },
+      { id: "tts-1", group: "preset", tag: "低延迟 TTS" },
+      { id: "tts-1-hd", group: "preset", tag: "高清 TTS" }
+    ],
+    llm: [
+      { id: "gpt-4.1", group: "preset", tag: "旗舰对话" },
+      { id: "gpt-4.1-mini", group: "preset", tag: "轻量提炼" },
+      { id: "gpt-4o", group: "preset", tag: "多模态" },
+      { id: "gpt-4o-mini", group: "preset", tag: "高速轻量" }
+    ]
+  },
+  "openai-compat": {
+    tts: [
+      { id: "gpt-4o-mini-tts", group: "preset", tag: "兼容 TTS" },
+      { id: "tts-1", group: "preset", tag: "标准 TTS" }
+    ],
+    llm: [
+      { id: "gemini-2.5-flash", group: "preset", tag: "常用" },
+      { id: "deepseek-chat", group: "preset", tag: "DeepSeek" },
+      { id: "gpt-4o-mini", group: "preset", tag: "轻量" }
+    ]
+  }
+};
+
+state.modelCatalogCache = state.modelCatalogCache || {};
+let activeModelCombo = null;
+
+function inferClientProfileKind(baseUrl, providerHint) {
+  if (providerHint === "qwen-tts" || providerHint === "dashscope") return "dashscope";
+  if (providerHint === "gemini-tts" || providerHint === "gemini") return "gemini";
+  if (providerHint === "openai-tts" || providerHint === "openai") {
+    return !baseUrl || /api\.openai\.com/i.test(baseUrl) ? "openai" : "openai-compat";
+  }
+  const u = String(baseUrl || "").toLowerCase();
+  if (u.includes("dashscope")) return "dashscope";
+  if (u.includes("generativelanguage.googleapis.com")) return "gemini";
+  if (u.includes("api.openai.com")) return "openai";
+  return "openai-compat";
+}
+
+function getModelComboContext(wrap) {
+  const type = wrap?.dataset?.modelCombo || "";
+  const draft = state.pwaDraft;
+  if (type === "tts-primary" || type === "api-slot-tts") {
+    const prov = String($("pwaTtsProvider")?.value || draft?.tts?.provider || "gemini-tts");
+    const credId = String(draft?.tts?.credentialId || $("pwaTtsCredentialId")?.value || "").trim();
+    const prof = getApiProfileById(credId);
+    const baseUrl = String(draft?.tts?.baseUrl || $("pwaTtsBaseUrl")?.value || prof?.baseUrl || "").trim();
+    const apiKey = String(draft?.tts?.apiKey || $("pwaTtsApiKey")?.value || prof?.apiKey || "").trim();
+    const kind = prof?.kind || inferClientProfileKind(baseUrl, prov);
+    return { purpose: "tts", track: "tts", credentialId: credId, kind, baseUrl, apiKey, profile: prof };
+  }
+  if (type === "tts-fallback" || type === "api-slot-tts-fallback") {
+    const prov = String($("pwaTtsFallbackType")?.value || draft?.tts?.fallback?.type || "gemini-tts");
+    const credId = String(draft?.tts?.fallback?.credentialId || $("pwaTtsFallbackCredentialId")?.value || "").trim();
+    const prof = getApiProfileById(credId);
+    const baseUrl = String(draft?.tts?.fallback?.baseUrl || $("pwaTtsFallbackUrl")?.value || prof?.baseUrl || "").trim();
+    const apiKey = String(draft?.tts?.fallback?.apiKey || $("pwaTtsFallbackKey")?.value || prof?.apiKey || "").trim();
+    const kind = prof?.kind || inferClientProfileKind(baseUrl, prov);
+    return { purpose: "tts", track: "tts-fallback", credentialId: credId, kind, baseUrl, apiKey, profile: prof };
+  }
+  const epId = wrap?.dataset?.endpointId || wrap?.closest(".pwa-endpoint")?.dataset?.endpointId || "";
+  const allEps = draft ? [draft.llm.primary, ...(draft.llm.fallbacks || [])] : [];
+  const ep = allEps.find((x) => x.id === epId) || draft?.llm?.primary;
+  const card = wrap?.closest(".pwa-endpoint");
+  const credId = String(
+    card?.querySelector('[data-field="credentialId"]')?.value ?? ep?.credentialId ?? ""
+  ).trim();
+  const prof = getApiProfileById(credId);
+  const baseUrl = String(
+    card?.querySelector('[data-field="baseUrl"]')?.value ?? ep?.baseUrl ?? prof?.baseUrl ?? ""
+  ).trim();
+  const apiKey = String(
+    card?.querySelector('[data-field="apiKey"]')?.value ?? ep?.apiKey ?? prof?.apiKey ?? ""
+  ).trim();
+  const kind = prof?.kind || inferClientProfileKind(baseUrl);
+  return { purpose: "llm", track: "llm", endpointId: ep?.id || epId, credentialId: credId, kind, baseUrl, apiKey, profile: prof };
+}
+
+function getComboOptionsForContext(ctx) {
+  const seen = new Set();
+  const list = [];
+  const cacheKey = ctx.credentialId
+    ? `cred:${ctx.credentialId}:${ctx.purpose}`
+    : `url:${ctx.kind}:${ctx.baseUrl}:${ctx.purpose}`;
+  const cached = state.modelCatalogCache[cacheKey];
+  if (cached && Array.isArray(cached.models)) {
+    for (const m of cached.models) {
+      if (!m?.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      list.push(m);
+    }
+  }
+  if (ctx.profile && Array.isArray(ctx.profile.cachedModels) && ctx.profile.cachedModels.length) {
+    const scored = [...ctx.profile.cachedModels].sort((a, b) => {
+      const score = (id) => {
+        if (ctx.purpose === "tts") return /tts|audio|speech|voice|cosyvoice/i.test(id) ? 0 : 2;
+        if (/embedding|whisper|dall-e|imagen|veo|tts|moderation|rerank/i.test(id)) return 3;
+        if (/gemini-3|gemini-2\.5|gpt-4\.1|gpt-4o|claude|deepseek|qwen3|qwen-max|qwen-plus/i.test(id)) return 0;
+        return 1;
+      };
+      const d = score(a) - score(b);
+      return d !== 0 ? d : a.localeCompare(b);
+    });
+    for (const id of scored) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const isTtsModel = /tts|audio|speech|voice|cosyvoice/i.test(id);
+      const tag = isTtsModel
+        ? "语音"
+        : /flash|lite|mini|turbo/i.test(id)
+          ? "轻量"
+          : /pro|max|opus|sonnet/i.test(id)
+            ? "旗舰"
+            : undefined;
+      list.push({ id, group: "live", ...(tag ? { tag } : {}) });
+    }
+  }
+  const presetBucket = CURATED_MODELS_CLIENT[ctx.kind] || CURATED_MODELS_CLIENT["openai-compat"];
+  const presets = ctx.purpose === "tts" ? presetBucket.tts : presetBucket.llm;
+  for (const p of presets) {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      list.push(p);
+    }
+  }
+  return list;
+}
+
+function closeModelComboPortal() {
+  const portal = $("modelComboPortal");
+  if (portal) portal.remove();
+  activeModelCombo = null;
+}
+
+function renderModelComboPortalOptions() {
+  if (!activeModelCombo) return;
+  const { wrap, input, portal, isFiltering } = activeModelCombo;
+  if (!wrap.isConnected || !portal.isConnected) {
+    closeModelComboPortal();
+    return;
+  }
+  const ctx = getModelComboContext(wrap);
+  const allOptions = getComboOptionsForContext(ctx);
+  const currentVal = String(input.value || "").trim();
+  const query = isFiltering ? currentVal.toLowerCase() : "";
+  const filtered = query
+    ? allOptions.filter((m) => m.id.toLowerCase().includes(query) || (m.tag || "").toLowerCase().includes(query))
+    : allOptions;
+  const liveItems = filtered.filter((m) => m.group === "live");
+  const presetItems = filtered.filter((m) => m.group !== "live");
+
+  const renderGroup = (title, items) => {
+    if (!items.length) return "";
+    return (
+      `<div class="model-combo-group-label">${esc(title)}（${items.length}）</div>` +
+      items
+        .map(
+          (m) => `<button type="button" class="model-combo-opt ${m.id === currentVal ? "is-selected" : ""}" data-pick-model="${esc(m.id)}">
+            <span class="model-combo-opt-id">${esc(m.id)}</span>
+            ${m.id === currentVal ? `<span class="model-combo-opt-tag">当前</span>` : m.tag ? `<span class="model-combo-opt-tag">${esc(m.tag)}</span>` : ""}
+          </button>`
+        )
+        .join("")
+    );
+  };
+
+  const listEl = portal.querySelector(".model-combo-list");
+  if (listEl) {
+    if (!liveItems.length && !presetItems.length) {
+      listEl.innerHTML = `<div class="model-combo-empty">无匹配模型，可直接按回车使用自定义 ID「${esc(currentVal)}」</div>`;
+    } else {
+      listEl.innerHTML =
+        renderGroup("在线可用模型", liveItems) +
+        renderGroup("推荐预设模型", presetItems);
+    }
+  }
+  const countEl = portal.querySelector("[data-combo-foot-meta]");
+  if (countEl) {
+    const totalLive = allOptions.filter((m) => m.group === "live").length;
+    countEl.textContent = isFiltering && query
+      ? `筛选出 ${filtered.length}/${allOptions.length} 个`
+      : totalLive
+        ? `共 ${totalLive} 个实拉模型 · 打字可搜索`
+        : "点右侧刷新可在线拉取可用模型";
+  }
+  const showAllBtn = portal.querySelector("[data-portal-showall]");
+  if (showAllBtn) showAllBtn.hidden = !(isFiltering && query);
+}
+
+function positionModelComboPortal(wrap, portal) {
+  const rect = wrap.getBoundingClientRect();
+  const margin = 8;
+  const maxH = 296;
+  const spaceBelow = window.innerHeight - rect.bottom - margin;
+  const spaceAbove = rect.top - margin;
+  const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+  portal.style.width = `${Math.max(250, Math.round(rect.width))}px`;
+  portal.style.left = `${Math.max(margin, Math.min(window.innerWidth - Math.max(250, rect.width) - margin, Math.round(rect.left)))}px`;
+  if (openUp) {
+    portal.style.bottom = `${Math.round(window.innerHeight - rect.top + 5)}px`;
+    portal.style.top = "auto";
+    portal.style.maxHeight = `${Math.min(maxH, Math.max(120, Math.round(spaceAbove - 8)))}px`;
+  } else {
+    portal.style.top = `${Math.round(rect.bottom + 5)}px`;
+    portal.style.bottom = "auto";
+    portal.style.maxHeight = `${Math.min(maxH, Math.max(120, Math.round(spaceBelow - 8)))}px`;
+  }
+}
+
+function openModelComboPortal(wrap) {
+  const input = wrap?.querySelector(".model-combo-input");
+  if (!input) return;
+  if (activeModelCombo && activeModelCombo.wrap === wrap) {
+    activeModelCombo.isFiltering = false;
+    renderModelComboPortalOptions();
+    return;
+  }
+  closeModelComboPortal();
+  const portal = document.createElement("div");
+  portal.id = "modelComboPortal";
+  portal.className = "model-combo-portal";
+  portal.innerHTML = `
+    <div class="model-combo-list"></div>
+    <div class="model-combo-foot">
+      <span data-combo-foot-meta></span>
+      <div class="row" style="gap:4px">
+        <button type="button" class="btn-ghost btn-sm" data-portal-showall hidden>显示全部</button>
+        <button type="button" class="btn-ghost btn-sm" data-portal-fetch>在线拉取</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(portal);
+  activeModelCombo = { wrap, input, portal, isFiltering: false };
+  positionModelComboPortal(wrap, portal);
+  renderModelComboPortalOptions();
+
+  portal.addEventListener("mousedown", (e) => e.preventDefault());
+  portal.addEventListener("click", (e) => {
+    const pick = e.target.closest("[data-pick-model]");
+    if (pick) {
+      input.value = pick.dataset.pickModel || "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      closeModelComboPortal();
+      return;
+    }
+    if (e.target.closest("[data-portal-showall]")) {
+      if (activeModelCombo) {
+        activeModelCombo.isFiltering = false;
+        renderModelComboPortalOptions();
+      }
+      return;
+    }
+    if (e.target.closest("[data-portal-fetch]")) {
+      fetchModelsForComboWrap(wrap, true);
+    }
+  });
+}
+
+async function fetchModelsForComboWrap(wrap, openAfter = true) {
+  if (!wrap) return;
+  const comboType = wrap.dataset.modelCombo || "";
+  const comboEndpointId = wrap.dataset.endpointId || "";
+  const fetchBtn = wrap.querySelector("[data-combo-fetch]");
+  if (fetchBtn) fetchBtn.classList.add("is-spinning");
+  const ctx = getModelComboContext(wrap);
+  try {
+    const data = await api("/api/pwa/models/list", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(ctx.credentialId ? { credentialId: ctx.credentialId } : {}),
+        kind: ctx.kind,
+        baseUrl: ctx.baseUrl,
+        ...(ctx.apiKey ? { apiKey: ctx.apiKey } : {}),
+        purpose: ctx.purpose,
+        ...(ctx.endpointId ? { endpointId: ctx.endpointId } : {}),
+        track: ctx.track,
+        saveToProfile: Boolean(ctx.credentialId && state.pwaInfo?.storageReady && state.pwaInfo?.hasConfigKey)
+      })
+    });
+    const r = data.result || {};
+    const cacheKey = ctx.credentialId
+      ? `cred:${ctx.credentialId}:${ctx.purpose}`
+      : `url:${ctx.kind}:${ctx.baseUrl}:${ctx.purpose}`;
+    state.modelCatalogCache[cacheKey] = {
+      models: Array.isArray(r.models) ? r.models : [],
+      liveCount: Number(r.liveCount || 0),
+      fetchedAt: Date.now()
+    };
+    if (data.config && state.pwaDraft) {
+      const updatedProfs = Array.isArray(data.config.apiProfiles) ? data.config.apiProfiles : [];
+      for (const up of updatedProfs) {
+        const local = state.pwaDraft.apiProfiles?.find((p) => p.id === up.id);
+        if (local) {
+          local.cachedModels = Array.isArray(up.cachedModels) ? [...up.cachedModels] : [];
+          local.modelsFetchedAt = up.modelsFetchedAt || "";
+        }
+      }
+      renderApiOverview();
+    } else if (ctx.profile && r.liveCount > 0) {
+      ctx.profile.cachedModels = (r.models || []).filter((m) => m.group === "live").map((m) => m.id).slice(0, 180);
+      ctx.profile.modelsFetchedAt = new Date().toISOString();
+    }
+    if (r.liveCount > 0) {
+      toast(`已在线拉取 ${r.liveCount} 个可用模型（${r.latencyMs || 0} ms）`, "ok");
+    } else if (r.warning) {
+      toast(r.warning, "warn");
+    } else if (r.error) {
+      toast(r.error, "err");
+    }
+    // Re-resolve wrap if renderApiOverview() replaced the slot DOM
+    let liveWrap = wrap;
+    if (!liveWrap.isConnected && comboType) {
+      const selector = comboEndpointId
+        ? `.model-combo-wrap[data-model-combo="${CSS.escape(comboType)}"][data-endpoint-id="${CSS.escape(comboEndpointId)}"]`
+        : `.model-combo-wrap[data-model-combo="${CSS.escape(comboType)}"]`;
+      liveWrap = document.querySelector(selector) || wrap;
+    }
+    if (openAfter && liveWrap.isConnected) {
+      if (activeModelCombo && activeModelCombo.wrap === liveWrap) {
+        activeModelCombo.isFiltering = false;
+        renderModelComboPortalOptions();
+      } else {
+        openModelComboPortal(liveWrap);
+      }
+    }
+  } catch (err) {
+    toast("拉取模型列表失败：" + err.message, "err");
+  } finally {
+    if (fetchBtn && fetchBtn.isConnected) fetchBtn.classList.remove("is-spinning");
+  }
+}
+
+async function refreshSingleApiProfileModels(profileId, triggerBtn) {
+  const prof = getApiProfileById(profileId);
+  if (!prof) return;
+  if (!prof.hasStoredKey && !prof.apiKey) {
+    toast(`凭证「${prof.name}」尚未填入 API Key`, "warn");
+    return;
+  }
+  await withPwaButtonBusy(triggerBtn, "拉取中…", async () => {
+    try {
+      const data = await api("/api/pwa/models/list", {
+        method: "POST",
+        body: JSON.stringify({
+          credentialId: prof.id,
+          kind: prof.kind,
+          baseUrl: prof.baseUrl,
+          ...(prof.apiKey ? { apiKey: prof.apiKey } : {}),
+          purpose: "all",
+          saveToProfile: Boolean(prof.hasStoredKey && state.pwaInfo?.storageReady && state.pwaInfo?.hasConfigKey)
+        })
+      });
+      const r = data.result || {};
+      const liveIds = (r.models || []).filter((m) => m.group === "live").map((m) => m.id).slice(0, 180);
+      if (liveIds.length > 0) {
+        prof.cachedModels = liveIds;
+        prof.modelsFetchedAt = new Date().toISOString();
+        delete state.modelCatalogCache[`cred:${prof.id}:llm`];
+        delete state.modelCatalogCache[`cred:${prof.id}:tts`];
+        if (!data.config) markPwaDirty();
+        renderApiOverview();
+        toast(`「${prof.name}」已同步 ${liveIds.length} 个在线模型`, "ok");
+      } else {
+        toast(r.warning || r.error || `「${prof.name}」未返回在线模型列表，已保留推荐预设`, "warn");
+      }
+    } catch (err) {
+      toast(`拉取「${prof.name}」模型失败：` + err.message, "err");
+    }
+  });
+}
+
+function openApiProfileModal(editId = null) {
+  if (!state.pwaDraft) return;
+  const existing = editId ? getApiProfileById(editId) : null;
+  const kind = existing?.kind || "dashscope";
+  const presetsHtml = API_PROFILE_QUICK_PRESETS.map(
+    (p) => `<button type="button" class="chip" data-ap-preset="${esc(p.id)}">${esc(p.label)}</button>`
+  ).join("");
+
+  openModal({
+    title: existing ? `编辑 API 凭证 · ${existing.name}` : "新增 API 凭证档位",
+    bodyHtml: `
+      <div class="stack" style="gap:10px">
+        <div class="chips" id="apPresetRow">${presetsHtml}</div>
+        <div class="grid2">
+          <label class="field">凭证名称 *
+            <input id="apName" value="${esc(existing?.name || "")}" placeholder="例如：阿里云百炼 / Gemini 官方" autocomplete="off" />
+          </label>
+          <label class="field">服务商协议类型
+            <select id="apKind">
+              <option value="dashscope" ${kind === "dashscope" ? "selected" : ""}>阿里云百炼 DashScope（Qwen3-TTS + Qwen LLM）</option>
+              <option value="gemini" ${kind === "gemini" ? "selected" : ""}>Google Gemini 官方（3.8 TTS + Gemini LLM）</option>
+              <option value="openai" ${kind === "openai" ? "selected" : ""}>OpenAI 官方</option>
+              <option value="openai-compat" ${kind === "openai-compat" ? "selected" : ""}>OpenAI 兼容接口（中转站 / DeepSeek 等）</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">Base URL
+          <input id="apBaseUrl" value="${esc(existing?.baseUrl || "")}" placeholder="https://dashscope.aliyuncs.com 或 https://api.example.com/v1" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="field">API Key
+          <input id="apApiKey" type="password" value="${esc(existing?.apiKey || "")}" placeholder="${existing?.hasStoredKey ? `留空保留已存加密 Key（${esc(existing.apiKeyHint || "••••")}）` : "粘贴 API Key（将 AES-256-GCM 加密存入 R2）"}" autocomplete="off" spellcheck="false" />
+          <span class="muted" style="font-size:11px;font-weight:400">只需填写一次，后续在所有 LLM、语音与声线工坊槽位里下拉复用，切域名永不丢失。</span>
+        </label>
+      </div>
+    `,
+    footerHtml: `
+      <button id="apCancel" type="button" class="btn-secondary">取消</button>
+      <button id="apSave" type="button" class="btn-primary">${existing ? "保存修改" : "加入凭证金库"}</button>
+    `,
+    onMount: (body, footer) => {
+      enhanceAllNativeSelects(body);
+      body.querySelectorAll("[data-ap-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const preset = API_PROFILE_QUICK_PRESETS.find((x) => x.id === btn.dataset.apPreset);
+          if (!preset) return;
+          body.querySelector("#apName").value = preset.name;
+          body.querySelector("#apKind").value = preset.kind;
+          syncNativeSelect(body.querySelector("#apKind"));
+          body.querySelector("#apBaseUrl").value = preset.baseUrl;
+          body.querySelector("#apApiKey").focus();
+        });
+      });
+      footer.querySelector("#apCancel").onclick = closeModal;
+      footer.querySelector("#apSave").onclick = () => {
+        const name = body.querySelector("#apName").value.trim();
+        const nextKind = body.querySelector("#apKind").value || "openai-compat";
+        const baseUrl = body.querySelector("#apBaseUrl").value.trim().replace(/\/+$/, "");
+        const apiKey = body.querySelector("#apApiKey").value.trim();
+        if (!name) {
+          toast("请填写凭证名称", "warn");
+          return;
+        }
+        const finalUrl = baseUrl || (API_PROFILE_KIND_META[nextKind]?.defaultUrl || "");
+        if (!finalUrl || !isPwaHttpUrl(finalUrl)) {
+          toast("请填写有效的 http(s) Base URL", "warn");
+          return;
+        }
+        if (!existing && !apiKey) {
+          toast("新增凭证时请填入 API Key", "warn");
+          return;
+        }
+        if (existing) {
+          existing.name = name;
+          existing.kind = nextKind;
+          existing.baseUrl = finalUrl;
+          if (apiKey) existing.apiKey = apiKey;
+        } else {
+          const id = `cred-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+          state.pwaDraft.apiProfiles.push({
+            id,
+            name,
+            kind: nextKind,
+            baseUrl: finalUrl,
+            apiKey,
+            hasStoredKey: false,
+            apiKeyHint: "",
+            cachedModels: [],
+            modelsFetchedAt: "",
+            updatedAt: new Date().toISOString()
+          });
+        }
+        closeModal();
+        renderPwaConfig();
+        markPwaDirty();
+        toast(existing ? `已更新凭证「${name}」，点击「保存并加密推送」生效` : `已新增凭证「${name}」，点击「保存并加密推送」加密入库`, "ok");
+      };
+    }
+  });
+}
+
+function buildApiSlotEndpointSelectOptions(selectedId, autoLabel) {
+  const draft = state.pwaDraft;
+  const eps = draft ? [draft.llm.primary, ...(draft.llm.fallbacks || [])].filter(Boolean) : [];
+  const opts = [`<option value="">${esc(autoLabel)}</option>`];
+  for (let i = 0; i < eps.length; i += 1) {
+    const ep = eps[i];
+    const tag = i === 0 ? "主" : `备${i}`;
+    opts.push(
+      `<option value="${esc(ep.id)}" ${ep.id === selectedId ? "selected" : ""}>[${tag}] ${esc(ep.name || ep.id)}${ep.model ? ` · ${esc(ep.model)}` : ""}</option>`
+    );
+  }
+  return opts.join("");
+}
+
+function renderApiOverview() {
+  const draft = state.pwaDraft;
+  const profiles = Array.isArray(draft?.apiProfiles) ? draft.apiProfiles : [];
+  if ($("cntApiProfiles")) $("cntApiProfiles").textContent = String(profiles.length);
+  syncMirroredCounts();
+
+  const grid = $("apiProfileGrid");
+  if (grid) {
+    if (!draft) {
+      grid.innerHTML = `<div class="api-profile-empty">正在读取加密运行时配置…</div>`;
+    } else if (profiles.length === 0) {
+      grid.innerHTML = `<div class="api-profile-empty">还没有预存 API 凭证档位。<br>点击上方「一键导入已有 Key」可直接把你已保存的 LLM / 语音 Key 安全迁入金库（无需重填），或点击「+ 新增凭证档位」。</div>`;
+    } else {
+      grid.innerHTML = profiles
+        .map((p) => {
+          const meta = API_PROFILE_KIND_META[p.kind] || API_PROFILE_KIND_META["openai-compat"];
+          const keyBadge = p.apiKey
+            ? `<span class="badge core">待保存新 Key</span>`
+            : p.hasStoredKey
+              ? `<span class="badge ok">${esc(p.apiKeyHint || "已加密")}</span>`
+              : `<span class="badge danger">未填 Key</span>`;
+          const modelCount = Array.isArray(p.cachedModels) ? p.cachedModels.length : 0;
+          const fetchedLabel = p.modelsFetchedAt ? ` · ${formatRelTime(p.modelsFetchedAt)}` : "";
+          return `
+            <div class="api-profile-card" data-profile-id="${esc(p.id)}">
+              <div class="api-profile-head">
+                <span class="api-profile-name" title="${esc(p.name)}">${esc(p.name)}</span>
+                <span class="badge ${meta.cls}">${esc(meta.label)}</span>
+              </div>
+              <div class="api-profile-url mono" title="${esc(p.baseUrl)}">${esc(p.baseUrl || "官方默认域名")}</div>
+              <div class="api-profile-meta">
+                ${keyBadge}
+                <span class="badge">${modelCount > 0 ? `已缓存 ${modelCount} 模型` : "未拉取模型"}${esc(fetchedLabel)}</span>
+              </div>
+              <div class="api-profile-actions">
+                <button type="button" class="btn-secondary btn-sm" data-prof-act="fetch" data-prof-id="${esc(p.id)}">刷新模型</button>
+                <div class="row" style="gap:4px">
+                  <button type="button" class="btn-ghost btn-sm" data-prof-act="edit" data-prof-id="${esc(p.id)}">编辑</button>
+                  <button type="button" class="btn-ghost btn-sm" data-prof-act="delete" data-prof-id="${esc(p.id)}">删除</button>
+                </div>
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+  }
+
+  const slotList = $("apiSlotMapList");
+  if (!slotList || !draft) return;
+
+  const comboHtml = (comboId, val, placeholder, extraAttr = "") => `
+    <div class="model-combo-wrap" data-model-combo="${esc(comboId)}" ${extraAttr}>
+      <input class="model-combo-input" data-slot-model="${esc(comboId)}" value="${esc(val || "")}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" />
+      <button type="button" class="model-combo-btn" data-combo-toggle title="展开模型下拉列表" aria-label="展开模型下拉列表"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+      <button type="button" class="model-combo-btn" data-combo-fetch title="在线拉取最新可用模型" aria-label="在线拉取最新可用模型"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></button>
+    </div>`;
+
+  const primary = draft.llm.primary;
+  const fallbacks = draft.llm.fallbacks || [];
+  const tts = draft.tts || {};
+  const ttsFb = tts.fallback || { type: "none" };
+  const readyCount = [
+    Boolean(primary?.baseUrl && primary?.model && (primary.hasStoredKey || primary.apiKey || primary.credentialId)),
+    Boolean(tts?.enabled && (tts.hasStoredKey || tts.apiKey || tts.credentialId)),
+    Boolean(draft.stt?.enabled)
+  ].filter(Boolean).length;
+  if ($("apiSlotReadyBadge")) {
+    $("apiSlotReadyBadge").textContent = `${readyCount}/3 核心通道就绪`;
+    $("apiSlotReadyBadge").className = `badge ${readyCount >= 2 ? "ok" : "topic"}`;
+  }
+
+  const rows = [];
+
+  // 1. Primary LLM
+  rows.push(`
+    <div class="api-slot-row" data-slot-kind="llm-primary">
+      <div class="api-slot-head">
+        <div class="api-slot-title-wrap">
+          <span class="badge topic">对话核心</span>
+          <div>
+            <div class="api-slot-title">主对话 LLM（${esc(primary.name || "主模型")}）</div>
+            <div class="api-slot-desc mono">${esc(primary.baseUrl || "未配置 Base URL")}</div>
+          </div>
+        </div>
+        <div class="row" style="gap:6px">
+          <span class="badge ${primary.hasStoredKey || primary.apiKey || primary.credentialId ? "ok" : ""}">${primary.credentialId ? "已绑凭证" : primary.hasStoredKey ? esc(primary.apiKeyHint || "已存 Key") : "未设 Key"}</span>
+          <button type="button" class="btn-ghost btn-sm" data-api-jump="pwa">详细设置 →</button>
+        </div>
+      </div>
+      <div class="api-slot-controls">
+        <label class="field">绑定 API 凭证
+          <select data-slot-cred="llm:${esc(primary.id)}">${buildApiProfileSelectOptionsHtml(primary.credentialId || "", "保留原手动配置")}</select>
+        </label>
+        <label class="field">模型 ID（下拉选择 / 在线拉取）
+          ${comboHtml("llm-slot", primary.model, "例如：gemini-2.5-flash / deepseek-chat", `data-endpoint-id="${esc(primary.id)}"`)}
+        </label>
+      </div>
+    </div>
+  `);
+
+  // 2. Fallback LLMs
+  fallbacks.forEach((fb, idx) => {
+    rows.push(`
+      <div class="api-slot-row ${fb.enabled === false ? "is-disabled" : ""}" data-slot-kind="llm-fallback">
+        <div class="api-slot-head">
+          <div class="api-slot-title-wrap">
+            <span class="badge">容灾备 ${idx + 1}</span>
+            <div>
+              <div class="api-slot-title">备用 LLM · ${esc(fb.name || fb.id)}</div>
+              <div class="api-slot-desc mono">${esc(fb.baseUrl || "未配置 Base URL")}</div>
+            </div>
+          </div>
+          <span class="badge ${fb.hasStoredKey || fb.apiKey || fb.credentialId ? "ok" : ""}">${fb.credentialId ? "已绑凭证" : fb.hasStoredKey ? esc(fb.apiKeyHint || "已存 Key") : "未设 Key"}</span>
+        </div>
+        <div class="api-slot-controls">
+          <label class="field">绑定 API 凭证
+            <select data-slot-cred="llm:${esc(fb.id)}">${buildApiProfileSelectOptionsHtml(fb.credentialId || "", "保留原手动配置")}</select>
+          </label>
+          <label class="field">模型 ID
+            ${comboHtml("llm-slot", fb.model, "选择或输入备用模型 ID", `data-endpoint-id="${esc(fb.id)}"`)}
+          </label>
+        </div>
+      </div>
+    `);
+  });
+
+  // 3. Summary / Light Task Endpoint
+  rows.push(`
+    <div class="api-slot-row" data-slot-kind="summary">
+      <div class="api-slot-head">
+        <div class="api-slot-title-wrap">
+          <span class="badge journal">后台轻量</span>
+          <div>
+            <div class="api-slot-title">AI 提炼 / 接力摘要 / 表情包分类 / 情绪导演</div>
+            <div class="api-slot-desc">复用上方主/备 LLM 线路执行轻量后台任务，推荐绑定 Flash / Lite 模型</div>
+          </div>
+        </div>
+      </div>
+      <div class="api-slot-controls is-single">
+        <label class="field">指派轻量端点
+          <select data-slot-summary="1">${buildApiSlotEndpointSelectOptions(draft.summaryEndpointId || "", "自动选择（优先首个可用备用模型，否则主模型）")}</select>
+        </label>
+      </div>
+    </div>
+  `);
+
+  // 4. Primary TTS & Voice Studio
+  rows.push(`
+    <div class="api-slot-row ${tts.enabled ? "" : "is-disabled"}" data-slot-kind="tts-primary">
+      <div class="api-slot-head">
+        <div class="api-slot-title-wrap">
+          <span class="badge core">声音主轨</span>
+          <div>
+            <div class="api-slot-title">主语音合成 TTS &amp; 声线工坊</div>
+            <div class="api-slot-desc mono">${esc(tts.baseUrl || "官方默认地址")} · 音色 ${esc(tts.voiceId || "-")}</div>
+          </div>
+        </div>
+        <div class="row" style="gap:6px">
+          <span class="badge ${tts.hasStoredKey || tts.apiKey || tts.credentialId ? "ok" : ""}">${tts.credentialId ? "已绑凭证" : tts.hasStoredKey ? esc(tts.apiKeyHint || "已存 Key") : "未设 Key"}</span>
+          <button type="button" class="btn-ghost btn-sm" data-api-jump="voice">声线工坊 →</button>
+        </div>
+      </div>
+      <div class="api-slot-controls is-triple">
+        <label class="field">语音引擎
+          <select data-slot-tts-provider="primary">
+            <option value="qwen-tts" ${tts.provider === "qwen-tts" ? "selected" : ""}>Qwen3-TTS（百炼）</option>
+            <option value="gemini-tts" ${tts.provider === "gemini-tts" ? "selected" : ""}>Gemini 3.8 TTS</option>
+            <option value="openai-tts" ${tts.provider === "openai-tts" ? "selected" : ""}>OpenAI 兼容 TTS</option>
+          </select>
+        </label>
+        <label class="field">绑定 API 凭证
+          <select data-slot-cred="tts-primary">${buildApiProfileSelectOptionsHtml(tts.credentialId || "", "保留原手动配置")}</select>
+        </label>
+        <label class="field">语音模型 ID
+          ${comboHtml("api-slot-tts", tts.model, "qwen3-tts-instruct-flash / gemini-3.8-flash-tts")}
+        </label>
+      </div>
+    </div>
+  `);
+
+  // 5. Fallback TTS
+  rows.push(`
+    <div class="api-slot-row ${ttsFb.type === "none" ? "is-disabled" : ""}" data-slot-kind="tts-fallback">
+      <div class="api-slot-head">
+        <div class="api-slot-title-wrap">
+          <span class="badge">声音备轨</span>
+          <div>
+            <div class="api-slot-title">备用语音合成 TTS（容灾回退）</div>
+            <div class="api-slot-desc">${ttsFb.type === "none" ? "当前未启用第二备轨" : `${esc(ttsFb.baseUrl || "官方默认地址")} · 音色 ${esc(ttsFb.voiceId || "-")}`}</div>
+          </div>
+        </div>
+      </div>
+      <div class="api-slot-controls is-triple">
+        <label class="field">备轨引擎
+          <select data-slot-tts-provider="fallback">
+            <option value="none" ${ttsFb.type === "none" ? "selected" : ""}>不设备轨</option>
+            <option value="qwen-tts" ${ttsFb.type === "qwen-tts" ? "selected" : ""}>Qwen3-TTS（百炼）</option>
+            <option value="gemini-tts" ${ttsFb.type === "gemini-tts" ? "selected" : ""}>Gemini 3.8 TTS</option>
+            <option value="openai-tts" ${ttsFb.type === "openai-tts" ? "selected" : ""}>OpenAI 兼容 TTS</option>
+          </select>
+        </label>
+        <label class="field">绑定 API 凭证
+          <select data-slot-cred="tts-fallback">${buildApiProfileSelectOptionsHtml(ttsFb.credentialId || "", "保留原手动配置")}</select>
+        </label>
+        <label class="field">备轨模型 ID
+          ${comboHtml("api-slot-tts-fallback", ttsFb.model, "选择备轨语音模型")}
+        </label>
+      </div>
+    </div>
+  `);
+
+  // 6. STT
+  rows.push(`
+    <div class="api-slot-row ${draft.stt?.enabled === false ? "is-disabled" : ""}" data-slot-kind="stt">
+      <div class="api-slot-head">
+        <div class="api-slot-title-wrap">
+          <span class="badge">语音输入</span>
+          <div>
+            <div class="api-slot-title">语音转文字 STT（手机按住说话）</div>
+            <div class="api-slot-desc">调用具备音频理解能力的多模态 LLM 端点（如 Gemini Flash）</div>
+          </div>
+        </div>
+      </div>
+      <div class="api-slot-controls is-single">
+        <label class="field">指派 STT 端点
+          <select data-slot-stt="1">${buildApiSlotEndpointSelectOptions(draft.stt?.endpointId || "", "自动选择（优先轻量 / Gemini 端点，否则主模型）")}</select>
+        </label>
+      </div>
+    </div>
+  `);
+
+  slotList.innerHTML = rows.join("");
+  enhanceAllNativeSelects(slotList);
+}
+
+function initApiOverviewAndCombobox() {
+  // Global delegated Smart Model Combobox events (works across API Overview, PWA, Voice!)
+  document.addEventListener("focusin", (e) => {
+    const input = e.target instanceof Element ? e.target.closest(".model-combo-input") : null;
+    if (!input) return;
+    const wrap = input.closest(".model-combo-wrap");
+    if (wrap) openModelComboPortal(wrap);
+  });
+
+  document.addEventListener("input", (e) => {
+    const input = e.target instanceof Element ? e.target.closest(".model-combo-input") : null;
+    if (!input || !activeModelCombo || activeModelCombo.input !== input) return;
+    activeModelCombo.isFiltering = true;
+    renderModelComboPortalOptions();
+  });
+
+  document.addEventListener("click", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    const toggleBtn = target.closest("[data-combo-toggle]");
+    if (toggleBtn) {
+      const wrap = toggleBtn.closest(".model-combo-wrap");
+      if (activeModelCombo && activeModelCombo.wrap === wrap) {
+        closeModelComboPortal();
+      } else if (wrap) {
+        openModelComboPortal(wrap);
+        wrap.querySelector(".model-combo-input")?.focus();
+      }
+      return;
+    }
+    const fetchBtn = target.closest("[data-combo-fetch]");
+    if (fetchBtn) {
+      const wrap = fetchBtn.closest(".model-combo-wrap");
+      if (wrap) fetchModelsForComboWrap(wrap, true);
+      return;
+    }
+    if (activeModelCombo && !target.closest("#modelComboPortal") && !target.closest(".model-combo-wrap")) {
+      closeModelComboPortal();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeModelCombo) closeModelComboPortal();
+  });
+
+  window.addEventListener(
+    "resize",
+    () => {
+      if (activeModelCombo) positionModelComboPortal(activeModelCombo.wrap, activeModelCombo.portal);
+    },
+    { passive: true }
+  );
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (activeModelCombo) positionModelComboPortal(activeModelCombo.wrap, activeModelCombo.portal);
+    },
+    { passive: true, capture: true }
+  );
+
+  // API Overview tab actions
+  $("btnApiAddProfile")?.addEventListener("click", () => openApiProfileModal(null));
+  $("btnSaveApiConfig")?.addEventListener("click", savePwaConfigFromForm);
+
+  $("btnApiImportExisting")?.addEventListener("click", async () => {
+    const btn = $("btnApiImportExisting");
+    await withPwaButtonBusy(btn, "正在导入…", async () => {
+      try {
+        const data = await api("/api/pwa/profiles/import-existing", { method: "POST", body: "{}" });
+        if (data.config) {
+          setPwaDraftFromPublic(data.config);
+          renderPwaConfig();
+        }
+        if (data.importedCount > 0 || data.boundSlots > 0) {
+          toast(`已自动导入 ${data.importedCount} 个加密凭证，并绑定 ${data.boundSlots} 个槽位！`, "ok");
+        } else {
+          toast("当前所有已存 Key 都已经在凭证金库里啦，无需重复导入", "info");
+        }
+      } catch (err) {
+        toast("导入已有 Key 失败：" + err.message, "err");
+      }
+    });
+  });
+
+  $("btnApiRefreshAllModels")?.addEventListener("click", async () => {
+    const profiles = (state.pwaDraft?.apiProfiles || []).filter((p) => p.hasStoredKey || p.apiKey);
+    if (!profiles.length) {
+      toast("请先新增或导入至少一个已填 Key 的凭证档位", "warn");
+      return;
+    }
+    const btn = $("btnApiRefreshAllModels");
+    await withPwaButtonBusy(btn, "同步模型中…", async () => {
+      let okCount = 0;
+      for (const p of profiles) {
+        try {
+          const data = await api("/api/pwa/models/list", {
+            method: "POST",
+            body: JSON.stringify({
+              credentialId: p.id,
+              kind: p.kind,
+              baseUrl: p.baseUrl,
+              ...(p.apiKey ? { apiKey: p.apiKey } : {}),
+              purpose: "all",
+              saveToProfile: Boolean(p.hasStoredKey && state.pwaInfo?.storageReady && state.pwaInfo?.hasConfigKey)
+            })
+          });
+          const liveIds = (data.result?.models || []).filter((m) => m.group === "live").map((m) => m.id).slice(0, 180);
+          if (liveIds.length > 0) {
+            p.cachedModels = liveIds;
+            p.modelsFetchedAt = new Date().toISOString();
+            okCount += 1;
+          }
+        } catch {}
+      }
+      renderApiOverview();
+      toast(`已完成 ${okCount}/${profiles.length} 个凭证的在线模型拉取`, okCount > 0 ? "ok" : "warn");
+    });
+  });
+
+  $("apiProfileGrid")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-prof-act]");
+    if (!btn) return;
+    const act = btn.dataset.profAct;
+    const id = btn.dataset.profId;
+    if (act === "fetch") {
+      await refreshSingleApiProfileModels(id, btn);
+    } else if (act === "edit") {
+      openApiProfileModal(id);
+    } else if (act === "delete") {
+      const prof = getApiProfileById(id);
+      if (!prof) return;
+      const ok = await confirmModal({
+        title: `删除凭证档位「${prof.name}」`,
+        message: "删除后不会影响各槽位已保存的原有 Key，但取消引用绑定。点击「保存并加密推送」后正式生效。",
+        confirmLabel: "移除档位",
+        danger: true
+      });
+      if (!ok) return;
+      state.pwaDraft.apiProfiles = state.pwaDraft.apiProfiles.filter((p) => p.id !== id);
+      if (state.pwaDraft.llm.primary.credentialId === id) state.pwaDraft.llm.primary.credentialId = "";
+      for (const fb of state.pwaDraft.llm.fallbacks) {
+        if (fb.credentialId === id) fb.credentialId = "";
+      }
+      if (state.pwaDraft.tts?.credentialId === id) state.pwaDraft.tts.credentialId = "";
+      if (state.pwaDraft.tts?.fallback?.credentialId === id) state.pwaDraft.tts.fallback.credentialId = "";
+      renderPwaConfig();
+      markPwaDirty();
+      toast(`已移除凭证「${prof.name}」`, "ok");
+    }
+  });
+
+  $("apiSlotMapList")?.addEventListener("click", (e) => {
+    const jump = e.target.closest("[data-api-jump]");
+    if (jump) switchTab(jump.dataset.apiJump);
+  });
+
+  $("apiSlotMapList")?.addEventListener("change", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || !state.pwaDraft) return;
+    const credSlot = target.dataset.slotCred;
+    if (credSlot) {
+      const nextCredId = String(target.value || "").trim();
+      const prof = getApiProfileById(nextCredId);
+      if (credSlot.startsWith("llm:")) {
+        const epId = credSlot.slice(4);
+        const ep = [state.pwaDraft.llm.primary, ...state.pwaDraft.llm.fallbacks].find((x) => x.id === epId);
+        if (ep) {
+          ep.credentialId = nextCredId;
+          if (prof) {
+            ep.baseUrl = resolveProfileBaseUrlClient(prof, "llm");
+            ep.apiKey = "";
+          }
+        }
+      } else if (credSlot === "tts-primary" && state.pwaDraft.tts) {
+        state.pwaDraft.tts.credentialId = nextCredId;
+        if (prof) {
+          const prov = state.pwaDraft.tts.provider;
+          const slot = prov === "qwen-tts" ? "tts-qwen" : prov === "openai-tts" ? "tts-openai" : "tts-gemini";
+          state.pwaDraft.tts.baseUrl = resolveProfileBaseUrlClient(prof, slot);
+          state.pwaDraft.tts.apiKey = "";
+        }
+      } else if (credSlot === "tts-fallback" && state.pwaDraft.tts?.fallback) {
+        state.pwaDraft.tts.fallback.credentialId = nextCredId;
+        if (prof) {
+          const fbType = state.pwaDraft.tts.fallback.type;
+          const slot = fbType === "qwen-tts" ? "tts-qwen" : fbType === "openai-tts" ? "tts-openai" : "tts-gemini";
+          state.pwaDraft.tts.fallback.baseUrl = resolveProfileBaseUrlClient(prof, slot);
+          state.pwaDraft.tts.fallback.apiKey = "";
+        }
+      }
+      renderPwaConfig();
+      markPwaDirty();
+      return;
+    }
+
+    if (target.dataset.slotTtsProvider) {
+      const which = target.dataset.slotTtsProvider;
+      const val = String(target.value || "gemini-tts");
+      if (which === "primary" && state.pwaDraft.tts) {
+        state.pwaDraft.tts.provider = val;
+        const wantedKind = val === "qwen-tts" ? "dashscope" : val === "openai-tts" ? "openai" : "gemini";
+        const matched = (state.pwaDraft.apiProfiles || []).find((p) => p.kind === wantedKind && (p.hasStoredKey || p.apiKey));
+        if (matched) {
+          state.pwaDraft.tts.credentialId = matched.id;
+          const slot = val === "qwen-tts" ? "tts-qwen" : val === "openai-tts" ? "tts-openai" : "tts-gemini";
+          state.pwaDraft.tts.baseUrl = resolveProfileBaseUrlClient(matched, slot);
+          state.pwaDraft.tts.apiKey = "";
+        }
+        if (val === "qwen-tts" && /^gemini-|^tts-/i.test(state.pwaDraft.tts.model)) {
+          state.pwaDraft.tts.model = "qwen3-tts-instruct-flash";
+        } else if (val === "gemini-tts" && /^qwen|^tts-/i.test(state.pwaDraft.tts.model)) {
+          state.pwaDraft.tts.model = "gemini-3.8-flash-tts";
+        } else if (val === "openai-tts" && /^qwen|^gemini-/i.test(state.pwaDraft.tts.model)) {
+          state.pwaDraft.tts.model = "tts-1";
+        }
+      } else if (which === "fallback" && state.pwaDraft.tts?.fallback) {
+        state.pwaDraft.tts.fallback.type = val;
+      }
+      renderPwaConfig();
+      markPwaDirty();
+      return;
+    }
+
+    if (target.dataset.slotSummary) {
+      state.pwaDraft.summaryEndpointId = String(target.value || "").trim();
+      if ($("pwaSummaryEndpointId")) $("pwaSummaryEndpointId").value = state.pwaDraft.summaryEndpointId;
+      markPwaDirty();
+      return;
+    }
+
+    if (target.dataset.slotStt) {
+      if (state.pwaDraft.stt) state.pwaDraft.stt.endpointId = String(target.value || "").trim();
+      if ($("pwaSttEndpointId")) $("pwaSttEndpointId").value = state.pwaDraft.stt?.endpointId || "";
+      markPwaDirty();
+      return;
+    }
+  });
+
+  $("apiSlotMapList")?.addEventListener("input", (e) => {
+    const input = e.target instanceof Element ? e.target.closest("[data-slot-model]") : null;
+    if (!input || !state.pwaDraft) return;
+    const kind = input.dataset.slotModel;
+    const val = input.value.trim();
+    if (kind === "api-slot-tts" && state.pwaDraft.tts) {
+      state.pwaDraft.tts.model = val;
+      if ($("pwaTtsModel")) $("pwaTtsModel").value = val;
+    } else if (kind === "api-slot-tts-fallback" && state.pwaDraft.tts?.fallback) {
+      state.pwaDraft.tts.fallback.model = val;
+      if ($("pwaTtsFallbackModel")) $("pwaTtsFallbackModel").value = val;
+    } else if (kind === "llm-slot") {
+      const epId = input.closest(".model-combo-wrap")?.dataset?.endpointId;
+      const ep = [state.pwaDraft.llm.primary, ...state.pwaDraft.llm.fallbacks].find((x) => x.id === epId);
+      if (ep) {
+        ep.model = val;
+        const pwaInput = document.querySelector(`#tab-pwa .pwa-endpoint[data-endpoint-id="${CSS.escape(epId)}"] [data-field="model"]`);
+        if (pwaInput) pwaInput.value = val;
+      }
+    }
+    markPwaDirty();
+  });
+}
+
 // ---- Initial Load & Focus Auto-Refresh ----
 
 async function refreshAll() {
@@ -8117,6 +9646,7 @@ window.addEventListener("focus", () => {
 
 enhanceAllNativeSelects(document);
 initVoiceAndExpressionEvents();
+initApiOverviewAndCombobox();
 initSpatialMicroInteractions();
 switchTab(state.activeTab || "overview");
 renderPwaOnboarding();

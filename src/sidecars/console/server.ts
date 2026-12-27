@@ -16,20 +16,27 @@ import {
   checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
   createGeminiCustomVoice,
+  createQwenCustomVoice,
+  fetchProviderModels,
   generatePwaConfigKey,
   generateVapidKeyPair,
   getPwaConfigKeyHint,
+  importExistingApiProfilesFromConfig,
   listGeminiCustomVoices,
+  listQwenCustomVoices,
   listPwaApprovals,
   loadPwaRuntimeConfig,
   readWranglerR2Summary,
   redactPwaRuntimeConfig,
+  resolveProfileBaseUrlForSlot,
   resolvePwaApprovalRequest,
   savePwaRuntimeConfig,
   syncWranglerR2Config,
   testPwaLlmEndpoint,
   testPwaTtsEndpoint,
   upsertDevVarsKey,
+  type PwaApiProfile,
+  type PwaApiProfileKind,
   type PwaLlmEndpoint,
   type PwaRuntimeConfig,
   type PwaRuntimeConfigUpdate,
@@ -1455,18 +1462,32 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       ? savedEndpoints.find((endpoint) => endpoint.id === endpointId)
       : savedEndpoints[0];
 
+    const savedProfiles: PwaApiProfile[] = Array.isArray(savedConfig?.apiProfiles)
+      ? savedConfig!.apiProfiles!
+      : [];
+    const findSavedProfile = (credId: unknown): PwaApiProfile | undefined => {
+      const cleanId = typeof credId === "string" ? credId.trim() : "";
+      return cleanId ? savedProfiles.find((p) => p.id === cleanId) : undefined;
+    };
+
     let target: Pick<PwaLlmEndpoint, "baseUrl" | "apiKey" | "model"> | null = null;
     if (body.endpoint && typeof body.endpoint === "object") {
       const supplied = body.endpoint;
+      const linkedProfile = findSavedProfile(supplied.credentialId);
       const baseUrl =
-        typeof supplied.baseUrl === "string" ? supplied.baseUrl.trim() : savedEndpoint?.baseUrl || "";
+        (typeof supplied.baseUrl === "string" && supplied.baseUrl.trim()) ||
+        (linkedProfile ? resolveProfileBaseUrlForSlot(linkedProfile, "llm") : "") ||
+        savedEndpoint?.baseUrl ||
+        "";
       if (!baseUrl) {
         return sendError(res, 400, "Endpoint baseUrl is required for the connection test.");
       }
       const suppliedApiKey =
         typeof supplied.apiKey === "string" ? supplied.apiKey.trim() : "";
       let apiKey = suppliedApiKey;
-      if (!apiKey && savedEndpoint) {
+      if (!apiKey && linkedProfile?.apiKey) {
+        apiKey = linkedProfile.apiKey;
+      } else if (!apiKey && savedEndpoint) {
         const nextOrigin = normalizedOrigin(baseUrl);
         const savedOrigin = normalizedOrigin(savedEndpoint.baseUrl);
         if (!nextOrigin || !savedOrigin || nextOrigin !== savedOrigin) {
@@ -1517,45 +1538,77 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       }
     }
 
+    const savedProfiles: PwaApiProfile[] = Array.isArray(savedConfig?.apiProfiles)
+      ? savedConfig!.apiProfiles!
+      : [];
+    const findSavedProfile = (credId: unknown): PwaApiProfile | undefined => {
+      const cleanId = typeof credId === "string" ? credId.trim() : "";
+      return cleanId ? savedProfiles.find((p) => p.id === cleanId) : undefined;
+    };
+
     const resolveApiKey = (
       suppliedKey: unknown,
       savedKey: string | undefined,
       suppliedBaseUrl: string,
       savedBaseUrl: string | undefined,
-      provider: PwaTtsProvider
+      provider: PwaTtsProvider,
+      credentialId?: unknown
     ): string => {
       const cleanSupplied = typeof suppliedKey === "string" ? suppliedKey.trim() : "";
       if (cleanSupplied) return cleanSupplied;
+      const linked = findSavedProfile(credentialId);
+      if (linked?.apiKey?.trim()) return linked.apiKey.trim();
       if (!savedKey?.trim()) return "";
       const defaultOrigin =
         provider === "openai-tts"
           ? "https://api.openai.com"
-          : "https://generativelanguage.googleapis.com";
+          : provider === "qwen-tts"
+            ? "https://dashscope.aliyuncs.com"
+            : "https://generativelanguage.googleapis.com";
       const nextOrigin = normalizedOrigin(suppliedBaseUrl || defaultOrigin);
       const prevOrigin = normalizedOrigin(savedBaseUrl || defaultOrigin);
       return nextOrigin && prevOrigin && nextOrigin === prevOrigin ? savedKey.trim() : "";
     };
 
+    const defaultModel = (p: PwaTtsProvider) =>
+      p === "openai-tts"
+        ? "tts-1"
+        : p === "qwen-tts"
+          ? "qwen3-tts-instruct-flash"
+          : "gemini-3.8-flash-tts";
+    const defaultVoice = (p: PwaTtsProvider) =>
+      p === "openai-tts" ? "nova" : p === "qwen-tts" ? "Cherry" : "Leda";
+
     if (body.track === "fallback") {
       const savedFallback = savedConfig?.tts?.fallback;
       const supplied = body.fallback && typeof body.fallback === "object" ? body.fallback : {};
       const type =
-        supplied.type === "gemini-tts" || supplied.type === "openai-tts" || supplied.type === "none"
+        supplied.type === "gemini-tts" ||
+        supplied.type === "qwen-tts" ||
+        supplied.type === "openai-tts" ||
+        supplied.type === "none"
           ? supplied.type
           : savedFallback?.type || "none";
       if (type === "none") {
         return sendError(res, 400, "请先选择备用云端 TTS 服务商。");
       }
+      const fbCredId =
+        typeof supplied.credentialId === "string" ? supplied.credentialId : savedFallback?.credentialId;
+      const linkedFb = findSavedProfile(fbCredId);
+      const fbSlotKind =
+        type === "qwen-tts" ? "tts-qwen" : type === "openai-tts" ? "tts-openai" : "tts-gemini";
       const baseUrl =
-        typeof supplied.baseUrl === "string"
-          ? supplied.baseUrl.trim()
-          : savedFallback?.baseUrl || "";
+        (typeof supplied.baseUrl === "string" && supplied.baseUrl.trim()) ||
+        (linkedFb ? resolveProfileBaseUrlForSlot(linkedFb, fbSlotKind) : "") ||
+        savedFallback?.baseUrl ||
+        "";
       const apiKey = resolveApiKey(
         supplied.apiKey,
         savedFallback?.apiKey,
         baseUrl,
         savedFallback?.baseUrl,
-        type
+        type,
+        fbCredId
       );
       const result = await testPwaTtsEndpoint(
         {
@@ -1565,11 +1618,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           model:
             typeof supplied.model === "string" && supplied.model.trim()
               ? supplied.model.trim()
-              : savedFallback?.model || (type === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+              : savedFallback?.model || defaultModel(type),
           voiceId:
             typeof supplied.voiceId === "string" && supplied.voiceId.trim()
               ? supplied.voiceId.trim()
-              : savedFallback?.voiceId || (type === "openai-tts" ? "nova" : "Leda"),
+              : savedFallback?.voiceId || defaultVoice(type),
           baseStyle: savedConfig?.tts?.baseStyle,
           emotionMode: savedConfig?.tts?.emotionMode ?? "local"
         },
@@ -1580,19 +1633,30 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
     const savedTts = savedConfig?.tts;
     const supplied = body.tts && typeof body.tts === "object" ? body.tts : {};
+    const rawProv = supplied.provider || savedTts?.provider;
     const provider: PwaTtsProvider =
-      supplied.provider === "openai-tts" ||
-      (!supplied.provider && savedTts?.provider === "openai-tts")
+      rawProv === "openai-tts"
         ? "openai-tts"
-        : "gemini-tts";
+        : rawProv === "qwen-tts"
+          ? "qwen-tts"
+          : "gemini-tts";
+    const ttsCredId =
+      typeof supplied.credentialId === "string" ? supplied.credentialId : savedTts?.credentialId;
+    const linkedTts = findSavedProfile(ttsCredId);
+    const ttsSlotKind =
+      provider === "qwen-tts" ? "tts-qwen" : provider === "openai-tts" ? "tts-openai" : "tts-gemini";
     const baseUrl =
-      typeof supplied.baseUrl === "string" ? supplied.baseUrl.trim() : savedTts?.baseUrl || "";
+      (typeof supplied.baseUrl === "string" && supplied.baseUrl.trim()) ||
+      (linkedTts ? resolveProfileBaseUrlForSlot(linkedTts, ttsSlotKind) : "") ||
+      savedTts?.baseUrl ||
+      "";
     const apiKey = resolveApiKey(
       supplied.apiKey,
       savedTts?.apiKey,
       baseUrl,
       savedTts?.baseUrl,
-      provider
+      provider,
+      ttsCredId
     );
     const emotionMode: PwaTtsEmotionMode =
       supplied.emotionMode === "llm" || supplied.emotionMode === "off" || supplied.emotionMode === "local"
@@ -1606,11 +1670,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         model:
           typeof supplied.model === "string" && supplied.model.trim()
             ? supplied.model.trim()
-            : savedTts?.model || (provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+            : savedTts?.model || defaultModel(provider),
         voiceId:
           typeof supplied.voiceId === "string" && supplied.voiceId.trim()
             ? supplied.voiceId.trim()
-            : savedTts?.voiceId || (provider === "openai-tts" ? "nova" : "Leda"),
+            : savedTts?.voiceId || defaultVoice(provider),
         baseStyle:
           typeof supplied.baseStyle === "string" ? supplied.baseStyle.trim() : savedTts?.baseStyle,
         emotionMode
@@ -1622,33 +1686,80 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   if (method === "POST" && pathname === "/api/pwa/tts/voices/create") {
     const body = await readJsonBody<{
-      mode?: "design" | "remix";
+      provider?: PwaTtsProvider;
+      credentialId?: string;
+      mode?: "design" | "remix" | "clone";
       baseUrl?: string;
       apiKey?: string;
       model?: string;
       displayName?: string;
       description?: string;
+      previewText?: string;
+      audioBase64?: string;
+      mimeType?: string;
       baseVoice?: string;
       languageCode?: string;
       gender?: "female" | "male" | "neutral";
     }>(req);
     const cfg = store.getConfig();
-    let savedTts: PwaTtsConfig | undefined;
+    let savedConfig: PwaRuntimeConfig | null = null;
     if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
       try {
-        savedTts = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config?.tts;
+        savedConfig = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
       } catch {
-        savedTts = undefined;
+        savedConfig = null;
       }
     }
+    const savedTts = savedConfig?.tts;
+    const savedProfiles = Array.isArray(savedConfig?.apiProfiles) ? savedConfig!.apiProfiles! : [];
+    const credId =
+      typeof body.credentialId === "string" ? body.credentialId.trim() : savedTts?.credentialId || "";
+    const linkedProfile = credId ? savedProfiles.find((p) => p.id === credId) : undefined;
+
+    const provider: PwaTtsProvider =
+      body.provider === "qwen-tts" || (!body.provider && savedTts?.provider === "qwen-tts")
+        ? "qwen-tts"
+        : "gemini-tts";
+    const defOrigin =
+      provider === "qwen-tts"
+        ? "https://dashscope.aliyuncs.com"
+        : "https://generativelanguage.googleapis.com";
+    const slotKind = provider === "qwen-tts" ? "tts-qwen" : "tts-gemini";
     const baseUrl =
-      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+      (typeof body.baseUrl === "string" && body.baseUrl.trim()) ||
+      (linkedProfile ? resolveProfileBaseUrlForSlot(linkedProfile, slotKind) : "") ||
+      savedTts?.baseUrl ||
+      "";
     let apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    if (!apiKey && savedTts?.apiKey) {
-      const defOrigin = "https://generativelanguage.googleapis.com";
-      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
+    if (!apiKey && linkedProfile?.apiKey) {
+      apiKey = linkedProfile.apiKey;
+    } else if (!apiKey && savedTts?.apiKey) {
+      const savedDef =
+        savedTts.provider === "qwen-tts"
+          ? "https://dashscope.aliyuncs.com"
+          : "https://generativelanguage.googleapis.com";
+      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || savedDef)) {
         apiKey = savedTts.apiKey;
       }
+    }
+    if (provider === "qwen-tts") {
+      const explicitTarget =
+        typeof body.model === "string" && /(-vd|-vc|^qwen-audio-)/i.test(body.model.trim())
+          ? body.model.trim()
+          : undefined;
+      const result = await createQwenCustomVoice({
+        baseUrl,
+        apiKey,
+        mode: body.mode === "clone" ? "clone" : "design",
+        displayName: typeof body.displayName === "string" ? body.displayName : "neko_voice",
+        voicePrompt: typeof body.description === "string" ? body.description : "",
+        previewText: typeof body.previewText === "string" ? body.previewText : undefined,
+        audioBase64: typeof body.audioBase64 === "string" ? body.audioBase64 : undefined,
+        mimeType: typeof body.mimeType === "string" ? body.mimeType : undefined,
+        targetModel: explicitTarget,
+        language: "zh"
+      });
+      return sendJson(res, 200, { ok: true, result });
     }
     const result = await createGeminiCustomVoice({
       baseUrl,
@@ -1668,27 +1779,204 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
 
   if (method === "POST" && pathname === "/api/pwa/tts/voices/list") {
-    const body = await readJsonBody<{ baseUrl?: string; apiKey?: string }>(req);
+    const body = await readJsonBody<{
+      provider?: PwaTtsProvider;
+      credentialId?: string;
+      baseUrl?: string;
+      apiKey?: string;
+    }>(req);
     const cfg = store.getConfig();
-    let savedTts: PwaTtsConfig | undefined;
+    let savedConfig: PwaRuntimeConfig | null = null;
     if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
       try {
-        savedTts = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config?.tts;
+        savedConfig = (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
       } catch {
-        savedTts = undefined;
+        savedConfig = null;
       }
     }
+    const savedTts = savedConfig?.tts;
+    const savedProfiles = Array.isArray(savedConfig?.apiProfiles) ? savedConfig!.apiProfiles! : [];
+    const credId =
+      typeof body.credentialId === "string" ? body.credentialId.trim() : savedTts?.credentialId || "";
+    const linkedProfile = credId ? savedProfiles.find((p) => p.id === credId) : undefined;
+
+    const provider: PwaTtsProvider =
+      body.provider === "qwen-tts" || (!body.provider && savedTts?.provider === "qwen-tts")
+        ? "qwen-tts"
+        : "gemini-tts";
+    const defOrigin =
+      provider === "qwen-tts"
+        ? "https://dashscope.aliyuncs.com"
+        : "https://generativelanguage.googleapis.com";
+    const slotKind = provider === "qwen-tts" ? "tts-qwen" : "tts-gemini";
     const baseUrl =
-      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+      (typeof body.baseUrl === "string" && body.baseUrl.trim()) ||
+      (linkedProfile ? resolveProfileBaseUrlForSlot(linkedProfile, slotKind) : "") ||
+      savedTts?.baseUrl ||
+      "";
     let apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    if (!apiKey && savedTts?.apiKey) {
-      const defOrigin = "https://generativelanguage.googleapis.com";
-      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
+    if (!apiKey && linkedProfile?.apiKey) {
+      apiKey = linkedProfile.apiKey;
+    } else if (!apiKey && savedTts?.apiKey) {
+      const savedDef =
+        savedTts.provider === "qwen-tts"
+          ? "https://dashscope.aliyuncs.com"
+          : "https://generativelanguage.googleapis.com";
+      if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || savedDef)) {
         apiKey = savedTts.apiKey;
       }
     }
-    const result = await listGeminiCustomVoices({ baseUrl, apiKey });
+    const result =
+      provider === "qwen-tts"
+        ? await listQwenCustomVoices({ baseUrl, apiKey })
+        : await listGeminiCustomVoices({ baseUrl, apiKey });
     return sendJson(res, 200, result);
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/models/list") {
+    const body = await readJsonBody<{
+      credentialId?: string;
+      kind?: PwaApiProfileKind;
+      baseUrl?: string;
+      apiKey?: string;
+      purpose?: "llm" | "tts" | "all";
+      endpointId?: string;
+      track?: "tts" | "tts-fallback" | "llm";
+      saveToProfile?: boolean;
+    }>(req);
+    const cfg = store.getConfig();
+    let savedConfig: PwaRuntimeConfig | null = null;
+    if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
+      try {
+        savedConfig =
+          (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
+      } catch {
+        savedConfig = null;
+      }
+    }
+    const savedProfiles = Array.isArray(savedConfig?.apiProfiles) ? savedConfig!.apiProfiles! : [];
+    const credId = typeof body.credentialId === "string" ? body.credentialId.trim() : "";
+    const linkedProfile = credId ? savedProfiles.find((p) => p.id === credId) : undefined;
+
+    let kind: PwaApiProfileKind | undefined =
+      body.kind === "gemini" ||
+      body.kind === "dashscope" ||
+      body.kind === "openai" ||
+      body.kind === "openai-compat"
+        ? body.kind
+        : linkedProfile?.kind;
+    let baseUrl =
+      (typeof body.baseUrl === "string" && body.baseUrl.trim()) ||
+      linkedProfile?.baseUrl ||
+      "";
+    let apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+
+    if (!apiKey && linkedProfile?.apiKey) {
+      apiKey = linkedProfile.apiKey;
+    } else if (!apiKey && savedConfig) {
+      if (body.track === "tts" && savedConfig.tts?.apiKey) {
+        const defOrigin =
+          savedConfig.tts.provider === "qwen-tts"
+            ? "https://dashscope.aliyuncs.com"
+            : savedConfig.tts.provider === "openai-tts"
+              ? "https://api.openai.com"
+              : "https://generativelanguage.googleapis.com";
+        const nextOrigin = normalizedOrigin(baseUrl || defOrigin);
+        const prevOrigin = normalizedOrigin(savedConfig.tts.baseUrl || defOrigin);
+        if (nextOrigin && prevOrigin && nextOrigin === prevOrigin) {
+          apiKey = savedConfig.tts.apiKey;
+          if (!baseUrl) baseUrl = savedConfig.tts.baseUrl || defOrigin;
+        }
+      } else if (body.track === "tts-fallback" && savedConfig.tts?.fallback?.apiKey) {
+        const fb = savedConfig.tts.fallback;
+        const defOrigin =
+          fb.type === "qwen-tts"
+            ? "https://dashscope.aliyuncs.com"
+            : fb.type === "openai-tts"
+              ? "https://api.openai.com"
+              : "https://generativelanguage.googleapis.com";
+        const nextOrigin = normalizedOrigin(baseUrl || defOrigin);
+        const prevOrigin = normalizedOrigin(fb.baseUrl || defOrigin);
+        if (nextOrigin && prevOrigin && nextOrigin === prevOrigin) {
+          apiKey = fb.apiKey || "";
+          if (!baseUrl) baseUrl = fb.baseUrl || defOrigin;
+        }
+      } else {
+        const allEps = [savedConfig.llm.primary, ...(savedConfig.llm.fallbacks || [])];
+        const ep = body.endpointId
+          ? allEps.find((item) => item.id === body.endpointId)
+          : allEps.find((item) => normalizedOrigin(item.baseUrl) === normalizedOrigin(baseUrl));
+        if (ep?.apiKey && normalizedOrigin(baseUrl || ep.baseUrl) === normalizedOrigin(ep.baseUrl)) {
+          apiKey = ep.apiKey;
+          if (!baseUrl) baseUrl = ep.baseUrl;
+        }
+      }
+    }
+
+    const purpose =
+      body.purpose === "llm" || body.purpose === "tts" || body.purpose === "all"
+        ? body.purpose
+        : body.track === "tts" || body.track === "tts-fallback"
+          ? "tts"
+          : body.track === "llm"
+            ? "llm"
+            : "all";
+    const result = await fetchProviderModels({ kind, baseUrl, apiKey, purpose });
+
+    let updatedConfig: ReturnType<typeof redactPwaRuntimeConfig> | undefined;
+    if (
+      body.saveToProfile &&
+      linkedProfile &&
+      savedConfig &&
+      cfg.s3 &&
+      cfg.pwaConfigKey?.trim() &&
+      result.liveCount > 0
+    ) {
+      const liveIds = result.models.filter((m) => m.group === "live").map((m) => m.id).slice(0, 180);
+      const now = new Date().toISOString();
+      const nextProfiles = savedProfiles.map((p) =>
+        p.id === linkedProfile.id
+          ? { ...p, cachedModels: liveIds, modelsFetchedAt: now }
+          : p
+      );
+      const nextConfig: PwaRuntimeConfig = {
+        ...savedConfig,
+        apiProfiles: nextProfiles,
+        updatedAt: now,
+        updatedByDevice: cfg.deviceName || cfg.deviceId
+      };
+      await savePwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey, nextConfig);
+      updatedConfig = redactPwaRuntimeConfig(nextConfig);
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      result,
+      ...(updatedConfig ? { config: updatedConfig } : {})
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/profiles/import-existing") {
+    const cfg = store.getConfig();
+    if (!cfg.s3 || !cfg.pwaConfigKey?.trim()) {
+      return sendError(res, 400, "请先配置 S3/R2 与本地 pwaConfigKey 后再导入已有 API 凭证。");
+    }
+    const storage = new S3ObjectStorage(cfg.s3);
+    const loaded = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
+    if (!loaded?.config) {
+      return sendError(res, 400, "尚未保存 PWA 运行时配置，暂无可导入的已有凭证。");
+    }
+    const migrated = importExistingApiProfilesFromConfig(loaded.config);
+    if (migrated.importedCount > 0 || migrated.boundSlots > 0) {
+      migrated.config.updatedByDevice = cfg.deviceName || cfg.deviceId;
+      await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, migrated.config);
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      importedCount: migrated.importedCount,
+      boundSlots: migrated.boundSlots,
+      config: redactPwaRuntimeConfig(migrated.config)
+    });
   }
 
   if (method === "POST" && pathname === "/api/pwa/tts/voices/analyze") {
@@ -1711,14 +1999,22 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       }
     }
     const savedTts = savedConfig?.tts;
+    const savedGeminiProfile = (savedConfig?.apiProfiles || []).find(
+      (p) => p.kind === "gemini" && p.apiKey?.trim()
+    );
     const baseUrl =
-      typeof body.baseUrl === "string" ? body.baseUrl.trim() : savedTts?.baseUrl || "";
+      (typeof body.baseUrl === "string" && body.baseUrl.trim()) ||
+      (savedTts?.provider === "gemini-tts" ? savedTts.baseUrl || "" : "") ||
+      (savedGeminiProfile ? resolveProfileBaseUrlForSlot(savedGeminiProfile, "tts-gemini") : "");
     let geminiApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    if (!geminiApiKey && savedTts?.apiKey && savedTts.provider !== "openai-tts") {
+    if (!geminiApiKey && savedTts?.apiKey && savedTts.provider === "gemini-tts") {
       const defOrigin = "https://generativelanguage.googleapis.com";
       if (normalizedOrigin(baseUrl || defOrigin) === normalizedOrigin(savedTts.baseUrl || defOrigin)) {
         geminiApiKey = savedTts.apiKey;
       }
+    }
+    if (!geminiApiKey && savedGeminiProfile?.apiKey) {
+      geminiApiKey = savedGeminiProfile.apiKey;
     }
     const llmEndpoints = savedConfig
       ? [savedConfig.llm.primary, ...(savedConfig.llm.fallbacks || [])]

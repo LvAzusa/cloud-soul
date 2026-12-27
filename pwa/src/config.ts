@@ -60,8 +60,8 @@ export interface PwaFeaturesConfig {
   allowHandoffWrite: boolean;
 }
 
-export type PwaTtsProvider = "gemini-tts" | "openai-tts";
-export type PwaTtsFallbackType = "none" | "gemini-tts" | "openai-tts";
+export type PwaTtsProvider = "gemini-tts" | "qwen-tts" | "openai-tts";
+export type PwaTtsFallbackType = "none" | "gemini-tts" | "qwen-tts" | "openai-tts";
 export type PwaTtsEmotionMode = "local" | "llm" | "off";
 
 export interface PwaTtsFallbackConfig {
@@ -344,20 +344,37 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
   const ttsRaw = isRecord(input.tts) ? input.tts : null;
   const ttsFallbackRaw = ttsRaw && isRecord(ttsRaw.fallback) ? ttsRaw.fallback : {};
   const hasTopProvider =
-    ttsRaw && (ttsRaw.provider === "gemini-tts" || ttsRaw.provider === "openai-tts");
+    ttsRaw &&
+    (ttsRaw.provider === "gemini-tts" ||
+      ttsRaw.provider === "qwen-tts" ||
+      ttsRaw.provider === "openai-tts");
   const legacyMigrated =
     Boolean(ttsRaw) &&
     !hasTopProvider &&
-    (ttsFallbackRaw.type === "gemini-tts" || ttsFallbackRaw.type === "openai-tts");
+    (ttsFallbackRaw.type === "gemini-tts" ||
+      ttsFallbackRaw.type === "qwen-tts" ||
+      ttsFallbackRaw.type === "openai-tts");
   const rawFallbackType = legacyMigrated ? "none" : text(ttsFallbackRaw.type);
   const fallbackType: PwaTtsFallbackType =
-    rawFallbackType === "gemini-tts" || rawFallbackType === "openai-tts"
+    rawFallbackType === "gemini-tts" ||
+    rawFallbackType === "qwen-tts" ||
+    rawFallbackType === "openai-tts"
       ? rawFallbackType
       : "none";
   const provider: PwaTtsProvider =
     ttsRaw?.provider === "openai-tts" || (legacyMigrated && ttsFallbackRaw.type === "openai-tts")
       ? "openai-tts"
-      : "gemini-tts";
+      : ttsRaw?.provider === "qwen-tts" || (legacyMigrated && ttsFallbackRaw.type === "qwen-tts")
+        ? "qwen-tts"
+        : "gemini-tts";
+  const defaultModelFor = (p: PwaTtsProvider | PwaTtsFallbackType) =>
+    p === "openai-tts"
+      ? "tts-1"
+      : p === "qwen-tts"
+        ? "qwen3-tts-instruct-flash"
+        : "gemini-3.8-flash-tts";
+  const defaultVoiceFor = (p: PwaTtsProvider | PwaTtsFallbackType) =>
+    p === "openai-tts" ? "nova" : p === "qwen-tts" ? "Cherry" : "Leda";
   const rawEmotion = ttsRaw ? text(ttsRaw.emotionMode) : "";
   const emotionMode: PwaTtsEmotionMode =
     rawEmotion === "llm" || rawEmotion === "off" ? rawEmotion : "local";
@@ -377,10 +394,10 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
             : "",
         model:
           text(hasTopProvider ? ttsRaw.model : legacyMigrated ? ttsFallbackRaw.model : "") ||
-          (provider === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts"),
+          defaultModelFor(provider),
         voiceId:
           text(hasTopProvider ? ttsRaw.voiceId : legacyMigrated ? ttsFallbackRaw.voiceId : "") ||
-          (provider === "openai-tts" ? "nova" : "Leda"),
+          defaultVoiceFor(provider),
         baseStyle: text(ttsRaw.baseStyle),
         emotionMode,
         fallback: {
@@ -390,10 +407,8 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
             !legacyMigrated && typeof ttsFallbackRaw.apiKey === "string"
               ? ttsFallbackRaw.apiKey.trim()
               : "",
-          voiceId: text(ttsFallbackRaw.voiceId) || (fallbackType === "openai-tts" ? "nova" : "Aoede"),
-          model:
-            text(ttsFallbackRaw.model) ||
-            (fallbackType === "openai-tts" ? "tts-1" : "gemini-3.8-flash-tts")
+          voiceId: text(ttsFallbackRaw.voiceId) || defaultVoiceFor(fallbackType),
+          model: text(ttsFallbackRaw.model) || defaultModelFor(fallbackType)
         }
       }
     : undefined;
@@ -830,11 +845,18 @@ export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVo
   const tts = config.tts;
   const primaryConfigured = Boolean(tts?.apiKey?.trim());
   const fbType: PwaTtsFallbackType =
-    tts?.fallback?.type === "gemini-tts" || tts?.fallback?.type === "openai-tts"
+    tts?.fallback?.type === "gemini-tts" ||
+    tts?.fallback?.type === "qwen-tts" ||
+    tts?.fallback?.type === "openai-tts"
       ? tts.fallback.type
       : "none";
   const fallbackConfigured = fbType !== "none" && Boolean(tts?.fallback?.apiKey?.trim());
-  const provider: PwaTtsProvider = tts?.provider === "openai-tts" ? "openai-tts" : "gemini-tts";
+  const provider: PwaTtsProvider =
+    tts?.provider === "openai-tts"
+      ? "openai-tts"
+      : tts?.provider === "qwen-tts"
+        ? "qwen-tts"
+        : "gemini-tts";
   const emotionMode: PwaTtsEmotionMode =
     tts?.emotionMode === "llm" || tts?.emotionMode === "off" ? tts.emotionMode : "local";
   const expression = resolveExpressionConfig(config);
