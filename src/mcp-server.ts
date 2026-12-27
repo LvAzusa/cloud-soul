@@ -47,7 +47,7 @@ async function tryBackgroundSync(): Promise<{ synced: boolean; error?: string }>
 
 const server = new McpServer({
   name: "cloud-soul",
-  version: "0.2.0"
+  version: "0.3.0"
 });
 
 // ---- Persona Tools ----
