@@ -6105,7 +6105,12 @@ async function checkHealthAndBoot() {
       return false;
     }
     closeModal("loginModal");
-    return await loadVaultData();
+    const ok = await loadVaultData();
+    if (ok) {
+      loadPushStatus().catch(() => undefined);
+      applyPendingPushDeepLink().catch(() => undefined);
+    }
+    return ok;
   } catch (err) {
     document.getElementById("healthText").textContent = "连接失败";
     document.getElementById("healthDetails").innerHTML = `<div><dt>错误</dt><dd>${escapeHtml(String(err))}</dd></div>`;
@@ -7683,6 +7688,301 @@ function setupEvents() {
 
   setupSheetGestures();
   setupViewportTracking();
+  setupWebPushEvents();
+}
+
+// ---------------------------------------------------------------------------
+// Web Push (iOS Standalone + Proactive Notifications)
+// ---------------------------------------------------------------------------
+
+const pushUiState = {
+  server: null,
+  localEndpoint: "",
+  busy: false,
+  pendingDeepLink: (() => {
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      const personaId = (qs.get("personaId") || "").trim();
+      const sessionId = (qs.get("sessionId") || "").trim();
+      if (personaId || sessionId) return { personaId, sessionId };
+    } catch {}
+    return null;
+  })()
+};
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = atob(base64);
+  const output = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    output[i] = rawData.charCodeAt(i);
+  }
+  return output;
+}
+
+function isAppleMobileBrowser() {
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isStandaloneMode() {
+  return (
+    window.matchMedia("(display-mode: standalone)").matches ||
+    window.navigator.standalone === true
+  );
+}
+
+function renderPushSettingsUi() {
+  const pill = document.getElementById("pushStatusPill");
+  const statusText = document.getElementById("pushStatusText");
+  const subEl = document.getElementById("pushSettingsSub");
+  const chk = document.getElementById("chkPushSubscribe");
+  const tip = document.getElementById("pushStandaloneTip");
+  const actions = document.getElementById("pushTestActions");
+  if (!pill || !statusText || !subEl || !chk) return;
+
+  const supported =
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window;
+  const needIosInstall = isAppleMobileBrowser() && !isStandaloneMode();
+  if (tip) tip.hidden = !needIosInstall;
+
+  const srv = pushUiState.server;
+  const subscribed = Boolean(pushUiState.localEndpoint);
+
+  if (needIosInstall) {
+    statusText.textContent = "需添加到主屏";
+    pill.dataset.state = "warn";
+    chk.checked = false;
+    chk.disabled = true;
+    subEl.textContent = "在主屏幕独立 App 中打开即可开启锁屏推送";
+    if (actions) actions.hidden = true;
+    return;
+  }
+
+  if (!supported) {
+    statusText.textContent = "浏览器不支持";
+    pill.dataset.state = "err";
+    chk.checked = false;
+    chk.disabled = true;
+    subEl.textContent = "当前环境不支持 Web Push 推送能力";
+    if (actions) actions.hidden = true;
+    return;
+  }
+
+  if (!srv) {
+    statusText.textContent = "同步中";
+    pill.dataset.state = "";
+    chk.disabled = true;
+    return;
+  }
+
+  if (!srv.configured || !srv.vapidPublicKey) {
+    statusText.textContent = "待桌面端生成密钥";
+    pill.dataset.state = "warn";
+    chk.checked = false;
+    chk.disabled = true;
+    subEl.textContent = "请先在桌面端 CloudSoul 控制台「声音与表达」生成 VAPID 推送密钥对";
+    if (actions) actions.hidden = true;
+    return;
+  }
+
+  chk.disabled = pushUiState.busy;
+  chk.checked = subscribed;
+  const coolHours = Math.round((Number(srv.cooldownMinutes || 300) / 60) * 10) / 10;
+  const policyText = `今日已发 ${srv.sentToday || 0}/${srv.dailyCap ?? 2} · 勿扰 ${srv.quietHoursStart || "23:30"}–${srv.quietHoursEnd || "08:30"} · 冷却 ${coolHours}h`;
+
+  if (subscribed) {
+    statusText.textContent = srv.enabled ? "已开启" : "已订阅（总开关待开）";
+    pill.dataset.state = srv.enabled ? "ok" : "warn";
+    subEl.textContent = srv.enabled
+      ? policyText
+      : `本机已订阅，请在桌面端打开「主动消息推送总开关」 · ${policyText}`;
+  } else {
+    statusText.textContent = srv.enabled ? "未订阅本机" : "未开启";
+    pill.dataset.state = "";
+    subEl.textContent = policyText;
+  }
+  if (actions) actions.hidden = !subscribed;
+}
+
+async function loadPushStatus() {
+  try {
+    const res = await api("/api/push/status");
+    if (res.ok) {
+      pushUiState.server = await res.json();
+    }
+  } catch {
+    // ignore transient error
+  }
+  try {
+    if ("serviceWorker" in navigator && "PushManager" in window) {
+      const reg = await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+      pushUiState.localEndpoint = existing?.endpoint || "";
+    }
+  } catch {
+    pushUiState.localEndpoint = "";
+  }
+  renderPushSettingsUi();
+}
+
+async function toggleWebPushSubscription(enable) {
+  if (pushUiState.busy) return;
+  const srv = pushUiState.server;
+  const chk = document.getElementById("chkPushSubscribe");
+  if (!srv?.vapidPublicKey) {
+    if (chk) chk.checked = false;
+    showToast("请先在桌面端生成 VAPID 推送密钥对");
+    return;
+  }
+  pushUiState.busy = true;
+  renderPushSettingsUi();
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    if (enable) {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        showToast("未授予通知权限，可在系统设置中重新开启");
+        pushUiState.localEndpoint = "";
+        return;
+      }
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(srv.vapidPublicKey)
+        });
+      }
+      const subJson = sub.toJSON ? sub.toJSON() : { endpoint: sub.endpoint };
+      const label = isAppleMobileBrowser() ? "iPhone / iPad PWA" : "移动浏览器";
+      const res = await api("/api/push/subscribe", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          subscription: subJson,
+          deviceLabel: label,
+          personaId: state.activePersonaId || undefined
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "保存推送订阅失败");
+      pushUiState.localEndpoint = sub.endpoint;
+      showToast("已开启锁屏主动推送，可点下方按钮立即测试");
+    } else {
+      const sub = await reg.pushManager.getSubscription();
+      const endpoint = sub?.endpoint || pushUiState.localEndpoint;
+      if (sub) await sub.unsubscribe().catch(() => undefined);
+      if (endpoint) {
+        await api("/api/push/unsubscribe", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ endpoint })
+        }).catch(() => undefined);
+      }
+      pushUiState.localEndpoint = "";
+      showToast("已关闭本机锁屏推送");
+    }
+    await loadPushStatus();
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) {
+      showToast(`推送设置失败：${err.message || String(err)}`);
+    }
+  } finally {
+    pushUiState.busy = false;
+    renderPushSettingsUi();
+  }
+}
+
+async function triggerPwaTestPush(mode) {
+  const btnId = mode === "ai" ? "btnPushTestAi" : "btnPushTestQuick";
+  const btn = document.getElementById(btnId);
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/push/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mode,
+        personaId: state.activePersonaId || undefined
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast(data.error || "测试推送未送达");
+      return;
+    }
+    showToast(
+      mode === "ai"
+        ? "AI 问候已写入云端会话并发送至锁屏通知"
+        : `测试通知已发往 ${data.delivered} 台设备`
+    );
+    if (mode === "ai" && data.sessionId && state.activePersonaId) {
+      await syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
+      const found = state.sessions.find((s) => s.id === data.sessionId);
+      if (found) {
+        selectSession(found.id);
+      }
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) {
+      showToast(`测试推送失败：${err.message || String(err)}`);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function applyPendingPushDeepLink(override) {
+  const link = override || pushUiState.pendingDeepLink;
+  if (!link) return;
+  pushUiState.pendingDeepLink = null;
+  if (link.personaId && link.personaId !== state.activePersonaId && state.personas.some((p) => p.id === link.personaId)) {
+    await switchPersona(link.personaId);
+  }
+  if (state.activePersonaId) {
+    await syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
+  }
+  if (link.sessionId) {
+    const match = state.sessions.find((s) => s.id === link.sessionId);
+    if (match) {
+      selectSession(match.id);
+    }
+  }
+  switchTab("chat");
+  scrollFeedToBottom();
+  try {
+    if (window.location.search.includes("sessionId=") || window.location.search.includes("personaId=")) {
+      window.history.replaceState({}, "", "/");
+    }
+  } catch {}
+}
+
+function setupWebPushEvents() {
+  const chk = document.getElementById("chkPushSubscribe");
+  if (chk) {
+    chk.addEventListener("change", () => {
+      toggleWebPushSubscription(chk.checked);
+    });
+  }
+  document.getElementById("btnPushTestQuick")?.addEventListener("click", () => triggerPwaTestPush("quick"));
+  document.getElementById("btnPushTestAi")?.addEventListener("click", () => triggerPwaTestPush("ai"));
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (msg && msg.type === "CLOUDSOUL_OPEN_SESSION") {
+        applyPendingPushDeepLink({
+          personaId: typeof msg.personaId === "string" ? msg.personaId : "",
+          sessionId: typeof msg.sessionId === "string" ? msg.sessionId : ""
+        }).catch(() => undefined);
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------

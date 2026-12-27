@@ -105,6 +105,24 @@ export interface PwaExpressionConfig {
   quietHoursEnd: string;
 }
 
+export interface PwaWebPushPrivateKeyJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  d: string;
+}
+
+export interface PwaWebPushConfig {
+  enabled: boolean;
+  subject: string;
+  vapidPublicKey: string;
+  vapidPrivateKeyJwk?: PwaWebPushPrivateKeyJwk;
+  cooldownMinutes: number;
+  timezoneOffsetMinutes: number;
+  activePersonaId?: string;
+}
+
 export interface RedactedVoiceCapabilities {
   ttsEnabled: boolean;
   ttsAutoPlay: boolean;
@@ -114,6 +132,8 @@ export interface RedactedVoiceCapabilities {
   sttEnabled: boolean;
   sttEndpointId: string | null;
   expression: PwaExpressionConfig;
+  webPushEnabled: boolean;
+  vapidPublicKey: string | null;
 }
 
 export interface PwaRuntimeConfig {
@@ -131,6 +151,7 @@ export interface PwaRuntimeConfig {
   tts?: PwaTtsConfig;
   stt?: PwaSttConfig;
   expression?: PwaExpressionConfig;
+  webPush?: PwaWebPushConfig;
   updatedAt: string;
   updatedByDevice: string;
 }
@@ -414,6 +435,36 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
       }
     : undefined;
 
+  const pushRaw = isRecord(input.webPush) ? input.webPush : null;
+  const parseJwk = (raw: unknown): PwaWebPushPrivateKeyJwk | undefined => {
+    if (!isRecord(raw)) return undefined;
+    const kty = text(raw.kty);
+    const crv = text(raw.crv);
+    const x = text(raw.x);
+    const y = text(raw.y);
+    const d = text(raw.d);
+    if (kty !== "EC" || crv !== "P-256" || !x || !y || !d) return undefined;
+    return { kty: "EC", crv: "P-256", x, y, d };
+  };
+  const pushSubjectRaw = pushRaw ? text(pushRaw.subject).slice(0, 180) : "";
+  const pushSubject =
+    /^(mailto:|https:\/\/)/i.test(pushSubjectRaw) && !/@localhost$/i.test(pushSubjectRaw)
+      ? pushSubjectRaw
+      : "mailto:notifications@cloudsoul.app";
+  const pushPrivJwk = pushRaw ? parseJwk(pushRaw.vapidPrivateKeyJwk) : undefined;
+  const pushActivePersonaId = pushRaw ? text(pushRaw.activePersonaId).slice(0, 64) : "";
+  const webPush: PwaWebPushConfig | undefined = pushRaw
+    ? {
+        enabled: pushRaw.enabled === true,
+        subject: pushSubject,
+        vapidPublicKey: text(pushRaw.vapidPublicKey).slice(0, 180),
+        ...(pushPrivJwk ? { vapidPrivateKeyJwk: pushPrivJwk } : {}),
+        cooldownMinutes: boundedNumber(pushRaw.cooldownMinutes, 300, 30, 1440),
+        timezoneOffsetMinutes: boundedNumber(pushRaw.timezoneOffsetMinutes, 480, -720, 840),
+        ...(pushActivePersonaId ? { activePersonaId: pushActivePersonaId } : {})
+      }
+    : undefined;
+
   return {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
@@ -433,6 +484,7 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
     ...(tts ? { tts } : {}),
     ...(stt ? { stt } : {}),
     ...(expression ? { expression } : {}),
+    ...(webPush ? { webPush } : {}),
     updatedAt: text(input.updatedAt) || new Date().toISOString(),
     updatedByDevice: text(input.updatedByDevice) || "unknown"
   };
@@ -757,7 +809,23 @@ export function resolveExpressionConfig(config: PwaRuntimeConfig): PwaExpression
   };
 }
 
-/** Secret-free voice & expression capability flags exposed to authenticated PWA clients. */
+export function resolveWebPushConfig(config: PwaRuntimeConfig): PwaWebPushConfig {
+  const raw = config.webPush;
+  return {
+    enabled: Boolean(raw?.enabled),
+    subject:
+      raw?.subject && /^(mailto:|https:\/\/)/i.test(raw.subject) && !/@localhost$/i.test(raw.subject)
+        ? raw.subject
+        : "mailto:notifications@cloudsoul.app",
+    vapidPublicKey: (raw?.vapidPublicKey || "").trim(),
+    ...(raw?.vapidPrivateKeyJwk ? { vapidPrivateKeyJwk: raw.vapidPrivateKeyJwk } : {}),
+    cooldownMinutes: raw ? boundedNumber(raw.cooldownMinutes, 300, 30, 1440) : 300,
+    timezoneOffsetMinutes: raw ? boundedNumber(raw.timezoneOffsetMinutes, 480, -720, 840) : 480,
+    ...(raw?.activePersonaId?.trim() ? { activePersonaId: raw.activePersonaId.trim() } : {})
+  };
+}
+
+/** Secret-free voice, expression & push capability flags exposed to authenticated PWA clients. */
 export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVoiceCapabilities {
   const tts = config.tts;
   const primaryConfigured = Boolean(tts?.apiKey?.trim());
@@ -770,6 +838,8 @@ export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVo
   const emotionMode: PwaTtsEmotionMode =
     tts?.emotionMode === "llm" || tts?.emotionMode === "off" ? tts.emotionMode : "local";
   const expression = resolveExpressionConfig(config);
+  const webPush = resolveWebPushConfig(config);
+  const pushReady = Boolean(webPush.vapidPublicKey && webPush.vapidPrivateKeyJwk);
   return {
     ttsEnabled: Boolean(tts?.enabled && (primaryConfigured || fallbackConfigured)),
     ttsAutoPlay: Boolean(
@@ -782,6 +852,8 @@ export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVo
     ttsFallbackType: fallbackConfigured ? fbType : "none",
     sttEnabled: config.stt?.enabled !== false && isLlmConfigured(config),
     sttEndpointId: config.stt?.endpointId?.trim() || null,
-    expression
+    expression,
+    webPushEnabled: Boolean(webPush.enabled && pushReady),
+    vapidPublicKey: pushReady ? webPush.vapidPublicKey : null
   };
 }

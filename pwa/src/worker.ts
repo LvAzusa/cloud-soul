@@ -9,6 +9,7 @@ import {
   ChatError,
   classifyAssetsWithAi,
   generateDailyStatus,
+  generateProactivePushMessage,
   generateRollingSummary,
   planRollingSummary,
   sanitizeChatMessages,
@@ -26,11 +27,24 @@ import {
   isLlmConfigured,
   listEndpointSummaries,
   loadRuntimeConfig,
+  resolveExpressionConfig,
+  resolveWebPushConfig,
   summarizeVoiceCapabilities,
   type PwaApprovalAction,
   type RuntimeConfigEnv,
   type PwaApprovalRequest
 } from "./config.ts";
+import {
+  PushError,
+  broadcastWebPush,
+  evaluateProactivePushGate,
+  listPushSubscriptions,
+  readPushDeliveryState,
+  removePushSubscription,
+  savePushDeliveryState,
+  upsertPushSubscription,
+  validatePushSubscriptionInput
+} from "./push.ts";
 import {
   MAX_STT_AUDIO_BYTES,
   VoiceError,
@@ -109,6 +123,9 @@ function errorResponse(err: unknown): Response {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
   if (err instanceof VoiceError) {
+    return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+  }
+  if (err instanceof PushError) {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
   console.error("cloud-soul-pwa error", err);
@@ -1383,6 +1400,164 @@ async function handleRequest(
           }
         }
 
+        // GET /api/push/status — Web Push subscription & daily proactive delivery state
+        if (pathname === "/api/push/status" && request.method === "GET") {
+          const resolved = await loadRuntimeConfig(env);
+          const webPush = resolveWebPushConfig(resolved.config);
+          const expr = resolveExpressionConfig(resolved.config);
+          const subs = await listPushSubscriptions(bucket, prefix);
+          const deliveryState = await readPushDeliveryState(
+            bucket,
+            prefix,
+            webPush.timezoneOffsetMinutes
+          );
+          const vapidReady = Boolean(webPush.vapidPublicKey && webPush.vapidPrivateKeyJwk);
+          return json({
+            ok: true,
+            enabled: Boolean(webPush.enabled && vapidReady),
+            configured: vapidReady,
+            vapidPublicKey: vapidReady ? webPush.vapidPublicKey : null,
+            subscriptionCount: subs.length,
+            devices: subs.map((s) => ({
+              id: s.id,
+              deviceLabel: s.deviceLabel || "移动设备",
+              personaId: s.personaId || null,
+              updatedAt: s.updatedAt
+            })),
+            dailyCap: expr.proactiveDailyCap,
+            sentToday: deliveryState.sentToday,
+            quietHoursStart: expr.quietHoursStart,
+            quietHoursEnd: expr.quietHoursEnd,
+            cooldownMinutes: webPush.cooldownMinutes,
+            timezoneOffsetMinutes: webPush.timezoneOffsetMinutes,
+            lastPushAt: deliveryState.lastPushAt || null,
+            lastPreview: deliveryState.lastPreview || null
+          });
+        }
+
+        // POST /api/push/subscribe — register or refresh a device Web Push subscription
+        if (pathname === "/api/push/subscribe" && request.method === "POST") {
+          const body = await parseJsonObject(request);
+          if (!body) return json({ ok: false, error: "无效的 JSON 请求体" }, 400);
+          try {
+            const validated = validatePushSubscriptionInput(body);
+            const ua = request.headers.get("user-agent") || undefined;
+            const { subscription, total } = await upsertPushSubscription(bucket, prefix, {
+              ...validated,
+              userAgent: ua
+            });
+            return json({
+              ok: true,
+              subscriptionId: subscription.id,
+              subscriptionCount: total
+            });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+
+        // POST /api/push/unsubscribe — remove a device Web Push subscription
+        if (pathname === "/api/push/unsubscribe" && request.method === "POST") {
+          const body = await parseJsonObject(request);
+          if (!body) return json({ ok: false, error: "无效的 JSON 请求体" }, 400);
+          const target =
+            typeof body.endpoint === "string"
+              ? body.endpoint
+              : typeof body.subscriptionId === "string"
+                ? body.subscriptionId
+                : "";
+          if (!target.trim()) {
+            return json({ ok: false, error: "缺少 endpoint 或 subscriptionId" }, 400);
+          }
+          const result = await removePushSubscription(bucket, prefix, target);
+          return json({ ok: true, removed: result.removed, subscriptionCount: result.total });
+        }
+
+        // POST /api/push/test — send an immediate quick test or full AI-generated proactive push
+        if (pathname === "/api/push/test" && request.method === "POST") {
+          const body = await parseJsonObject(request);
+          if (!body) return json({ ok: false, error: "无效的 JSON 请求体" }, 400);
+          const mode = body.mode === "ai" ? "ai" : "quick";
+          const requestedPersonaId =
+            typeof body.personaId === "string" ? body.personaId.trim() : "";
+          const resolved = await loadRuntimeConfig(env, { forceRefresh: true });
+          const webPush = resolveWebPushConfig(resolved.config);
+          try {
+            const personas = await listPersonas(bucket, prefix);
+            const targetPersona =
+              (requestedPersonaId ? personas.find((p) => p.id === requestedPersonaId) : null) ||
+              (webPush.activePersonaId ? personas.find((p) => p.id === webPush.activePersonaId) : null) ||
+              personas[0];
+            if (!targetPersona) {
+              return json({ ok: false, error: "R2 金库中尚未同步任何人设卡" }, 404);
+            }
+            const displayName = targetPersona.displayName || targetPersona.name;
+            let bodyText = "推送通道已打通！锁屏通知正常送达，点击即可直达对话。";
+            let previewText = bodyText;
+            let sessionId: string | undefined;
+            let source: "quick" | "llm" | "fallback" = "quick";
+
+            if (mode === "ai") {
+              const vault = await loadPersonaVault(bucket, prefix, targetPersona.id);
+              if (vault) {
+                const dailyStatus = await readDailyStatus(bucket, prefix, targetPersona.id);
+                const generated = await generateProactivePushMessage(resolved.config, vault, {
+                  dailyStatus,
+                  timezoneOffsetMinutes: webPush.timezoneOffsetMinutes
+                });
+                bodyText = generated.text;
+                previewText = generated.preview;
+                source = generated.source;
+                const appended = await appendProactiveMessageToSession(
+                  bucket,
+                  prefix,
+                  targetPersona.id,
+                  bodyText,
+                  generated.model
+                );
+                sessionId = appended.sessionId;
+              }
+            }
+
+            const targetUrl = sessionId
+              ? `/?personaId=${encodeURIComponent(targetPersona.id)}&sessionId=${encodeURIComponent(sessionId)}`
+              : `/?personaId=${encodeURIComponent(targetPersona.id)}`;
+            const summary = await broadcastWebPush(
+              bucket,
+              prefix,
+              resolved.config,
+              {
+                title: displayName,
+                body: previewText,
+                url: targetUrl,
+                personaId: targetPersona.id,
+                ...(sessionId ? { sessionId } : {}),
+                tag: mode === "ai" ? `cloudsoul-proactive-${targetPersona.id}` : "cloudsoul-test",
+                icon: "/icons/icon-192.png",
+                ts: new Date().toISOString(),
+                kind: mode === "ai" ? "proactive" : "test"
+              },
+              { urgency: "high" }
+            );
+            return json({
+              ok: summary.delivered > 0,
+              mode,
+              source,
+              personaId: targetPersona.id,
+              sessionId: sessionId || null,
+              preview: previewText,
+              ...summary,
+              ...(summary.total === 0
+                ? { error: "尚未有已订阅设备，请先在当前设备开启推送开关" }
+                : summary.delivered === 0
+                  ? { error: summary.results[0]?.error || "推送未能送达任何设备" }
+                  : {})
+            });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+
         // DELETE /api/approvals/:id — withdraw (cancel) own pending request only
         const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)$/);
         if (approvalMatch && request.method === "DELETE") {
@@ -1410,6 +1585,170 @@ async function handleRequest(
       return env.ASSETS.fetch(request);
 }
 
+async function appendProactiveMessageToSession(
+  bucket: R2Bucket,
+  prefix: string | undefined,
+  personaId: string,
+  content: string,
+  model?: string
+): Promise<{ sessionId: string; title: string }> {
+  const nowIso = new Date().toISOString();
+  const sessionIndex = await listSessions(bucket, prefix, personaId);
+  const latestMeta = sessionIndex.sessions.find((s) => !s.archived) || sessionIndex.sessions[0];
+  let existing = latestMeta ? await loadSession(bucket, prefix, personaId, latestMeta.id) : null;
+  const sessionId = existing?.id || `sess-push-${Date.now().toString(36)}`;
+  const msgId = `msg-push-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const existingMessages = Array.isArray(existing?.messages) ? existing.messages : [];
+  const nextMessages = [
+    ...existingMessages,
+    {
+      id: msgId,
+      role: "assistant" as const,
+      content,
+      createdAt: nowIso,
+      ...(model ? { model } : {})
+    }
+  ];
+  const saved = await saveSession(bucket, prefix, personaId, sessionId, {
+    id: sessionId,
+    title: existing?.title || "日常陪伴",
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+    handoffContext: existing?.handoffContext || "",
+    rollingSummary: existing?.rollingSummary || "",
+    summarizedCount: existing?.summarizedCount || 0,
+    summarizedUpToMessageId: existing?.summarizedUpToMessageId || null,
+    messages: nextMessages
+  });
+  return { sessionId: saved.session.id, title: saved.session.title };
+}
+
+export interface ProactiveCronRunResult {
+  sent: boolean;
+  reason?: string;
+  personaId?: string;
+  sessionId?: string;
+  delivered?: number;
+  total?: number;
+  preview?: string;
+}
+
+/**
+ * Scheduled proactive check-in runner (Cloudflare Worker Cron: every 30 minutes).
+ * Short-circuits with zero LLM calls whenever disabled, in quiet hours, on cooldown, or at daily cap.
+ */
+export async function runProactivePushCron(
+  env: Env,
+  options?: { nowMs?: number; fetchImpl?: typeof fetch }
+): Promise<ProactiveCronRunResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const bucket = env.VAULT_BUCKET;
+  if (!bucket) return { sent: false, reason: "no_bucket" };
+  const prefix = env.VAULT_PREFIX || "cloud-soul";
+
+  const resolved = await loadRuntimeConfig(env, { forceRefresh: true });
+  const webPush = resolveWebPushConfig(resolved.config);
+  const subscriptions = await listPushSubscriptions(bucket, prefix);
+  const deliveryState = await readPushDeliveryState(
+    bucket,
+    prefix,
+    webPush.timezoneOffsetMinutes,
+    nowMs
+  );
+
+  // Pick target persona before cooldown check so we can inspect its latest chat session activity.
+  const personas = await listPersonas(bucket, prefix);
+  if (personas.length === 0) return { sent: false, reason: "no_personas" };
+  const preferredId =
+    webPush.activePersonaId ||
+    subscriptions.find((s) => s.personaId)?.personaId ||
+    personas[0].id;
+  const targetPersona = personas.find((p) => p.id === preferredId) || personas[0];
+
+  let lastActivityAtMs: number | null = null;
+  try {
+    const sessionIndex = await listSessions(bucket, prefix, targetPersona.id);
+    if (sessionIndex.sessions.length > 0 && sessionIndex.sessions[0].updatedAt) {
+      const rawUpdated = sessionIndex.sessions[0].updatedAt as number | string;
+      const parsed = typeof rawUpdated === "number" ? rawUpdated : Date.parse(rawUpdated);
+      if (Number.isFinite(parsed)) lastActivityAtMs = parsed;
+    }
+  } catch {
+    lastActivityAtMs = null;
+  }
+
+  const gate = evaluateProactivePushGate({
+    config: resolved.config,
+    subscriptionsCount: subscriptions.length,
+    deliveryState,
+    lastActivityAtMs,
+    nowMs
+  });
+  if (!gate.eligible) {
+    return { sent: false, reason: gate.reason };
+  }
+
+  const vault = await loadPersonaVault(bucket, prefix, targetPersona.id);
+  if (!vault) return { sent: false, reason: "persona_vault_missing" };
+  const dailyStatus = await readDailyStatus(bucket, prefix, targetPersona.id);
+  const generated = await generateProactivePushMessage(resolved.config, vault, {
+    dailyStatus,
+    timezoneOffsetMinutes: webPush.timezoneOffsetMinutes,
+    nowMs,
+    fetchImpl: options?.fetchImpl
+  });
+
+  const appended = await appendProactiveMessageToSession(
+    bucket,
+    prefix,
+    targetPersona.id,
+    generated.text,
+    generated.model
+  );
+
+  const displayName = vault.persona.displayName || vault.persona.name;
+  const summary = await broadcastWebPush(
+    bucket,
+    prefix,
+    resolved.config,
+    {
+      title: displayName,
+      body: generated.preview,
+      url: `/?personaId=${encodeURIComponent(targetPersona.id)}&sessionId=${encodeURIComponent(appended.sessionId)}`,
+      personaId: targetPersona.id,
+      sessionId: appended.sessionId,
+      tag: `cloudsoul-proactive-${targetPersona.id}`,
+      icon: "/icons/icon-192.png",
+      ts: new Date(nowMs).toISOString(),
+      kind: "proactive"
+    },
+    { urgency: "normal", fetchImpl: options?.fetchImpl, nowMs }
+  );
+
+  const today = formatDateAtOffset(nowMs, webPush.timezoneOffsetMinutes);
+  const nextCount =
+    (deliveryState.dateKey === today ? deliveryState.sentToday : 0) + (summary.delivered > 0 ? 1 : 0);
+  await savePushDeliveryState(bucket, prefix, {
+    dateKey: today,
+    sentToday: nextCount,
+    lastPushAt: new Date(nowMs).toISOString(),
+    lastPersonaId: targetPersona.id,
+    lastSessionId: appended.sessionId,
+    lastPreview: generated.preview,
+    ...(summary.delivered === 0 && summary.results[0]?.error ? { lastError: summary.results[0].error } : {})
+  });
+
+  return {
+    sent: summary.delivered > 0,
+    personaId: targetPersona.id,
+    sessionId: appended.sessionId,
+    delivered: summary.delivered,
+    total: summary.total,
+    preview: generated.preview,
+    ...(summary.delivered === 0 ? { reason: "delivery_failed" } : {})
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -1419,5 +1758,12 @@ export default {
     } catch (err) {
       return applyApiSecurityHeaders(url.pathname, errorResponse(err));
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      runProactivePushCron(env).catch((err) => {
+        console.error("cloud-soul-pwa proactive push cron failed", err);
+      })
+    );
   }
 } satisfies ExportedHandler<Env>;

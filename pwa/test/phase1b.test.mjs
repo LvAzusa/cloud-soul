@@ -25,6 +25,17 @@ import {
   wrapPcm16ToWav
 } from "../src/voice.ts";
 import {
+  base64UrlToBytes,
+  buildVapidAuthHeader,
+  bytesToBase64Url,
+  encryptWebPushPayload,
+  evaluateProactivePushGate,
+  isWithinQuietHours,
+  listPushSubscriptions,
+  readPushDeliveryState
+} from "../src/push.ts";
+import { runProactivePushCron } from "../src/worker.ts";
+import {
   createSessionCookie,
   hashPwaPassword,
   isRequestAuthenticated,
@@ -3155,4 +3166,229 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   const styleSection = buildExpressionStyleSection(customCfg.expression);
   assert.ok(styleSection.includes("vivid"));
   assert.ok(styleSection.includes("major milestones"));
+});
+
+test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verification, quiet hours, API routes & Cron", async () => {
+  // 1. Generate real P-256 VAPID keypair + UA ECDH keypair
+  const vapidPair = await crypto.webcrypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const vapidPubRaw = new Uint8Array(await crypto.webcrypto.subtle.exportKey("raw", vapidPair.publicKey));
+  const vapidPublicKey = bytesToBase64Url(vapidPubRaw);
+  const vapidPrivJwk = await crypto.webcrypto.subtle.exportKey("jwk", vapidPair.privateKey);
+  const vapidPrivateKeyJwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: vapidPrivJwk.x,
+    y: vapidPrivJwk.y,
+    d: vapidPrivJwk.d
+  };
+
+  // 2. Verify VAPID ES256 JWT signature cryptographically
+  const { authorization, jwt } = await buildVapidAuthHeader({
+    endpoint: "https://web.push.apple.com/QM12345",
+    subject: "mailto:cloudsoul@localhost",
+    vapidPublicKey,
+    vapidPrivateKeyJwk,
+    nowMs: Date.parse("2026-12-27T06:00:00.000Z")
+  });
+  assert.ok(authorization.startsWith(`vapid t=${jwt}, k=${vapidPublicKey}`));
+  const [hPart, pPart, sPart] = jwt.split(".");
+  const jwtPayload = JSON.parse(Buffer.from(pPart, "base64url").toString("utf8"));
+  assert.equal(jwtPayload.aud, "https://web.push.apple.com");
+  assert.equal(jwtPayload.sub, "mailto:notifications@cloudsoul.app");
+  const sigVerified = await crypto.webcrypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    vapidPair.publicKey,
+    base64UrlToBytes(sPart),
+    new TextEncoder().encode(`${hPart}.${pPart}`)
+  );
+  assert.equal(sigVerified, true);
+
+  // 3. Encrypt payload per RFC 8291 and independently decrypt with UA private key!
+  const uaPair = await crypto.webcrypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveBits"]
+  );
+  const uaPubRaw = new Uint8Array(await crypto.webcrypto.subtle.exportKey("raw", uaPair.publicKey));
+  const authSecret = crypto.webcrypto.getRandomValues(new Uint8Array(16));
+  const originalJson = JSON.stringify({ title: "白洲月", body: "午后记得喝水呀～", url: "/?personaId=luna" });
+  const encrypted = await encryptWebPushPayload(
+    { p256dh: bytesToBase64Url(uaPubRaw), auth: bytesToBase64Url(authSecret) },
+    new TextEncoder().encode(originalJson)
+  );
+  // Parse aes128gcm header: salt(16) || rs(4) || idlen(1) || asPub(65) || ciphertext
+  const salt = encrypted.subarray(0, 16);
+  const rs = new DataView(encrypted.buffer, encrypted.byteOffset + 16, 4).getUint32(0, false);
+  const keyLen = encrypted[20];
+  assert.equal(rs, 4096);
+  assert.equal(keyLen, 65);
+  const asPubRaw = encrypted.subarray(21, 86);
+  const ciphertext = encrypted.subarray(86);
+
+  const asPubKey = await crypto.webcrypto.subtle.importKey(
+    "raw",
+    asPubRaw,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const sharedSecret = new Uint8Array(
+    await crypto.webcrypto.subtle.deriveBits({ name: "ECDH", public: asPubKey }, uaPair.privateKey, 256)
+  );
+  const hmac = async (k, d) => {
+    const key = await crypto.webcrypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return new Uint8Array(await crypto.webcrypto.subtle.sign("HMAC", key, d));
+  };
+  const concat = (...arrs) => {
+    const out = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
+    let o = 0;
+    for (const a of arrs) { out.set(a, o); o += a.length; }
+    return out;
+  };
+  const enc = new TextEncoder();
+  const prkKey = await hmac(authSecret, sharedSecret);
+  const ikm = (await hmac(prkKey, concat(enc.encode("WebPush: info\0"), uaPubRaw, asPubRaw, new Uint8Array([1])))).subarray(0, 32);
+  const prk = await hmac(salt, ikm);
+  const cek = (await hmac(prk, concat(enc.encode("Content-Encoding: aes128gcm\0"), new Uint8Array([1])))).subarray(0, 16);
+  const nonce = (await hmac(prk, concat(enc.encode("Content-Encoding: nonce\0"), new Uint8Array([1])))).subarray(0, 12);
+  const aesKey = await crypto.webcrypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
+  const plainPadded = new Uint8Array(
+    await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, tagLength: 128 }, aesKey, ciphertext)
+  );
+  assert.equal(plainPadded[plainPadded.length - 1], 0x02);
+  const decryptedJson = new TextDecoder().decode(plainPadded.subarray(0, plainPadded.length - 1));
+  assert.equal(decryptedJson, originalJson);
+
+  // 4. Quiet hours & proactive gate logic
+  // 2026-12-27 16:00Z = 2026-12-28 00:00 UTC+8 (inside 23:30-08:30 quiet hours)
+  assert.equal(isWithinQuietHours(Date.parse("2026-12-27T16:00:00.000Z"), 480, "23:30", "08:30"), true);
+  // 2026-12-27 06:00Z = 2026-12-27 14:00 UTC+8 (outside quiet hours)
+  assert.equal(isWithinQuietHours(Date.parse("2026-12-27T06:00:00.000Z"), 480, "23:30", "08:30"), false);
+
+  // 5. Worker /api/push/* routes + Cron end-to-end test
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const baseCfg = makeConfig();
+  const pushCfg = {
+    ...baseCfg,
+    auth: { enabled: false, authVersion: 1 },
+    expression: {
+      stickerProbability: 45,
+      voiceAutoMode: "manual",
+      voiceAutoProbability: 60,
+      stageDirectionLevel: "balanced",
+      autoMemorySensitivity: "high",
+      proactiveDailyCap: 2,
+      quietHoursStart: "23:30",
+      quietHoursEnd: "08:30"
+    },
+    webPush: {
+      enabled: true,
+      subject: "mailto:cloudsoul@localhost",
+      vapidPublicKey,
+      vapidPrivateKeyJwk,
+      cooldownMinutes: 300,
+      timezoneOffsetMinutes: 480
+    }
+  };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(pushCfg, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+  const env = makeWorkerEnv(bucket);
+
+  const subRes = await callWorker(
+    env,
+    "/api/push/subscribe",
+    jsonInit("POST", {
+      subscription: {
+        endpoint: "https://web.push.apple.com/test-device-1",
+        keys: { p256dh: bytesToBase64Url(uaPubRaw), auth: bytesToBase64Url(authSecret) }
+      },
+      deviceLabel: "iPhone 16 Pro",
+      personaId: "luna"
+    })
+  );
+  assert.equal(subRes.res.status, 200, subRes.text);
+  assert.equal(subRes.body.subscriptionCount, 1);
+
+  const statusRes = await callWorker(env, "/api/push/status");
+  assert.equal(statusRes.res.status, 200);
+  assert.equal(statusRes.body.enabled, true);
+  assert.equal(statusRes.body.vapidPublicKey, vapidPublicKey);
+  assert.equal(statusRes.body.subscriptionCount, 1);
+  assert.equal(statusRes.text.includes(vapidPrivateKeyJwk.d), false);
+
+  // Cron during quiet hours (00:00 Beijing) -> short-circuits with 0 fetch calls
+  let fetchCount = 0;
+  const quietRun = await runProactivePushCron(env, {
+    nowMs: Date.parse("2026-12-27T16:00:00.000Z"),
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return new Response("", { status: 201 });
+    }
+  });
+  assert.equal(quietRun.sent, false);
+  assert.equal(quietRun.reason, "quiet_hours");
+  assert.equal(fetchCount, 0);
+
+  // Cron during daytime (14:00 Beijing) -> calls LLM, appends to R2 cloud session, sends Web Push, updates push-state!
+  const dayRun = await runProactivePushCron(env, {
+    nowMs: Date.parse("2026-12-27T06:00:00.000Z"),
+    fetchImpl: async (url) => {
+      fetchCount += 1;
+      const u = String(url);
+      if (u.includes("/chat/completions")) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "午后啦，记得起来喝口水歇歇眼睛哦～" } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (u.includes("web.push.apple.com")) {
+        return new Response("", { status: 201 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }
+  });
+  assert.equal(dayRun.sent, true);
+  assert.equal(dayRun.delivered, 1);
+  assert.ok(dayRun.sessionId);
+  assert.equal(dayRun.preview, "午后啦，记得起来喝口水歇歇眼睛哦～");
+  assert.equal(fetchCount, 2);
+
+  const stateAfter = await readPushDeliveryState(bucket, "cloud-soul", 480, Date.parse("2026-12-27T06:05:00.000Z"));
+  assert.equal(stateAfter.sentToday, 1);
+  assert.equal(stateAfter.lastSessionId, dayRun.sessionId);
+
+  // Immediate re-run 30 minutes later -> skipped by cooldown!
+  const cooldownRun = await runProactivePushCron(env, {
+    nowMs: Date.parse("2026-12-27T06:30:00.000Z"),
+    fetchImpl: async () => {
+      throw new Error("should not call fetch during cooldown");
+    }
+  });
+  assert.equal(cooldownRun.sent, false);
+  assert.equal(cooldownRun.reason, "push_cooldown");
+
+  // Unsubscribe cleanly removes device
+  const unsubRes = await callWorker(
+    env,
+    "/api/push/unsubscribe",
+    jsonInit("POST", { endpoint: "https://web.push.apple.com/test-device-1" })
+  );
+  assert.equal(unsubRes.res.status, 200);
+  assert.equal(unsubRes.body.removed, true);
+  assert.equal((await listPushSubscriptions(bucket, "cloud-soul")).length, 0);
+
+  // Gate sanity check
+  const gateDenied = evaluateProactivePushGate({
+    config: pushCfg,
+    subscriptionsCount: 0,
+    deliveryState: stateAfter,
+    nowMs: Date.parse("2026-12-27T12:00:00.000Z")
+  });
+  assert.equal(gateDenied.eligible, false);
+  assert.equal(gateDenied.reason, "no_subscriptions");
 });

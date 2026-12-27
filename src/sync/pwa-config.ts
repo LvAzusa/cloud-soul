@@ -113,6 +113,24 @@ export interface PwaExpressionConfig {
   quietHoursEnd: string;
 }
 
+export interface PwaWebPushPrivateKeyJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  d: string;
+}
+
+export interface PwaWebPushConfig {
+  enabled: boolean;
+  subject: string;
+  vapidPublicKey: string;
+  vapidPrivateKeyJwk?: PwaWebPushPrivateKeyJwk;
+  cooldownMinutes: number;
+  timezoneOffsetMinutes: number;
+  activePersonaId?: string;
+}
+
 export interface PwaRuntimeConfig {
   schemaVersion: 1;
   pwaUrl?: string;
@@ -128,6 +146,7 @@ export interface PwaRuntimeConfig {
   tts?: PwaTtsConfig;
   stt?: PwaSttConfig;
   expression?: PwaExpressionConfig;
+  webPush?: PwaWebPushConfig;
   updatedAt: string;
   updatedByDevice: string;
 }
@@ -195,6 +214,16 @@ export interface PwaSttUpdate {
 
 export type PwaExpressionUpdate = Partial<PwaExpressionConfig>;
 
+export interface PwaWebPushUpdate {
+  enabled?: boolean;
+  subject?: string | null;
+  vapidPublicKey?: string | null;
+  vapidPrivateKeyJwk?: PwaWebPushPrivateKeyJwk | null;
+  cooldownMinutes?: number;
+  timezoneOffsetMinutes?: number;
+  activePersonaId?: string | null;
+}
+
 export interface PwaRuntimeConfigUpdate {
   pwaUrl?: string | null;
   summaryEndpointId?: string | null;
@@ -211,6 +240,7 @@ export interface PwaRuntimeConfigUpdate {
   tts?: PwaTtsUpdate;
   stt?: PwaSttUpdate;
   expression?: PwaExpressionUpdate;
+  webPush?: PwaWebPushUpdate;
   newPassword?: string;
   clearPassword?: boolean;
 }
@@ -273,6 +303,15 @@ export interface RedactedPwaRuntimeConfig {
     endpointId: string;
   };
   expression: PwaExpressionConfig;
+  webPush: {
+    enabled: boolean;
+    subject: string;
+    vapidPublicKey: string;
+    hasPrivateKey: boolean;
+    cooldownMinutes: number;
+    timezoneOffsetMinutes: number;
+    activePersonaId: string;
+  };
   updatedAt: string;
   updatedByDevice: string;
 }
@@ -443,6 +482,54 @@ export function createDefaultPwaExpressionConfig(): PwaExpressionConfig {
     quietHoursStart: "23:30",
     quietHoursEnd: "08:30"
   };
+}
+
+export function createDefaultPwaWebPushConfig(): PwaWebPushConfig {
+  return {
+    enabled: false,
+    subject: "mailto:notifications@cloudsoul.app",
+    vapidPublicKey: "",
+    cooldownMinutes: 300,
+    timezoneOffsetMinutes: 480
+  };
+}
+
+function normalizeVapidPrivateKeyJwk(raw: unknown): PwaWebPushPrivateKeyJwk | undefined {
+  if (!isRecord(raw)) return undefined;
+  const kty = cleanString(raw.kty);
+  const crv = cleanString(raw.crv);
+  const x = cleanString(raw.x);
+  const y = cleanString(raw.y);
+  const d = cleanString(raw.d);
+  if (kty !== "EC" || crv !== "P-256" || !x || !y || !d) return undefined;
+  return { kty: "EC", crv: "P-256", x, y, d };
+}
+
+function normalizeVapidSubject(raw: unknown, fallback = "mailto:notifications@cloudsoul.app"): string {
+  const s = cleanString(raw, fallback).slice(0, 180);
+  if (/^mailto:[^@\s]+@localhost$/i.test(s)) return fallback;
+  if (/^(mailto:|https:\/\/)/i.test(s)) return s;
+  return fallback;
+}
+
+/** Generate a standards-compliant ECDSA P-256 VAPID keypair via WebCrypto (zero dependencies). */
+export async function generateVapidKeyPair(): Promise<{
+  vapidPublicKey: string;
+  vapidPrivateKeyJwk: PwaWebPushPrivateKeyJwk;
+}> {
+  const pair = await crypto.webcrypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const rawPub = new Uint8Array(await crypto.webcrypto.subtle.exportKey("raw", pair.publicKey));
+  const jwk = (await crypto.webcrypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+  const normalized = normalizeVapidPrivateKeyJwk(jwk);
+  if (!normalized || rawPub.byteLength !== 65 || rawPub[0] !== 0x04) {
+    throw new PwaConfigError("Failed to generate valid P-256 VAPID keypair.", 500);
+  }
+  const vapidPublicKey = Buffer.from(rawPub).toString("base64url");
+  return { vapidPublicKey, vapidPrivateKeyJwk: normalized };
 }
 
 export function createDefaultPwaRuntimeConfig(options?: {
@@ -1177,6 +1264,52 @@ export function buildUpdatedPwaRuntimeConfig(
     tts.autoPlay = voiceAutoMode !== "manual";
   }
 
+  const defaultPush = createDefaultPwaWebPushConfig();
+  const existingPush = isRecord(existing.webPush)
+    ? (existing.webPush as unknown as Partial<PwaWebPushConfig>)
+    : {};
+  const updatePush = isRecord(update.webPush) ? (update.webPush as PwaWebPushUpdate) : undefined;
+  const existingPrivateJwk = normalizeVapidPrivateKeyJwk(existingPush.vapidPrivateKeyJwk);
+  const vapidPrivateKeyJwk =
+    updatePush && hasOwn(updatePush, "vapidPrivateKeyJwk")
+      ? updatePush.vapidPrivateKeyJwk === null
+        ? undefined
+        : normalizeVapidPrivateKeyJwk(updatePush.vapidPrivateKeyJwk) ?? existingPrivateJwk
+      : existingPrivateJwk;
+  const vapidPublicKey =
+    updatePush && hasOwn(updatePush, "vapidPublicKey")
+      ? cleanString(updatePush.vapidPublicKey).slice(0, 180)
+      : cleanString(existingPush.vapidPublicKey).slice(0, 180);
+  const activePersonaId =
+    updatePush && hasOwn(updatePush, "activePersonaId")
+      ? optionalText(updatePush.activePersonaId, 64)
+      : optionalText(existingPush.activePersonaId, 64);
+  const webPush: PwaWebPushConfig = {
+    enabled:
+      typeof updatePush?.enabled === "boolean"
+        ? updatePush.enabled
+        : Boolean(existingPush.enabled),
+    subject: normalizeVapidSubject(
+      updatePush && hasOwn(updatePush, "subject") ? updatePush.subject : existingPush.subject,
+      defaultPush.subject
+    ),
+    vapidPublicKey,
+    ...(vapidPrivateKeyJwk ? { vapidPrivateKeyJwk } : {}),
+    cooldownMinutes: boundedNumber(
+      updatePush?.cooldownMinutes,
+      boundedNumber(existingPush.cooldownMinutes, defaultPush.cooldownMinutes, 30, 1440),
+      30,
+      1440
+    ),
+    timezoneOffsetMinutes: boundedNumber(
+      updatePush?.timezoneOffsetMinutes,
+      boundedNumber(existingPush.timezoneOffsetMinutes, defaultPush.timezoneOffsetMinutes, -720, 840),
+      -720,
+      840
+    ),
+    ...(activePersonaId ? { activePersonaId } : {})
+  };
+
   const config: PwaRuntimeConfig = {
     schemaVersion: 1,
     ...(pwaUrl ? { pwaUrl } : {}),
@@ -1195,6 +1328,7 @@ export function buildUpdatedPwaRuntimeConfig(
     tts,
     stt,
     expression,
+    webPush,
     updatedAt: ctx.now ?? new Date().toISOString(),
     updatedByDevice: ctx.deviceId?.trim() || existing.updatedByDevice || "local-desktop"
   };
@@ -1326,6 +1460,24 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
           raw?.quietHoursEnd && /^([01]\d|2[0-3]):[0-5]\d$/.test(raw.quietHoursEnd)
             ? raw.quietHoursEnd
             : def.quietHoursEnd
+      };
+    })(),
+    webPush: (() => {
+      const def = createDefaultPwaWebPushConfig();
+      const raw = config.webPush;
+      return {
+        enabled: Boolean(raw?.enabled),
+        subject: normalizeVapidSubject(raw?.subject, def.subject),
+        vapidPublicKey: cleanString(raw?.vapidPublicKey),
+        hasPrivateKey: Boolean(normalizeVapidPrivateKeyJwk(raw?.vapidPrivateKeyJwk)),
+        cooldownMinutes: boundedNumber(raw?.cooldownMinutes, def.cooldownMinutes, 30, 1440),
+        timezoneOffsetMinutes: boundedNumber(
+          raw?.timezoneOffsetMinutes,
+          def.timezoneOffsetMinutes,
+          -720,
+          840
+        ),
+        activePersonaId: cleanString(raw?.activePersonaId)
       };
     })(),
     updatedAt: config.updatedAt,

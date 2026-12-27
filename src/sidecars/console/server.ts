@@ -17,6 +17,7 @@ import {
   createDefaultPwaRuntimeConfig,
   createGeminiCustomVoice,
   generatePwaConfigKey,
+  generateVapidKeyPair,
   getPwaConfigKeyHint,
   listGeminiCustomVoices,
   listPwaApprovals,
@@ -38,6 +39,7 @@ import {
   type PwaTtsProvider
 } from "../../sync/pwa-config.js";
 import { CloudSyncEngine } from "../../sync/sync-engine.js";
+import { listDesktopPushSubscriptions, sendDesktopTestWebPush } from "../../sync/web-push.js";
 import { classifyDesktopAssets, type DesktopClassifyItemInput } from "./gallery-classifier.js";
 import {
   DEFAULT_RECENT_CHAT_MESSAGES,
@@ -1729,6 +1731,95 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       geminiApiKey,
       geminiBaseUrl: baseUrl,
       llmEndpoints
+    });
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if (method === "GET" && pathname === "/api/pwa/push/status") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      return sendJson(res, 200, { ok: true, subscriptionCount: 0, devices: [] });
+    }
+    try {
+      const storage = new S3ObjectStorage(cfg.s3);
+      const subs = await listDesktopPushSubscriptions(storage);
+      return sendJson(res, 200, {
+        ok: true,
+        subscriptionCount: subs.length,
+        devices: subs.map((s) => ({
+          id: s.id,
+          deviceLabel: s.deviceLabel || "移动设备",
+          personaId: s.personaId || null,
+          updatedAt: s.updatedAt || s.createdAt || null
+        }))
+      });
+    } catch (err) {
+      return sendJson(res, 200, {
+        ok: false,
+        subscriptionCount: 0,
+        devices: [],
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/push/vapid/generate") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      return sendError(res, 400, "请先在「云端」配置 S3/R2 存储后再生成 VAPID 密钥对。");
+    }
+    if (!cfg.pwaConfigKey?.trim()) {
+      return sendError(res, 400, "请先在「移动端 PWA」配置本地 pwaConfigKey 后再生成 VAPID 密钥对。");
+    }
+    const body = await readJsonBody<{ subject?: string; enable?: boolean }>(req);
+    const storage = new S3ObjectStorage(cfg.s3);
+    const existing = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
+    const pair = await generateVapidKeyPair();
+    const updated = buildUpdatedPwaRuntimeConfig(
+      {
+        webPush: {
+          enabled: body.enable !== false,
+          ...(typeof body.subject === "string" && body.subject.trim()
+            ? { subject: body.subject.trim() }
+            : {}),
+          vapidPublicKey: pair.vapidPublicKey,
+          vapidPrivateKeyJwk: pair.vapidPrivateKeyJwk
+        }
+      },
+      existing?.config ?? createDefaultPwaRuntimeConfig({ deviceId: cfg.deviceName || cfg.deviceId }),
+      { deviceId: cfg.deviceName || cfg.deviceId }
+    );
+    await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, updated);
+    return sendJson(res, 200, {
+      ok: true,
+      config: redactPwaRuntimeConfig(updated),
+      vapidPublicKey: pair.vapidPublicKey
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/push/test") {
+    const cfg = store.getConfig();
+    if (!cfg.s3 || !cfg.pwaConfigKey?.trim()) {
+      return sendError(res, 400, "请先配置 S3/R2 与本地 pwaConfigKey。");
+    }
+    const body = await readJsonBody<{ personaId?: string; message?: string }>(req);
+    const storage = new S3ObjectStorage(cfg.s3);
+    const loaded = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
+    if (!loaded?.config) {
+      return sendError(res, 400, "尚未在 R2 保存 PWA 加密运行时配置。");
+    }
+    const personas = store.listPersonas();
+    const activeId = body.personaId?.trim() || cfg.activePersonaId || personas[0]?.id;
+    const persona = personas.find((p) => p.id === activeId) || personas[0];
+    const title = persona?.displayName || persona?.name || "CloudSoul";
+    const textBody =
+      typeof body.message === "string" && body.message.trim()
+        ? body.message.trim().slice(0, 160)
+        : "桌面控制台发来的推送测试已送达！点开即可回到对话。";
+    const result = await sendDesktopTestWebPush(storage, loaded.config, {
+      title,
+      body: textBody,
+      personaId: persona?.id
     });
     return sendJson(res, 200, { ok: true, result });
   }

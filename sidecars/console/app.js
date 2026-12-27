@@ -59,7 +59,8 @@ const state = {
   pwaSubFilter: "all",
   voiceAnalyzeFile: null,
   voiceAnalyzeResult: null,
-  voiceAnalyzing: false
+  voiceAnalyzing: false,
+  desktopPushStatus: { subscriptionCount: 0, devices: [] }
 };
 
 const $ = (id) => document.getElementById(id);
@@ -4957,6 +4958,15 @@ function setPwaDraftFromPublic(config) {
       quietHoursStart: String(config?.expression?.quietHoursStart || "23:30"),
       quietHoursEnd: String(config?.expression?.quietHoursEnd || "08:30")
     },
+    webPush: {
+      enabled: Boolean(config?.webPush?.enabled),
+      subject: String(config?.webPush?.subject || "mailto:cloudsoul@localhost"),
+      vapidPublicKey: String(config?.webPush?.vapidPublicKey || ""),
+      hasPrivateKey: Boolean(config?.webPush?.hasPrivateKey),
+      cooldownMinutes: Math.max(30, Math.min(1440, Math.round(Number(config?.webPush?.cooldownMinutes ?? 300)))),
+      timezoneOffsetMinutes: Math.max(-720, Math.min(840, Math.round(Number(config?.webPush?.timezoneOffsetMinutes ?? 480)))),
+      activePersonaId: String(config?.webPush?.activePersonaId || "")
+    },
     updatedAt: String(config?.updatedAt || ""),
     updatedByDevice: String(config?.updatedByDevice || "")
   };
@@ -5285,6 +5295,21 @@ function capturePwaForm() {
     if ($("exprQuietStart")?.value) draft.expression.quietHoursStart = $("exprQuietStart").value;
     if ($("exprQuietEnd")?.value) draft.expression.quietHoursEnd = $("exprQuietEnd").value;
   }
+  if (draft.webPush) {
+    if ($("pwaWebPushEnabled")) draft.webPush.enabled = Boolean($("pwaWebPushEnabled").checked);
+    if ($("pwaWebPushCooldown")) {
+      draft.webPush.cooldownMinutes = Math.max(
+        30,
+        Math.min(1440, Math.round(Number($("pwaWebPushCooldown").value) || 300))
+      );
+    }
+    if ($("pwaWebPushTimezone")) {
+      draft.webPush.timezoneOffsetMinutes = Math.max(
+        -720,
+        Math.min(840, Math.round(Number($("pwaWebPushTimezone").value) || 480))
+      );
+    }
+  }
 }
 
 function renderPwaVoiceEndpointOptions() {
@@ -5569,6 +5594,7 @@ function renderPwaConfig() {
   renderPwaOnboarding();
   renderConsoleOverview();
   renderSpatialStepper();
+  loadDesktopPushSubscribers({ silent: true }).catch(() => {});
 }
 
 function getPwaWranglerCommand() {
@@ -6143,6 +6169,17 @@ async function savePwaConfigFromForm() {
             proactiveDailyCap: Math.max(0, Math.min(5, Math.round(Number(draft.expression.proactiveDailyCap) || 0))),
             quietHoursStart: draft.expression.quietHoursStart || "23:30",
             quietHoursEnd: draft.expression.quietHoursEnd || "08:30"
+          }
+        }
+      : {}),
+    ...(draft.webPush
+      ? {
+          webPush: {
+            enabled: Boolean(draft.webPush.enabled),
+            subject: draft.webPush.subject || "mailto:cloudsoul@localhost",
+            cooldownMinutes: Math.max(30, Math.min(1440, Math.round(Number(draft.webPush.cooldownMinutes) || 300))),
+            timezoneOffsetMinutes: Math.max(-720, Math.min(840, Math.round(Number(draft.webPush.timezoneOffsetMinutes) || 480))),
+            ...(draft.webPush.activePersonaId ? { activePersonaId: draft.webPush.activePersonaId } : {})
           }
         }
       : {})
@@ -7245,6 +7282,78 @@ function syncExpressionControlsFromDraft() {
   }
   if ($("exprQuietStart")) $("exprQuietStart").value = expr.quietHoursStart || "23:30";
   if ($("exprQuietEnd")) $("exprQuietEnd").value = expr.quietHoursEnd || "08:30";
+
+  const wp = state.pwaDraft?.webPush || {
+    enabled: false,
+    vapidPublicKey: "",
+    hasPrivateKey: false,
+    cooldownMinutes: 300,
+    timezoneOffsetMinutes: 480
+  };
+  if ($("pwaWebPushEnabled")) $("pwaWebPushEnabled").checked = Boolean(wp.enabled);
+  if ($("pwaWebPushCooldown")) {
+    $("pwaWebPushCooldown").value = String(wp.cooldownMinutes || 300);
+    syncNativeSelect($("pwaWebPushCooldown"));
+  }
+  if ($("pwaWebPushTimezone")) {
+    $("pwaWebPushTimezone").value = String(wp.timezoneOffsetMinutes ?? 480);
+    syncNativeSelect($("pwaWebPushTimezone"));
+  }
+  renderDesktopWebPushUi();
+}
+
+function renderDesktopWebPushUi() {
+  const wp = state.pwaDraft?.webPush;
+  const ready = Boolean(wp?.vapidPublicKey && wp?.hasPrivateKey);
+  const subCount = Number(state.desktopPushStatus?.subscriptionCount || 0);
+  const badge = $("pwaWebPushStatusBadge");
+  if (badge) {
+    if (!ready) {
+      badge.textContent = "未生成密钥";
+      badge.className = "badge";
+    } else if (wp?.enabled && subCount > 0) {
+      badge.textContent = `已就绪 · ${subCount} 台设备`;
+      badge.className = "badge ok";
+    } else if (wp?.enabled) {
+      badge.textContent = "待手机订阅";
+      badge.className = "badge core";
+    } else {
+      badge.textContent = `已生成密钥 · ${subCount} 台设备`;
+      badge.className = "badge topic";
+    }
+  }
+  const stateEl = $("pwaWebPushVapidState");
+  if (stateEl) {
+    if (!ready) {
+      stateEl.textContent =
+        "尚未生成 VAPID 推送密钥对。点击下方按钮一键生成并加密保存到 R2，然后在手机 PWA「我的」页开启订阅。";
+    } else {
+      const pubPreview = `${wp.vapidPublicKey.slice(0, 14)}…${wp.vapidPublicKey.slice(-6)}`;
+      const devList = (state.desktopPushStatus?.devices || [])
+        .slice(0, 3)
+        .map((d) => d.deviceLabel || "移动设备")
+        .join("、");
+      stateEl.textContent =
+        `VAPID 公钥已就绪（${pubPreview}，私钥仅加密留存 R2）· 当前已订阅 ${subCount} 台设备` +
+        (devList ? `（${devList}）` : "（请到手机独立 PWA「我的」页打开推送开关）");
+    }
+  }
+  const testBtn = $("btnTestDesktopWebPush");
+  if (testBtn) testBtn.disabled = !ready;
+}
+
+async function loadDesktopPushSubscribers({ silent = true } = {}) {
+  try {
+    const data = await api("/api/pwa/push/status");
+    state.desktopPushStatus = {
+      subscriptionCount: Number(data.subscriptionCount || 0),
+      devices: Array.isArray(data.devices) ? data.devices : []
+    };
+    renderDesktopWebPushUi();
+    if (!silent) toast(`已同步推送订阅列表：共 ${state.desktopPushStatus.subscriptionCount} 台设备`, "ok");
+  } catch (err) {
+    if (!silent) toast("读取推送订阅失败：" + err.message, "err");
+  }
 }
 
 function getActivePersonaForUi() {
@@ -7893,6 +8002,62 @@ function initVoiceAndExpressionEvents() {
   $("btnSaveVoiceConfig")?.addEventListener("click", savePwaConfigFromForm);
   $("btnVoiceJumpPwa")?.addEventListener("click", () => switchTab("pwa"));
   $("btnPwaJumpVoice")?.addEventListener("click", () => switchTab("voice"));
+
+  $("btnGenerateVapidKeys")?.addEventListener("click", async () => {
+    const hasExisting = Boolean(state.pwaDraft?.webPush?.hasPrivateKey);
+    if (hasExisting) {
+      const ok = await confirmModal({
+        title: "重新生成 VAPID 推送密钥对",
+        message: "重新生成后，之前已订阅推送的手机需要在 PWA「我的」页重新开关一次推送订阅以绑定新公钥。确认重新生成吗？",
+        confirmLabel: "重新生成并加密保存",
+        danger: true
+      });
+      if (!ok) return;
+    }
+    const btn = $("btnGenerateVapidKeys");
+    await withPwaButtonBusy(btn, "正在生成密钥…", async () => {
+      try {
+        const data = await api("/api/pwa/push/vapid/generate", {
+          method: "POST",
+          body: JSON.stringify({ enable: true })
+        });
+        if (data.config) {
+          setPwaDraftFromPublic(data.config);
+          renderPwaConfig();
+        }
+        await loadDesktopPushSubscribers({ silent: true });
+        toast("VAPID 密钥对已生成并加密写入 R2！可前往手机 PWA「我的」页开启订阅", "ok");
+      } catch (err) {
+        toast("生成 VAPID 密钥失败：" + err.message, "err");
+      }
+    });
+  });
+
+  $("btnTestDesktopWebPush")?.addEventListener("click", async () => {
+    const btn = $("btnTestDesktopWebPush");
+    await withPwaButtonBusy(btn, "推送发送中…", async () => {
+      try {
+        const activePersona = getActivePersonaForUi();
+        const data = await api("/api/pwa/push/test", {
+          method: "POST",
+          body: JSON.stringify({ personaId: activePersona?.id || undefined })
+        });
+        const r = data.result || {};
+        if (r.ok && r.delivered > 0) {
+          toast(`测试推送已送达 ${r.delivered}/${r.total} 台手机！`, "ok");
+        } else {
+          toast(r.error || "推送未能送达，请确认手机端已开启订阅", "warn");
+        }
+        await loadDesktopPushSubscribers({ silent: true });
+      } catch (err) {
+        toast("测试推送失败：" + err.message, "err");
+      }
+    });
+  });
+
+  $("btnRefreshDesktopPushStatus")?.addEventListener("click", () => {
+    loadDesktopPushSubscribers({ silent: false });
+  });
 
   // PWA Sub-Navigation Filter
   $("pwaSubnavBar")?.addEventListener("click", (e) => {

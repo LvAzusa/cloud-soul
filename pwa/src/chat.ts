@@ -2937,3 +2937,137 @@ export async function classifyAssetsWithAi(
     };
   }
 }
+
+export interface ProactiveMessageResult {
+  text: string;
+  preview: string;
+  source: "llm" | "fallback";
+  model?: string;
+}
+
+function buildFallbackProactiveMessage(
+  personaName: string,
+  slotLabel: string,
+  dailyLine?: string
+): string {
+  if (dailyLine) {
+    return `${dailyLine}——顺便探个头看看你现在在忙什么呀？记得按时喝水休息哦。`;
+  }
+  if (slotLabel === "上午") {
+    return `早安呀～${personaName}刚睡醒就想到你了，今天也要顺顺利利的哦。`;
+  }
+  if (slotLabel === "午后") {
+    return `午后啦，工作或学习别太绷着，记得站起来活动一下、喝口水呀～`;
+  }
+  if (slotLabel === "夜晚") {
+    return `忙完一天了吗？${personaName}在等你回来聊两句轻松的呢～`;
+  }
+  return `夜深啦，还没休息的话记得早点盖好被子哦，${personaName}一直都在。`;
+}
+
+/**
+ * Generate a short, natural proactive check-in message from the companion using a lightweight
+ * summary/fallback endpoint, falling back gracefully to a gentle template if LLM is unavailable.
+ */
+export async function generateProactivePushMessage(
+  config: PwaRuntimeConfig,
+  vault: HydratedVault,
+  options?: {
+    dailyStatus?: PersonaDailyStatus | null;
+    timezoneOffsetMinutes?: number;
+    nowMs?: number;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<ProactiveMessageResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const tzOffset = options?.timezoneOffsetMinutes ?? 480;
+  const localDate = new Date(nowMs + tzOffset * 60_000);
+  const hh = String(localDate.getUTCHours()).padStart(2, "0");
+  const mm = String(localDate.getUTCMinutes()).padStart(2, "0");
+  const dateStr = `${localDate.getUTCFullYear()}-${String(localDate.getUTCMonth() + 1).padStart(2, "0")}-${String(localDate.getUTCDate()).padStart(2, "0")}`;
+  const slotKey = resolveDailySlotKey(nowMs, tzOffset);
+  const slotLabel = DAILY_SLOT_LABELS[slotKey] || "此刻";
+  const dailyLine = options?.dailyStatus?.slots?.[slotKey]?.trim() || "";
+  const personaName = vault.persona.displayName || vault.persona.name;
+
+  const recentJournals = vault.memories
+    .filter((m) => !m.archived && m.layer === "journal")
+    .slice(0, 3)
+    .map((m) => `- ${m.title}: ${m.content.slice(0, 120)}`)
+    .join("\n");
+
+  const fallbackText = buildFallbackProactiveMessage(personaName, slotLabel, dailyLine);
+  const endpoints = orderSummaryEndpoints(config);
+  if (endpoints.length === 0) {
+    return { text: fallbackText, preview: fallbackText.slice(0, 110), source: "fallback" };
+  }
+
+  const systemPrompt = [
+    `你是「${personaName}」。`,
+    vault.persona.anchorSummary || vault.persona.systemPrompt.slice(0, 800),
+    "现在你要通过手机锁屏通知主动给对方发一条很自然、温柔、像真实伴侣随手发来的微信短消息。",
+    "要求：",
+    "1. 只输出消息正文，1~2 句，总计 22~70 字，适合手机锁屏预览直接阅读。",
+    "2. 结合当前时间段与近期共同记忆/今天的小状态，切忌机械报时或机器人腔。",
+    "3. 不要使用系统 Emoji，不要输出 JSON 或多余解释，不要包含 <cloud_soul_memory> 或 <sticker:...> 标签。"
+  ].join("\n");
+
+  const userPrompt = [
+    `当前本地时间：${dateStr} ${hh}:${mm}（${slotLabel}）`,
+    dailyLine ? `你今天此刻的小状态：${dailyLine}` : "",
+    recentJournals ? `最近几条共同手记：\n${recentJournals}` : "",
+    "请自然地主动发一条轻快温暖的短消息："
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  for (const ep of endpoints.slice(0, 2)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14_000);
+    try {
+      const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(ep.apiKey?.trim() ? { authorization: `Bearer ${ep.apiKey.trim()}` } : {})
+        },
+        body: JSON.stringify({
+          model: ep.model,
+          stream: false,
+          temperature: 0.8,
+          max_tokens: 180,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt }
+          ]
+        }),
+        signal: controller.signal
+      });
+      if (!resp.ok) continue;
+      const payload = (await resp.json()) as unknown;
+      let text = extractMessageContent(payload).trim();
+      text = text
+        .replace(/<cloud_soul_memory>[\s\S]*?<\/cloud_soul_memory>/gi, "")
+        .replace(/<sticker:[^>]+>/gi, "")
+        .replace(/^["「『]+|["」』]+$/g, "")
+        .trim();
+      if (text.length >= 6) {
+        const clean = text.slice(0, 220);
+        const preview = clean.replace(/[（(][^）)\n]{1,40}[）)]/g, "").trim() || clean;
+        return {
+          text: clean,
+          preview: preview.slice(0, 110),
+          source: "llm",
+          model: ep.model
+        };
+      }
+    } catch {
+      // Try next candidate endpoint
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { text: fallbackText, preview: fallbackText.slice(0, 110), source: "fallback" };
+}

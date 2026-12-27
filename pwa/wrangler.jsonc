@@ -16,5 +16,8 @@
       "binding": "VAULT_BUCKET",
       "bucket_name": "cloud-soul-vault"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["*/30 * * * *"]
+  }
 }

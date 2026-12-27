@@ -20,6 +20,7 @@ import {
   decryptPwaRuntimeConfig,
   encryptPwaRuntimeConfig,
   generatePwaPasswordSalt,
+  generateVapidKeyPair,
   hashPwaPassword,
   listPwaApprovals,
   pwaApprovalObjectKey,
@@ -38,6 +39,7 @@ import {
   type PwaRuntimeConfig
 } from "../sync/pwa-config.js";
 import { sha256Buffer } from "../utils/id.js";
+import { PUSH_SUBSCRIPTIONS_REL_KEY, listDesktopPushSubscriptions, sendDesktopTestWebPush } from "../sync/web-push.js";
 
 const webcrypto = crypto.webcrypto;
 const encoder = new TextEncoder();
@@ -1296,4 +1298,84 @@ test("expression probability config round-trips with clamping and analyzeReferen
   );
   assert.equal(fallbackAnalysis.ok, true);
   assert.equal(fallbackAnalysis.recommendedPrebuilt, "Zephyr");
+});
+
+test("webPush VAPID key generation, encrypted config redaction, and desktop RFC 8291 test push + 410 cleanup", async () => {
+  const pair = await generateVapidKeyPair();
+  assert.equal(Buffer.from(pair.vapidPublicKey, "base64url").byteLength, 65);
+  assert.equal(pair.vapidPrivateKeyJwk.kty, "EC");
+  assert.equal(pair.vapidPrivateKeyJwk.crv, "P-256");
+
+  const base = createDefaultPwaRuntimeConfig();
+  const updated = buildUpdatedPwaRuntimeConfig(
+    {
+      webPush: {
+        enabled: true,
+        subject: "mailto:owner@example.com",
+        vapidPublicKey: pair.vapidPublicKey,
+        vapidPrivateKeyJwk: pair.vapidPrivateKeyJwk,
+        cooldownMinutes: 240,
+        timezoneOffsetMinutes: 480
+      }
+    },
+    base,
+    { deviceId: "desktop-test", now: "2026-12-27T13:40:00.000Z" }
+  );
+  assert.equal(updated.webPush?.enabled, true);
+  assert.equal(updated.webPush?.cooldownMinutes, 240);
+
+  // Partial update preserves stored VAPID private key automatically.
+  const partial = buildUpdatedPwaRuntimeConfig(
+    { webPush: { cooldownMinutes: 360 } },
+    updated,
+    { deviceId: "desktop-test", now: "2026-12-27T13:41:00.000Z" }
+  );
+  assert.equal(partial.webPush?.vapidPublicKey, pair.vapidPublicKey);
+  assert.equal(partial.webPush?.vapidPrivateKeyJwk?.d, pair.vapidPrivateKeyJwk.d);
+
+  // Redacted output NEVER exposes the private key JWK.
+  const redacted = redactPwaRuntimeConfig(partial);
+  assert.equal(redacted.webPush.hasPrivateKey, true);
+  assert.equal(redacted.webPush.vapidPublicKey, pair.vapidPublicKey);
+  assert.equal(JSON.stringify(redacted).includes(pair.vapidPrivateKeyJwk.d), false);
+
+  // Desktop test push sends RFC 8291 aes128gcm + VAPID header and prunes 410 Gone endpoints.
+  const storage = new InMemoryObjectStorage();
+  const uaPair = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const uaPub = Buffer.from(await webcrypto.subtle.exportKey("raw", uaPair.publicKey)).toString("base64url");
+  const auth = Buffer.from(webcrypto.getRandomValues(new Uint8Array(16))).toString("base64url");
+  await storage.putObject(
+    PUSH_SUBSCRIPTIONS_REL_KEY,
+    JSON.stringify({
+      schemaVersion: 1,
+      subscriptions: [
+        { id: "dev-ok", endpoint: "https://web.push.apple.com/ok", keys: { p256dh: uaPub, auth } },
+        { id: "dev-gone", endpoint: "https://web.push.apple.com/gone", keys: { p256dh: uaPub, auth } }
+      ]
+    })
+  );
+
+  const seenAuths: string[] = [];
+  const res = await sendDesktopTestWebPush(
+    storage,
+    partial,
+    { title: "白洲月", body: "桌面测试通知", personaId: "baizhouyue" },
+    (async (url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("content-encoding"), "aes128gcm");
+      seenAuths.push(headers.get("authorization") || "");
+      assert.ok((headers.get("authorization") || "").startsWith("vapid t="));
+      assert.ok((init?.body as ArrayBuffer).byteLength > 86);
+      return new Response("", { status: String(url).endsWith("/gone") ? 410 : 201 });
+    }) as typeof fetch
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.total, 2);
+  assert.equal(res.delivered, 1);
+  assert.equal(res.removedGone, 1);
+  assert.equal(seenAuths.length, 2);
+
+  const remaining = await listDesktopPushSubscriptions(storage);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, "dev-ok");
 });

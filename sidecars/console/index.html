@@ -488,11 +488,18 @@
             <div class="pwa-divider"></div>
 
             <div class="expr-proactive-box">
-              <div class="row between" style="margin-bottom:6px">
-                <span class="expr-label">主动关怀与免打扰时段</span>
-                <span class="badge">推送预配置</span>
+              <div class="row between" style="margin-bottom:8px;gap:8px;flex-wrap:wrap">
+                <div class="row" style="gap:8px">
+                  <span class="expr-label">主动消息 Web Push（iOS / 移动端锁屏推送）</span>
+                  <span id="pwaWebPushStatusBadge" class="badge">未生成密钥</span>
+                </div>
+                <label class="switch">
+                  <input id="pwaWebPushEnabled" type="checkbox" />
+                  <span class="switch-track"></span>
+                  <span>启用定时主动关怀</span>
+                </label>
               </div>
-              <div class="grid3">
+              <div class="grid2" style="margin-bottom:8px">
                 <label class="field">每日主动上限
                   <select id="exprProactiveCap">
                     <option value="0">0 条（关闭主动）</option>
@@ -503,12 +510,38 @@
                     <option value="5">5 条 / 天</option>
                   </select>
                 </label>
+                <label class="field">静默冷却间隔（距上次对话或推送）
+                  <select id="pwaWebPushCooldown">
+                    <option value="120">至少 2 小时</option>
+                    <option value="240">至少 4 小时</option>
+                    <option value="300" selected>至少 5 小时（推荐）</option>
+                    <option value="480">至少 8 小时</option>
+                    <option value="720">至少 12 小时</option>
+                  </select>
+                </label>
+              </div>
+              <div class="grid3" style="margin-bottom:10px">
                 <label class="field">免打扰开始
                   <input id="exprQuietStart" type="time" value="23:30" />
                 </label>
                 <label class="field">免打扰结束
                   <input id="exprQuietEnd" type="time" value="08:30" />
                 </label>
+                <label class="field">本地时区
+                  <select id="pwaWebPushTimezone">
+                    <option value="480" selected>UTC+8 北京时间</option>
+                    <option value="540">UTC+9 东京/首尔</option>
+                    <option value="0">UTC+0 伦敦</option>
+                    <option value="-300">UTC-5 美东</option>
+                    <option value="-480">UTC-8 美西</option>
+                  </select>
+                </label>
+              </div>
+              <div id="pwaWebPushVapidState" class="info-bar" style="margin-bottom:8px">尚未生成 VAPID 推送密钥对。点击下方按钮一键生成并加密保存到 R2，然后在手机 PWA「我的」页开启订阅。</div>
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <button id="btnGenerateVapidKeys" type="button" class="btn-secondary btn-sm">一键生成 VAPID 密钥对</button>
+                <button id="btnTestDesktopWebPush" type="button" class="btn-primary btn-sm">发一条测试推送到手机</button>
+                <button id="btnRefreshDesktopPushStatus" type="button" class="btn-ghost btn-sm">刷新订阅设备</button>
               </div>
             </div>
           </div>
