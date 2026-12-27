@@ -3529,7 +3529,10 @@ button:active:not(:disabled),
   padding: 14px;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 9px;
+  min-width: 0;
+  overflow: hidden;
   cursor: pointer;
   text-align: left;
   color: var(--text);
@@ -3557,9 +3560,13 @@ button:active:not(:disabled),
   gap: 8px;
 }
 .hub-tile-metric {
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 800;
+  line-height: 1.3;
   letter-spacing: -0.3px;
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
   background: var(--grad);
   -webkit-background-clip: text;
   background-clip: text;

@@ -7959,7 +7959,16 @@ function renderConsoleOverview() {
   const stickerCount = (state.assets || []).filter((a) => a.category === "stickers").length;
   const expr = state.pwaDraft?.expression || { stickerProbability: 45, voiceAutoMode: "manual", stageDirectionLevel: "balanced" };
   const tts = state.pwaDraft?.tts;
-  const voiceSummary = tts?.enabled ? `${tts.voiceId || "Leda"} · ${tts.emotionMode === "llm" ? "LLM导演" : "本地导演"}` : "待开启";
+  const ttsModelLabel =
+    tts?.model?.trim() ||
+    (tts?.provider === "openai-tts"
+      ? "tts-1"
+      : tts?.provider === "qwen-tts"
+        ? "qwen3-tts-instruct-flash"
+        : "gemini-3.8-flash-tts");
+  const ttsDirectorLabel =
+    tts?.emotionMode === "llm" ? "LLM导演" : tts?.emotionMode === "off" ? "关闭导演" : "本地导演";
+  const voiceSummary = tts?.enabled ? `${ttsModelLabel} · ${ttsDirectorLabel}` : "待开启";
   const pendingCount = state.pwaPendingCount || 0;
 
   const tiles = [
