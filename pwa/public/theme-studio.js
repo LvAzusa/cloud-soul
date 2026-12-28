@@ -38,16 +38,16 @@ export const THEME_PRESETS = [
       surface: "#f1ebff",
       surfaceHigh: "#ebe5ff",
       text: "#231b3a",
-      text2: "#514563",
-      muted: "#80728e",
-      borderRgb: "139, 110, 255",
-      accent: "#8b6eff",
-      accentSoft: "#6f52e8",
-      secondary: "#ec8fa8",
+      text2: "#4d4160",
+      muted: "#655878",
+      borderRgb: "106, 75, 230",
+      accent: "#6a4be6",
+      accentSoft: "#5c3ed4",
+      secondary: "#c23f6b",
       tertiary: "#e8c170",
-      ok: "#16a36a",
-      warn: "#d97706",
-      danger: "#e11d48"
+      ok: "#0f7a50",
+      warn: "#9a5400",
+      danger: "#c81640"
     },
     defaults: {
       ambientGlow: 1,
@@ -111,15 +111,15 @@ export const THEME_PRESETS = [
       surfaceHigh: "#efecf8",
       text: "#1a1b23",
       text2: "#444654",
-      muted: "#747686",
+      muted: "#606275",
       borderRgb: "72, 76, 112",
       accent: "#3b5bdb",
       accentSoft: "#1a40c2",
       secondary: "#006c4c",
       tertiary: "#b45309",
-      ok: "#16a34a",
-      warn: "#d97706",
-      danger: "#dc2626"
+      ok: "#127a39",
+      warn: "#9e5300",
+      danger: "#c91d1d"
     },
     defaults: {
       ambientGlow: 0,
@@ -182,16 +182,16 @@ export const THEME_PRESETS = [
       surface: "#ffffff",
       surfaceHigh: "#dceefa",
       text: "#0f2236",
-      text2: "#33526e",
-      muted: "#64829e",
+      text2: "#2e4d69",
+      muted: "#4b6883",
       borderRgb: "24, 108, 168",
-      accent: "#0284c7",
-      accentSoft: "#0369a1",
-      secondary: "#ec4899",
-      tertiary: "#8b5cf6",
-      ok: "#059669",
-      warn: "#d97706",
-      danger: "#e11d48"
+      accent: "#0369a1",
+      accentSoft: "#075985",
+      secondary: "#be185d",
+      tertiary: "#6d28d9",
+      ok: "#047857",
+      warn: "#9e5300",
+      danger: "#c81640"
     },
     defaults: {
       ambientGlow: 1,
@@ -322,10 +322,26 @@ function relativeLuminance(hex) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function readableOn(hex, fallback = "#ffffff") {
+function contrastBetween(hexA, hexB) {
+  const la = relativeLuminance(hexA);
+  const lb = relativeLuminance(hexB);
+  const hi = Math.max(la, lb);
+  const lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function readableOn(hex, darkInk = "#160f2b", lightInk = "#ffffff") {
   const clean = normalizeHex(hex);
-  if (!clean) return fallback;
-  return relativeLuminance(clean) > 0.36 ? "#160f2b" : "#ffffff";
+  if (!clean) return lightInk;
+  return contrastBetween(clean, lightInk) >= contrastBetween(clean, darkInk) ? lightInk : darkInk;
+}
+
+function readableOnGradient(hexA, hexB, darkInk = "#160f2b", lightInk = "#ffffff") {
+  const a = normalizeHex(hexA) || "#8b6eff";
+  const b = normalizeHex(hexB) || a;
+  const minLight = Math.min(contrastBetween(a, lightInk), contrastBetween(b, lightInk));
+  const minDark = Math.min(contrastBetween(a, darkInk), contrastBetween(b, darkInk));
+  return minLight >= minDark ? lightInk : darkInk;
 }
 
 export function getPresetById(id) {
@@ -503,11 +519,11 @@ function applyThemeToDom(settings) {
   const radius = clamp(normalized.radius, 4, 24);
   const radiusSm = Math.max(4, Math.round(radius * 0.65));
   const gradient = `linear-gradient(135deg, ${accentHex} 0%, ${secondaryHex} 100%)`;
-  const blendedLuminance =
-    relativeLuminance(accentHex) * 0.62 + relativeLuminance(secondaryHex) * 0.38;
-  const onAccent = blendedLuminance > 0.36 ? "#160f2b" : "#ffffff";
-  const onTertiary = readableOn(tertiaryHex, light ? "#2a1d06" : "#1a1307");
-  const tertiaryInk = light && tertiaryHex.toLowerCase() === "#e8c170" ? "#82601a" : tertiaryHex;
+  const onAccent = readableOnGradient(accentHex, secondaryHex, "#160f2b", "#ffffff");
+  const onAccentSolid = readableOn(accentHex, "#160f2b", "#ffffff");
+  const onDanger = readableOn(pal.danger, "#160f2b", "#ffffff");
+  const onTertiary = readableOn(tertiaryHex, light ? "#2a1d06" : "#1a1307", "#ffffff");
+  const tertiaryInk = light && tertiaryHex.toLowerCase() === "#e8c170" ? "#7a5812" : tertiaryHex;
 
   root.setAttribute("data-theme", eff.mode);
   root.setAttribute("data-preset", eff.preset.id);
@@ -519,9 +535,12 @@ function applyThemeToDom(settings) {
     "--bg": pal.bg,
     "--surface-lowest": pal.surfaceLowest,
     "--surface-low": `rgba(${lowR}, ${lowG}, ${lowB}, ${op2.toFixed(2)})`,
+    "--surface-low-solid": pal.surfaceLow,
     "--surface": `rgba(${surfR}, ${surfG}, ${surfB}, ${op.toFixed(2)})`,
+    "--surface-solid": pal.surface,
     "--surface-2": `rgba(${lowR}, ${lowG}, ${lowB}, ${op2.toFixed(2)})`,
     "--surface-hover": `rgba(${highR}, ${highG}, ${highB}, ${Math.min(1, op + 0.06).toFixed(2)})`,
+    "--surface-high-solid": pal.surfaceHigh,
     "--border": `rgba(${pal.borderRgb}, ${bAlpha})`,
     "--border-strong": `rgba(${pal.borderRgb}, ${bStrongAlpha})`,
     "--text": pal.text,
@@ -556,7 +575,9 @@ function applyThemeToDom(settings) {
     "--section-gap": density.gap,
     "--item-pad": density.itemPad,
     "--on-accent": onAccent,
-    "--on-accent-2": readableOn(secondaryHex, onAccent),
+    "--on-accent-solid": onAccentSolid,
+    "--on-accent-2": readableOn(secondaryHex, "#160f2b", "#ffffff"),
+    "--on-danger": onDanger,
     "--on-tertiary": onTertiary,
     "--glass-highlight": light ? "rgba(255, 255, 255, 0.72)" : "rgba(233, 226, 250, 0.14)",
     "--glass-shadow": light

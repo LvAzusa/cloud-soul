@@ -4,6 +4,7 @@
  */
 
 import {
+  getThemeSettings,
   initThemeStudio,
   syncStatusBarThemeColor,
   syncThemeStudioData,
@@ -156,11 +157,30 @@ function svgIcon(name, extraClass = "") {
   return `<svg class="icon${extraClass ? ` ${extraClass}` : ""}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
 }
 
-function updateModalBodyState() {
-  const anyOpen = Array.from(document.querySelectorAll(".modal-backdrop")).some(
+const modalReturnFocus = new WeakMap();
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getTopOpenModal() {
+  const open = Array.from(document.querySelectorAll(".modal-backdrop")).filter(
     (el) => !el.hidden && !el.classList.contains("is-closing")
   );
+  return open.length > 0 ? open[open.length - 1] : null;
+}
+
+function getFocusableIn(container) {
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hidden || el.closest("[hidden]")) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== "none" && style.visibility !== "hidden";
+  });
+}
+
+function updateModalBodyState() {
+  const anyOpen = Boolean(getTopOpenModal());
   document.body.classList.toggle("modal-open", anyOpen);
+  const shell = document.getElementById("appShell");
+  if (shell) shell.inert = anyOpen;
   syncStatusBarThemeColor();
 }
 
@@ -171,6 +191,9 @@ function openModal(id) {
   if (pending) {
     clearTimeout(pending);
     modalCloseTimers.delete(el);
+  }
+  if (el.hidden && document.activeElement instanceof HTMLElement) {
+    modalReturnFocus.set(el, document.activeElement);
   }
   el.hidden = false;
   el.classList.remove("is-closing", "is-dragging");
@@ -183,11 +206,20 @@ function openModal(id) {
   void el.offsetWidth;
   el.classList.add("is-open");
   updateModalBodyState();
+  requestAnimationFrame(() => {
+    if (el.hidden || el.contains(document.activeElement)) return;
+    const focusables = getFocusableIn(el);
+    if (focusables.length > 0) {
+      focusables[0].focus({ preventScroll: true });
+    }
+  });
 }
 
 function closeModal(id) {
   const el = document.getElementById(id);
   if (!el || el.hidden) return;
+  const returnTarget = modalReturnFocus.get(el);
+  modalReturnFocus.delete(el);
   el.classList.remove("is-open", "is-dragging");
   el.classList.add("is-closing");
   updateModalBodyState();
@@ -203,9 +235,50 @@ function closeModal(id) {
     }
     modalCloseTimers.delete(el);
     updateModalBodyState();
+    if (!getTopOpenModal() && returnTarget && returnTarget.isConnected) {
+      try {
+        returnTarget.focus({ preventScroll: true });
+      } catch {
+        // ignore unfocusable element
+      }
+    }
   }, 390);
   modalCloseTimers.set(el, timer);
 }
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Tab") {
+    const modal = getTopOpenModal();
+    if (!modal) return;
+    const focusables = getFocusableIn(modal);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (ev.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+      ev.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+  if (ev.key === "Enter" || ev.key === " ") {
+    const target = ev.target;
+    if (
+      target instanceof HTMLElement &&
+      target.getAttribute("role") === "button" &&
+      target.tagName !== "BUTTON" &&
+      target.tagName !== "A" &&
+      target.tagName !== "INPUT" &&
+      target.tagName !== "TEXTAREA" &&
+      target.tagName !== "SELECT"
+    ) {
+      ev.preventDefault();
+      target.click();
+    }
+  }
+});
 
 function shakeLoginCard() {
   const card = document.querySelector("#loginModal .login-card");
@@ -1468,6 +1541,14 @@ async function wearOutfitAsset(asset) {
     return;
   }
   state.outfitSaving = true;
+  const prevOutfit = state.vault?.outfit ? { ...state.vault.outfit } : null;
+  const prevTheme = { ...getThemeSettings() };
+  const rollbackOutfit = () => {
+    if (state.vault) state.vault.outfit = prevOutfit;
+    updateThemeSettings(prevTheme);
+    renderAll();
+    if (state.lightboxAssetId === asset.id) renderLightboxActions(asset);
+  };
   const suggested = suggestOutfitTheme(asset);
   const label =
     (asset.summary || "").trim().slice(0, 60) ||
@@ -1509,7 +1590,8 @@ async function wearOutfitAsset(asset) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      showToast(data.error || "同步装扮失败");
+      rollbackOutfit();
+      showToast(data.error || "同步装扮失败，已恢复原主题");
       return;
     }
     if (state.vault && data.outfit) state.vault.outfit = data.outfit;
@@ -1517,7 +1599,8 @@ async function wearOutfitAsset(asset) {
     if (state.lightboxAssetId === asset.id) renderLightboxActions(asset);
     showToast(`已换上「${truncate(label, 20)}」，壁纸与主题已同步`);
   } catch (err) {
-    if (!(err instanceof AuthRequiredError)) showToast(`换装同步失败：${err.message}`);
+    rollbackOutfit();
+    if (!(err instanceof AuthRequiredError)) showToast(`换装同步失败，已恢复原主题：${err.message}`);
   } finally {
     state.outfitSaving = false;
   }
@@ -2619,6 +2702,15 @@ async function startSttRecording() {
     state.sttRecording = false;
     updateVoiceRecordBar(false);
     syncVoiceUiControls();
+    const errName = err && typeof err === "object" ? String(err.name || "") : "";
+    if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+      showToast("未授予麦克风权限，请在系统设置中允许此站点访问麦克风");
+      return;
+    }
+    if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+      showToast("未检测到可用麦克风设备");
+      return;
+    }
     if (!startWebSpeechFallback()) {
       showToast(`无法访问麦克风：${err && err.message ? err.message : err}`);
     }
@@ -5001,7 +5093,7 @@ function renderBatchUploadModal() {
               <strong class="batch-item-name" title="${escapeHtml(item.filename)}">${escapeHtml(truncate(item.filename, 26))}</strong>
               ${
                 batch.kind === "upload"
-                  ? `<select class="batch-cat-select" data-batch-cat="${escapeHtml(item.clientId)}" ${batch.committing ? "disabled" : ""}>
+                  ? `<select class="batch-cat-select" aria-label="选择资源大类" data-batch-cat="${escapeHtml(item.clientId)}" ${batch.committing ? "disabled" : ""}>
                       ${catOptions
                         .map(
                           (o) =>
@@ -5015,6 +5107,7 @@ function renderBatchUploadModal() {
             <input
               type="text"
               class="batch-summary-input"
+              aria-label="资源简短描述"
               data-batch-summary="${escapeHtml(item.clientId)}"
               value="${escapeHtml(item.summary || "")}"
               placeholder="简短描述（可选）"
@@ -5025,12 +5118,13 @@ function renderBatchUploadModal() {
         <div class="batch-item-tags">
           ${activePills
             .map(
-              (tag) => `<button type="button" class="batch-tag-chip is-selected" data-batch-remove-tag="${escapeHtml(item.clientId)}" data-tag-val="${escapeHtml(tag)}" ${batch.committing ? "disabled" : ""}><span>${escapeHtml(tag)}</span><span class="chip-x">×</span></button>`
+              (tag) => `<button type="button" class="batch-tag-chip is-selected" aria-label="移除标签 ${escapeHtml(tag)}" data-batch-remove-tag="${escapeHtml(item.clientId)}" data-tag-val="${escapeHtml(tag)}" ${batch.committing ? "disabled" : ""}><span>${escapeHtml(tag)}</span><span class="chip-x">${svgIcon("close")}</span></button>`
             )
             .join("")}
           <input
             type="text"
             class="batch-add-tag-input"
+            aria-label="${isSticker ? "新增情绪关键词" : "新增资源标签"}"
             data-batch-add-tag="${escapeHtml(item.clientId)}"
             placeholder="${isSticker ? "+ 情绪词回车" : "+ 标签回车"}"
             ${batch.committing ? "disabled" : ""}
@@ -6747,6 +6841,18 @@ function setupEvents() {
         stopSttRecording(false);
       }
       micStartedOnDown = false;
+    });
+    micBtn.addEventListener("pointercancel", () => {
+      if (state.sttRecording && micStartedOnDown) {
+        stopSttRecording(false);
+      }
+      micStartedOnDown = false;
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && state.sttRecording) {
+        stopSttRecording(true);
+        micStartedOnDown = false;
+      }
     });
     micBtn.addEventListener("click", (ev) => {
       // Keyboard activation fallback (pointer events handle mouse/touch).

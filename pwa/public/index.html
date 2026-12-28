@@ -31,12 +31,12 @@
           var P = {
             ethereal: {
               dark: { bg: "#141123", lowest: "#0e0c1e", low: "#1c192c", surface: "#201d30", high: "#2b273b", text: "#e9e2fa", text2: "#d0c5dc", muted: "#9a8ea6", border: "201, 188, 255", accent: "#8b6eff", accentSoft: "#cbbeff", secondary: "#ffb1c4", tertiary: "#e8c170", ok: "#34d399", warn: "#f59e0b", danger: "#fb7185" },
-              light: { bg: "#fdf8ff", lowest: "#ffffff", low: "#f7f1ff", surface: "#f1ebff", high: "#ebe5ff", text: "#231b3a", text2: "#514563", muted: "#80728e", border: "139, 110, 255", accent: "#8b6eff", accentSoft: "#6f52e8", secondary: "#ec8fa8", tertiary: "#e8c170", ok: "#16a36a", warn: "#d97706", danger: "#e11d48" }
+              light: { bg: "#fdf8ff", lowest: "#ffffff", low: "#f7f1ff", surface: "#f1ebff", high: "#ebe5ff", text: "#231b3a", text2: "#4d4160", muted: "#655878", border: "106, 75, 230", accent: "#6a4be6", accentSoft: "#5c3ed4", secondary: "#c23f6b", tertiary: "#e8c170", ok: "#0f7a50", warn: "#9a5400", danger: "#c81640" }
             },
             studio: { dark: { bg: "#081425", lowest: "#040e1f", low: "#111c2d", surface: "#152031", high: "#1f2a3c", text: "#d8e3fb", text2: "#bdc8d1", muted: "#87929a", border: "135, 165, 205", accent: "#38bdf8", accentSoft: "#8ed5ff", secondary: "#818cf8", tertiary: "#ffc176", ok: "#22c55e", warn: "#f59e0b", danger: "#f87171" } },
-            editorial: { light: { bg: "#fbf8ff", lowest: "#ffffff", low: "#f4f2fd", surface: "#ffffff", high: "#efecf8", text: "#1a1b23", text2: "#444654", muted: "#747686", border: "72, 76, 112", accent: "#3b5bdb", accentSoft: "#1a40c2", secondary: "#006c4c", tertiary: "#b45309", ok: "#16a34a", warn: "#d97706", danger: "#dc2626" } },
+            editorial: { light: { bg: "#fbf8ff", lowest: "#ffffff", low: "#f4f2fd", surface: "#ffffff", high: "#efecf8", text: "#1a1b23", text2: "#444654", muted: "#606275", border: "72, 76, 112", accent: "#3b5bdb", accentSoft: "#1a40c2", secondary: "#006c4c", tertiary: "#b45309", ok: "#127a39", warn: "#9e5300", danger: "#c91d1d" } },
             neon: { dark: { bg: "#090817", lowest: "#050410", low: "#121029", surface: "#171433", high: "#221e46", text: "#f1f5ff", text2: "#cbd5f5", muted: "#8b8fb3", border: "120, 140, 255", accent: "#22d3ee", accentSoft: "#67e8f9", secondary: "#f43f9e", tertiary: "#facc15", ok: "#2dd4bf", warn: "#fbbf24", danger: "#fb7185" } },
-            hydrogen: { light: { bg: "#f1f8fe", lowest: "#ffffff", low: "#e7f3fc", surface: "#ffffff", high: "#dceefa", text: "#0f2236", text2: "#33526e", muted: "#64829e", border: "24, 108, 168", accent: "#0284c7", accentSoft: "#0369a1", secondary: "#ec4899", tertiary: "#8b5cf6", ok: "#059669", warn: "#d97706", danger: "#e11d48" } },
+            hydrogen: { light: { bg: "#f1f8fe", lowest: "#ffffff", low: "#e7f3fc", surface: "#ffffff", high: "#dceefa", text: "#0f2236", text2: "#2e4d69", muted: "#4b6883", border: "24, 108, 168", accent: "#0369a1", accentSoft: "#075985", secondary: "#be185d", tertiary: "#6d28d9", ok: "#047857", warn: "#9e5300", danger: "#c81640" } },
             carbon: { dark: { bg: "#0e0c12", lowest: "#08070b", low: "#16131c", surface: "#1c1824", high: "#262131", text: "#f5efe6", text2: "#d6ccbf", muted: "#958a99", border: "230, 194, 122", accent: "#e6c27a", accentSoft: "#f3d89c", secondary: "#c4b5fd", tertiary: "#f472b6", ok: "#34d399", warn: "#f59e0b", danger: "#fb7185" } }
           };
           var light = window.matchMedia("(prefers-color-scheme: light)").matches;
@@ -64,16 +64,23 @@
           var root = document.documentElement;
           root.setAttribute("data-theme", darkTheme ? "dark" : "light");
           root.setAttribute("data-preset", id);
+          root.setAttribute("data-glow", String(glow));
           root.style.colorScheme = darkTheme ? "dark" : "light";
+          function lum(hex) { var c = rgb(hex).map(function (n) { var x = n / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
+          function cr(a, b) { var la = lum(a), lb = lum(b); return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05); }
+          function ink(hex) { return cr(hex, "#ffffff") >= cr(hex, "#160f2b") ? "#ffffff" : "#160f2b"; }
+          var onAcc = Math.min(cr(accent, "#ffffff"), cr(secondary, "#ffffff")) >= Math.min(cr(accent, "#160f2b"), cr(secondary, "#160f2b")) ? "#ffffff" : "#160f2b";
           var v = {
-            "--bg": p.bg, "--surface-lowest": p.lowest, "--surface-low": rgba(p.low, op2.toFixed(2)),
-            "--surface": rgba(p.surface, op.toFixed(2)), "--surface-2": rgba(p.low, op2.toFixed(2)),
-            "--surface-hover": rgba(p.high, Math.min(1, op + 0.06).toFixed(2)),
+            "--bg": p.bg, "--surface-lowest": p.lowest, "--surface-low": rgba(p.low, op2.toFixed(2)), "--surface-low-solid": p.low,
+            "--surface": rgba(p.surface, op.toFixed(2)), "--surface-solid": p.surface, "--surface-2": rgba(p.low, op2.toFixed(2)),
+            "--surface-hover": rgba(p.high, Math.min(1, op + 0.06).toFixed(2)), "--surface-high-solid": p.high,
             "--border": "rgba(" + p.border + ", " + (darkTheme ? 0.19 : 0.13) + ")",
             "--border-strong": "rgba(" + p.border + ", " + (darkTheme ? 0.34 : 0.24) + ")",
             "--text": p.text, "--text-2": p.text2, "--muted": p.muted, "--accent": accent,
             "--accent-soft": accentSoft, "--accent-rgb": ar.join(", "), "--accent-2": secondary,
             "--secondary-rgb": sr.join(", "), "--tertiary": p.tertiary,
+            "--tertiary-ink": !darkTheme && p.tertiary.toLowerCase() === "#e8c170" ? "#7a5812" : p.tertiary,
+            "--on-accent": onAcc, "--on-accent-solid": ink(accent), "--on-danger": ink(p.danger),
             "--grad": "linear-gradient(135deg, " + accent + " 0%, " + secondary + " 100%)",
             "--bg-glow-1": "rgba(" + ar.join(", ") + ", " + g1 + ")",
             "--bg-glow-2": "rgba(" + sr.join(", ") + ", " + g2 + ")",
@@ -1095,16 +1102,16 @@
             <span>大类图标</span>
             <input id="catIcon" type="hidden" value="folder" />
             <div class="cat-icon-grid" id="catIconPicks" role="radiogroup" aria-label="选择大类图标">
-              <button type="button" class="cat-icon-pick active" data-cat-icon="folder" title="文件夹" aria-label="文件夹"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="camera" title="摄影" aria-label="摄影"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="palette" title="设定绘画" aria-label="设定绘画"><svg class="icon" aria-hidden="true"><use href="#i-palette"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="sparkles" title="精选星光" aria-label="精选星光"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="heart" title="心动珍藏" aria-label="心动珍藏"><svg class="icon" aria-hidden="true"><use href="#i-heart"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="moon" title="夜色时刻" aria-label="夜色时刻"><svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="star" title="收藏纪念" aria-label="收藏纪念"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="image" title="相册插画" aria-label="相册插画"><svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="tag" title="主题标签" aria-label="主题标签"><svg class="icon" aria-hidden="true"><use href="#i-tag"></use></svg></button>
-              <button type="button" class="cat-icon-pick" data-cat-icon="bookmark" title="书签合集" aria-label="书签合集"><svg class="icon" aria-hidden="true"><use href="#i-bookmark"></use></svg></button>
+              <button type="button" class="cat-icon-pick active" role="radio" aria-checked="true" data-cat-icon="folder" title="文件夹" aria-label="文件夹"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="camera" title="摄影" aria-label="摄影"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="palette" title="设定绘画" aria-label="设定绘画"><svg class="icon" aria-hidden="true"><use href="#i-palette"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="sparkles" title="精选星光" aria-label="精选星光"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="heart" title="心动珍藏" aria-label="心动珍藏"><svg class="icon" aria-hidden="true"><use href="#i-heart"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="moon" title="夜色时刻" aria-label="夜色时刻"><svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="star" title="收藏纪念" aria-label="收藏纪念"><svg class="icon" aria-hidden="true"><use href="#i-star"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="image" title="相册插画" aria-label="相册插画"><svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="tag" title="主题标签" aria-label="主题标签"><svg class="icon" aria-hidden="true"><use href="#i-tag"></use></svg></button>
+              <button type="button" class="cat-icon-pick" role="radio" aria-checked="false" data-cat-icon="bookmark" title="书签合集" aria-label="书签合集"><svg class="icon" aria-hidden="true"><use href="#i-bookmark"></use></svg></button>
             </div>
           </div>
           <label class="form-field">
