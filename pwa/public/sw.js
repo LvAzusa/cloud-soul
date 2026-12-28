@@ -1,4 +1,4 @@
-const CACHE_NAME = "cloud-soul-shell-v30";
+const CACHE_NAME = "cloud-soul-shell-v31";
 const SHELL_ASSETS = [
   "/",
   "/styles.css",
