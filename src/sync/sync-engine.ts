@@ -1,6 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PersonaCard, PersonaGalleryConfig, SessionHandoff, SyncReport, SyncState } from "../types.js";
+import type {
+  PersonaCard,
+  PersonaGalleryConfig,
+  PersonaSocialGraph,
+  SessionHandoff,
+  SyncReport,
+  SyncState
+} from "../types.js";
 import { sha256Buffer } from "../utils/id.js";
 import { isValidPersonaId, personaEventsDir } from "../storage/paths.js";
 import type { VaultStore } from "../storage/vault-store.js";
@@ -42,6 +49,7 @@ export class CloudSyncEngine {
     state.remotePersonaEtags = state.remotePersonaEtags ?? {};
     state.remoteHandoffEtags = state.remoteHandoffEtags ?? {};
     state.remoteGalleryConfigEtags = state.remoteGalleryConfigEtags ?? {};
+    state.remoteSocialGraphEtags = state.remoteSocialGraphEtags ?? {};
 
     const report: SyncReport = {
       pulledPersonas: 0,
@@ -68,6 +76,7 @@ export class CloudSyncEngine {
       const remoteEvents: RemoteObjectSummary[] = [];
       const remoteHandoffs: RemoteObjectSummary[] = [];
       const remoteGalleryConfigs: RemoteObjectSummary[] = [];
+      const remoteSocialGraphs: RemoteObjectSummary[] = [];
       const remoteBlobKeys = new Set<string>();
       const remoteThumbKeys = new Set<string>();
 
@@ -82,6 +91,8 @@ export class CloudSyncEngine {
           remoteHandoffs.push(obj);
         } else if (/^personas\/[^/]+\/gallery-categories\.json$/.test(obj.key)) {
           remoteGalleryConfigs.push(obj);
+        } else if (/^personas\/[^/]+\/social-links\.json$/.test(obj.key)) {
+          remoteSocialGraphs.push(obj);
         } else if (/^personas\/[^/]+\/blobs\/[^/]+\/[^/]+$/.test(obj.key)) {
           remoteBlobKeys.add(obj.key);
         } else if (/^personas\/[^/]+\/thumbs\/[^/]+\/[^/]+\.webp$/.test(obj.key)) {
@@ -93,6 +104,7 @@ export class CloudSyncEngine {
       await this.syncEvents(cfg.deviceId, remoteEvents, state, report);
       await this.syncHandoffs(remoteHandoffs, state);
       await this.syncGalleryConfigs(remoteGalleryConfigs, state);
+      await this.syncSocialGraphs(remoteSocialGraphs, state);
       await this.uploadPendingBlobs(remoteBlobKeys, report);
       await this.syncThumbs(remoteThumbKeys, report);
 
@@ -514,6 +526,76 @@ export class CloudSyncEngine {
     }
 
     state.remoteGalleryConfigEtags = configEtags;
+  }
+
+  private async syncSocialGraphs(
+    remoteGraphObjs: RemoteObjectSummary[],
+    state: SyncState
+  ): Promise<void> {
+    const graphEtags = state.remoteSocialGraphEtags ?? {};
+    const remoteMeta = new Map<string, RemoteObjectSummary>();
+    for (const obj of remoteGraphObjs) {
+      const m = obj.key.match(/^personas\/([^/]+)\/social-links\.json$/);
+      if (m && isValidPersonaId(m[1])) remoteMeta.set(m[1], obj);
+    }
+
+    const personaIds = new Set<string>([
+      ...this.store.listPersonas(false).map((p) => p.id),
+      ...remoteMeta.keys()
+    ]);
+
+    for (const personaId of personaIds) {
+      const hasLocal = this.store.hasLocalSocialGraph(personaId);
+      const local = hasLocal ? this.store.getSocialGraph(personaId) : null;
+      const remoteObj = remoteMeta.get(personaId);
+
+      if (local && !remoteObj) {
+        const res = await this.storage.putObject(
+          `personas/${personaId}/social-links.json`,
+          JSON.stringify(local, null, 2) + "\n",
+          "application/json"
+        );
+        graphEtags[personaId] = res.etag;
+        continue;
+      }
+      if (!remoteObj) continue;
+
+      if (
+        graphEtags[personaId] &&
+        graphEtags[personaId] === remoteObj.etag &&
+        (!local || (state.lastSyncAt && local.updatedAt <= state.lastSyncAt))
+      ) {
+        continue;
+      }
+
+      const data = await this.storage.getObject(remoteObj.key);
+      if (!data) continue;
+      let remote: PersonaSocialGraph | null = null;
+      try {
+        remote = JSON.parse(data.body.toString("utf8")) as PersonaSocialGraph;
+      } catch {
+        continue;
+      }
+      if (!remote || remote.personaId !== personaId || !isValidPersonaId(remote.personaId)) {
+        continue;
+      }
+      const remoteUpdated = typeof remote.updatedAt === "string" ? remote.updatedAt : "";
+      if (local && local.updatedAt > remoteUpdated) {
+        const res = await this.storage.putObject(
+          `personas/${personaId}/social-links.json`,
+          JSON.stringify(local, null, 2) + "\n",
+          "application/json"
+        );
+        graphEtags[personaId] = res.etag;
+      } else if (!local || remoteUpdated > local.updatedAt) {
+        this.store.writeRemoteSocialGraphRaw(remote);
+        graphEtags[personaId] = data.etag || remoteObj.etag;
+      } else {
+        graphEtags[personaId] = data.etag || remoteObj.etag;
+      }
+    }
+
+    state.remoteSocialGraphEtags = graphEtags;
   }
 
   private async uploadPendingBlobs(remoteBlobKeys: Set<string>, report: SyncReport): Promise<void> {

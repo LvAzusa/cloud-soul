@@ -12,6 +12,7 @@ import {
   checkPwaDeploymentHealth,
   createDefaultPwaRuntimeConfig,
   createPwaApprovalId,
+  redactPwaRuntimeConfig,
   resolvePwaApprovalRequest,
   writePwaApproval,
   type PwaApprovalAction,
@@ -859,8 +860,8 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v31";'));
-  assert.equal(sw.includes("cloud-soul-shell-v30"), false);
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v32";'));
+  assert.equal(sw.includes("cloud-soul-shell-v31"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
   assert.ok(consoleApp.includes('rel="noopener noreferrer"'));
@@ -921,6 +922,92 @@ test("gallery-categories.json and AssetRecord.category sync bidirectionally acro
     const cfgA2 = storeA.getGalleryConfig(persona.id);
     assert.equal(cfgA2.categories.length, 2);
     assert.equal(cfgA2.categories[1].name, "旅行日记");
+  } finally {
+    storeA.close();
+    storeB.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("social-links.json syncs bidirectionally per persona and tts.personaVoices redacts secrets", async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-soc-a-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-soc-b-"));
+  const storeA = new VaultStore(dirA);
+  const storeB = new VaultStore(dirB);
+  const cloud = new InMemoryObjectStorage();
+  try {
+    const luna = storeA.savePersona({ id: "luna", name: "Luna", displayName: "白洲月", systemPrompt: "sys luna" });
+    const hoshi = storeA.savePersona({ id: "hoshi", name: "Hoshi", displayName: "星野", systemPrompt: "sys hoshi" });
+
+    storeA.saveSocialGraph(luna.id, [
+      {
+        targetPersonaId: hoshi.id,
+        relationLabel: "欢喜冤家",
+        callsign: "小星",
+        attitude: "总爱拌嘴但很护短",
+        familiarity: 82
+      },
+      // Self-links must be silently dropped
+      {
+        targetPersonaId: luna.id,
+        relationLabel: "自己",
+        familiarity: 100
+      }
+    ]);
+
+    const engineA = new CloudSyncEngine(storeA, cloud);
+    await engineA.syncAll();
+    const engineB = new CloudSyncEngine(storeB, cloud);
+    await engineB.syncAll();
+
+    const graphLunaB = storeB.getSocialGraph(luna.id);
+    assert.equal(graphLunaB.links.length, 1);
+    assert.equal(graphLunaB.links[0].targetPersonaId, hoshi.id);
+    assert.equal(graphLunaB.links[0].relationLabel, "欢喜冤家");
+    assert.equal(graphLunaB.links[0].callsign, "小星");
+    assert.equal(graphLunaB.links[0].familiarity, 82);
+
+    // Strict isolation: Hoshi's own social graph starts empty
+    const graphHoshiB = storeB.getSocialGraph(hoshi.id);
+    assert.equal(graphHoshiB.links.length, 0);
+
+    // Per-persona voice override in PWA config keeps API keys redacted in public summaries
+    const baseCfg = createDefaultPwaRuntimeConfig({ deviceId: "dev-a" });
+    baseCfg.auth = { enabled: false, authVersion: 1 };
+    const updatedCfg = buildUpdatedPwaRuntimeConfig(
+      {
+        tts: {
+          enabled: true,
+          provider: "gemini-tts",
+          baseUrl: "https://generativelanguage.googleapis.com",
+          apiKey: "top-secret-global-tts-key",
+          model: "gemini-3.8-flash-tts",
+          voiceId: "Kore",
+          personaVoices: {
+            [luna.id]: {
+              provider: "qwen-tts",
+              baseUrl: "https://dashscope.aliyuncs.com",
+              apiKey: "top-secret-luna-voice-key",
+              model: "qwen3-tts-instruct-flash",
+              voiceId: "qwen-tts-vd-luna-01",
+              baseStyle: "清甜软糯猫娘少女"
+            }
+          }
+        }
+      },
+      baseCfg,
+      { deviceId: "dev-a" }
+    );
+    assert.equal(updatedCfg.tts?.personaVoices?.[luna.id]?.voiceId, "qwen-tts-vd-luna-01");
+    assert.equal(updatedCfg.tts?.personaVoices?.[luna.id]?.apiKey, "top-secret-luna-voice-key");
+
+    const redacted = redactPwaRuntimeConfig(updatedCfg);
+    const redactedText = JSON.stringify(redacted);
+    assert.equal(redactedText.includes("top-secret-luna-voice-key"), false);
+    assert.equal(redactedText.includes("top-secret-global-tts-key"), false);
+    assert.equal(redacted.tts?.personaVoices?.[luna.id]?.hasApiKey, true);
+    assert.equal(redacted.tts?.personaVoices?.[luna.id]?.voiceId, "qwen-tts-vd-luna-01");
   } finally {
     storeA.close();
     storeB.close();

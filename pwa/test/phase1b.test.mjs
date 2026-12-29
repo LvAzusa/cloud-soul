@@ -14,8 +14,17 @@ import {
   decryptRuntimeConfigEnvelope,
   loadRuntimeConfig,
   resolveExpressionConfig,
+  resolvePersonaTtsConfig,
   summarizeVoiceCapabilities
 } from "../src/config.ts";
+import {
+  evolveGroupSocialGraphs,
+  extractMentionedMemberIds,
+  streamGroupChat
+} from "../src/group-chat.ts";
+import {
+  loadRecentGroupDigestsForPersona
+} from "../src/groups.ts";
 import {
   buildLocalDirectedSpeech,
   directSpeechWithLlm,
@@ -2458,8 +2467,12 @@ test("Batch 2: R2 sticker catalog, split-chunk <sticker:id> stripping, hallucina
       assert.equal(stickerEvents[0].sticker.assetId, stickerUp.asset.id);
       assert.equal(stickerEvents[0].sticker.sha256, stickerUp.asset.sha256);
 
-      const memEvent = events.find((e) => e.type === "memory_proposal");
+      const memEvent = events.find((e) => e.type === "memory_auto_saved" || e.type === "memory_proposal");
       assert.ok(memEvent);
+      assert.equal(memEvent.type, "memory_auto_saved");
+      assert.ok(memEvent.memory?.id);
+      const vaultAfterStickerChat = await loadPersonaVault(bucket, "cloud-soul", "luna");
+      assert.ok(vaultAfterStickerChat.memories.some((m) => m.id === memEvent.memory.id && m.source === "auto"));
     }
   );
 
@@ -3427,4 +3440,465 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
   assert.equal(qwenSynth.ok, true);
   assert.equal(qwenSynth.provider, "qwen-tts:qwen3-tts-instruct-flash");
   assert.equal(qwenSynth.contentType, "audio/wav");
+});
+
+test("Social Hub, Per-Persona Directed Relationship Graph, Group Chat Relay, Group->DM Bridge & Per-Persona Voices", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    tts: {
+      enabled: true,
+      autoPlay: false,
+      provider: "gemini-tts",
+      baseUrl: "https://generativelanguage.googleapis.com",
+      apiKey: "global-tts-key",
+      model: "gemini-3.8-flash-tts",
+      voiceId: "Kore",
+      baseStyle: "默认温柔",
+      emotionMode: "local",
+      personaVoices: {
+        luna: {
+          provider: "qwen-tts",
+          baseUrl: "https://dashscope.aliyuncs.com",
+          apiKey: "luna-qwen-key",
+          model: "qwen3-tts-instruct-flash",
+          voiceId: "vd-luna-custom",
+          baseStyle: "活泼软萌猫娘"
+        }
+      }
+    }
+  });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+
+  const lunaCard = {
+    ...makeVault().persona,
+    id: "luna",
+    name: "Luna",
+    displayName: "白洲月",
+    systemPrompt: "你是白洲月，温柔又带点小傲娇的猫娘。"
+  };
+  const hoshiCard = {
+    ...makeVault().persona,
+    id: "hoshi",
+    name: "Hoshi",
+    displayName: "星野",
+    systemPrompt: "你是星野，爽朗爱吐槽的元气伙伴。"
+  };
+  seedPersona(bucket, lunaCard);
+  seedPersona(bucket, hoshiCard);
+
+  // Seed strictly private core memories for each persona to verify ZERO cross-leak in group chat
+  await saveMemory(bucket, "cloud-soul", {
+    personaId: "luna",
+    deviceId: "desktop-test",
+    layer: "core",
+    title: "白洲月的秘密约定",
+    content: "LUNA_SECRET_TOKEN_991：最喜欢蓝色星星睡衣。"
+  });
+  await saveMemory(bucket, "cloud-soul", {
+    personaId: "hoshi",
+    deviceId: "desktop-test",
+    layer: "core",
+    title: "星野的私人日记",
+    content: "HOSHI_SECRET_TOKEN_772：偷偷藏了草莓大福。"
+  });
+
+  const env = makeWorkerEnv(bucket);
+
+  // 1. Per-persona voice resolution
+  const lunaTts = resolvePersonaTtsConfig(config.tts, "luna");
+  assert.equal(lunaTts?.provider, "qwen-tts");
+  assert.equal(lunaTts?.voiceId, "vd-luna-custom");
+  const hoshiTts = resolvePersonaTtsConfig(config.tts, "hoshi");
+  assert.equal(hoshiTts?.provider, "gemini-tts");
+  assert.equal(hoshiTts?.voiceId, "Kore");
+
+  // 2. Per-persona directed relationship graph API (strict isolation + self-link dropped)
+  const putLinks = await callWorker(
+    env,
+    "/api/social-links",
+    jsonInit("PUT", {
+      personaId: "luna",
+      links: [
+        {
+          targetPersonaId: "hoshi",
+          relationLabel: "欢喜冤家",
+          callsign: "小星",
+          attitude: "嘴上吐槽但其实很照顾她",
+          familiarity: 78
+        },
+        {
+          targetPersonaId: "luna",
+          relationLabel: "自恋",
+          familiarity: 100
+        }
+      ]
+    })
+  );
+  assert.equal(putLinks.res.status, 200, putLinks.text);
+  assert.equal(putLinks.body.socialGraph.links.length, 1);
+  assert.equal(putLinks.body.socialGraph.links[0].targetPersonaId, "hoshi");
+
+  const getHoshiLinks = await callWorker(env, "/api/social-links?personaId=hoshi");
+  assert.equal(getHoshiLinks.res.status, 200);
+  assert.equal(getHoshiLinks.body.socialGraph.links.length, 0);
+
+  // 3. Create group chat + verify Social Hub overview returns both friends & group
+  const createGrp = await callWorker(
+    env,
+    "/api/groups",
+    jsonInit("POST", {
+      name: "星云午茶会",
+      scenePrompt: "午后客厅一起喝热可可聊天",
+      memberPersonaIds: ["luna", "hoshi"],
+      maxSpeakersPerTurn: 2,
+      syncToDm: true
+    })
+  );
+  assert.equal(createGrp.res.status, 201, createGrp.text);
+  const groupId = createGrp.body.group.id;
+  assert.ok(groupId.startsWith("grp-"));
+
+  const hubRes = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(hubRes.res.status, 200, hubRes.text);
+  assert.equal(hubRes.body.friends.length, 2);
+  assert.equal(hubRes.body.groups.length, 1);
+  assert.equal(hubRes.body.groups[0].id, groupId);
+  const hubLuna = hubRes.body.friends.find((f) => f.id === "luna");
+  assert.equal(hubLuna.socialLinksCount, 1);
+
+  // 4. Group chat single-SSE relay + strict per-persona vault isolation + @mention routing
+  const [lunaVault, hoshiVault] = await Promise.all([
+    loadPersonaVault(bucket, "cloud-soul", "luna"),
+    loadPersonaVault(bucket, "cloud-soul", "hoshi")
+  ]);
+  const members = [
+    {
+      personaId: "luna",
+      vault: lunaVault,
+      socialGraph: putLinks.body.socialGraph
+    },
+    {
+      personaId: "hoshi",
+      vault: hoshiVault,
+      socialGraph: { schemaVersion: 1, personaId: "hoshi", updatedAt: "", updatedByDevice: "", links: [] }
+    }
+  ];
+  assert.deepEqual(extractMentionedMemberIds("快叫 @星野 和 @白洲月 过来！", members), ["hoshi", "luna"]);
+
+  const capturedPrompts = [];
+  let savedTurn = null;
+  const sseRes = await streamGroupChat(
+    config,
+    createGrp.body.group,
+    members,
+    { content: "@白洲月 @星野 晚上吃火锅还是烧烤？", localTime: "2026/12/30 19:30:00" },
+    {
+      onCompleted: (turn) => {
+        savedTurn = turn;
+      },
+      fetchImpl: async (_url, init) => {
+        const reqBody = JSON.parse(String(init.body));
+        const sys = reqBody.messages[0].content;
+        capturedPrompts.push({ sys, messages: reqBody.messages });
+        const isLuna = sys.includes("白洲月");
+        const reply = isLuna ? "当然选番茄锅啦，小星肯定又想抢牛肉！" : "哼，我才没抢！明明是白洲月偷吃毛肚！";
+        const chunk = `data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\ndata: [DONE]\n\n`;
+        return new Response(chunk, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" }
+        });
+      }
+    }
+  );
+  assert.equal(sseRes.status, 200);
+  const sseText = await sseRes.text();
+  assert.ok(sseText.includes('"type":"plan"'));
+  assert.ok(sseText.includes('"type":"speaker_start"'));
+  assert.ok(sseText.includes('"type":"speaker_done"'));
+  assert.ok(sseText.includes('"type":"done"'));
+  assert.equal(capturedPrompts.length, 2);
+
+  // Strict per-persona isolation verification!
+  assert.ok(capturedPrompts[0].sys.includes("LUNA_SECRET_TOKEN_991"));
+  assert.equal(capturedPrompts[0].sys.includes("HOSHI_SECRET_TOKEN_772"), false);
+  assert.ok(capturedPrompts[0].sys.includes("欢喜冤家"));
+  assert.ok(capturedPrompts[0].sys.includes("小星"));
+
+  assert.ok(capturedPrompts[1].sys.includes("HOSHI_SECRET_TOKEN_772"));
+  assert.equal(capturedPrompts[1].sys.includes("LUNA_SECRET_TOKEN_991"), false);
+  // Speaker B (Hoshi) sees Speaker A's (Luna's) freshly generated reply in the same turn!
+  const hoshiUserHistory = capturedPrompts[1].messages.map((m) => m.content).join("\n");
+  assert.ok(hoshiUserHistory.includes("当然选番茄锅啦"));
+
+  // Persist messages via PUT /api/groups/:id and verify Group -> Private DM Memory Bridge!
+  assert.ok(savedTurn && savedTurn.newMessages.length === 3);
+  const putMsgs = await callWorker(
+    env,
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    jsonInit("PUT", { messages: savedTurn.allMessages })
+  );
+  assert.equal(putMsgs.res.status, 200, putMsgs.text);
+  assert.equal(putMsgs.body.group.messages.length, 3);
+
+  const lunaDigests = await loadRecentGroupDigestsForPersona(bucket, "cloud-soul", "luna");
+  assert.equal(lunaDigests.length, 1);
+  assert.equal(lunaDigests[0].groupName, "星云午茶会");
+  assert.ok(lunaDigests[0].summaryText.includes("火锅"));
+
+  // Verify /api/vault includes socialGraph & recentGroupDigests for Luna
+  const vaultRes = await callWorker(env, "/api/vault?personaId=luna");
+  assert.equal(vaultRes.res.status, 200);
+  assert.equal(vaultRes.body.vault.socialGraph.links.length, 1);
+  assert.equal(vaultRes.body.vault.recentGroupDigests.length, 1);
+
+  // Opt-out syncToDm: false immediately stops injecting group digests into DM!
+  const optOutRes = await callWorker(
+    env,
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    jsonInit("PUT", { syncToDm: false })
+  );
+  assert.equal(optOutRes.res.status, 200);
+  const digestsAfterOptOut = await loadRecentGroupDigestsForPersona(bucket, "cloud-soul", "luna");
+  assert.equal(digestsAfterOptOut.length, 0);
+
+  // Delete group cleanly
+  const delGrp = await callWorker(env, `/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" });
+  assert.equal(delGrp.res.status, 200);
+  assert.equal(delGrp.body.deleted, true);
+});
+
+test("Auto-summarized Social Graph + User Bond, Auto-Saved Memories (DM & Group), and Custom Group Avatar", async () => {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+
+  const lunaCard = {
+    ...makeVault().persona,
+    id: "luna",
+    name: "Luna",
+    displayName: "白洲月",
+    relationship: {
+      intimacy: 88,
+      relationshipLabel: "亲密伴侣",
+      mood: "开心撒娇",
+      impression: "最信任的大猫猫"
+    },
+    systemPrompt: "你是白洲月"
+  };
+  const miaoCard = {
+    ...makeVault().persona,
+    id: "miao",
+    name: "Miao",
+    displayName: "白栖澪",
+    relationship: {
+      intimacy: 62,
+      relationshipLabel: "书阁好友",
+      mood: "从容温和",
+      impression: "爱听雨的搭档"
+    },
+    systemPrompt: "你是白栖澪"
+  };
+  seedPersona(bucket, lunaCard);
+  seedPersona(bucket, miaoCard);
+  const env = makeWorkerEnv(bucket);
+
+  // 1. GET /api/social-links also returns user relationship bond
+  const linksRes = await callWorker(env, "/api/social-links?personaId=luna");
+  assert.equal(linksRes.res.status, 200);
+  assert.equal(linksRes.body.relationship.relationshipLabel, "亲密伴侣");
+  assert.equal(linksRes.body.relationship.intimacy, 88);
+
+  // 2. Create group and test custom group avatar upload (PNG accepted, SVG rejected) + GET + DELETE
+  const grpCreate = await callWorker(
+    env,
+    "/api/groups",
+    jsonInit("POST", {
+      name: "猫猫和小龙",
+      memberPersonaIds: ["luna", "miao"],
+      maxSpeakersPerTurn: 2,
+      syncToDm: true
+    })
+  );
+  assert.equal(grpCreate.res.status, 201);
+  const groupId = grpCreate.body.group.id;
+
+  const badForm = new FormData();
+  badForm.append("file", new File(["<svg><script>alert(1)</script></svg>"], "xss.svg", { type: "image/svg+xml" }));
+  const badAvatarRes = await callWorker(env, `/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+    method: "POST",
+    body: badForm
+  });
+  assert.equal(badAvatarRes.res.status, 400);
+
+  const tinyPng = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89
+  ]);
+  const okForm = new FormData();
+  okForm.append("file", new File([tinyPng], "avatar.png", { type: "image/png" }));
+  const okAvatarRes = await callWorker(env, `/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+    method: "POST",
+    body: okForm
+  });
+  assert.equal(okAvatarRes.res.status, 200, okAvatarRes.text);
+  const avSha = okAvatarRes.body.group.avatarSha256;
+  assert.match(avSha, /^[a-f0-9]{64}$/);
+
+  const fetchAvRes = await worker.fetch(
+    new Request(`https://pwa.test/api/groups/avatars/${avSha}`),
+    env
+  );
+  assert.equal(fetchAvRes.status, 200);
+  assert.equal(fetchAvRes.headers.get("content-type"), "image/png");
+  assert.equal(fetchAvRes.headers.get("x-content-type-options"), "nosniff");
+
+  const clearAvRes = await callWorker(env, `/api/groups/${encodeURIComponent(groupId)}/avatar`, {
+    method: "DELETE"
+  });
+  assert.equal(clearAvRes.res.status, 200);
+  assert.equal(clearAvRes.body.group.avatarSha256, undefined);
+
+  // 3. Autonomous memory saving in Group Chat (strictly isolated per speaker!)
+  const [lunaVault, miaoVault] = await Promise.all([
+    loadPersonaVault(bucket, "cloud-soul", "luna"),
+    loadPersonaVault(bucket, "cloud-soul", "miao")
+  ]);
+  const members = [
+    {
+      personaId: "luna",
+      vault: lunaVault,
+      socialGraph: { schemaVersion: 1, personaId: "luna", updatedAt: "", updatedByDevice: "", links: [] }
+    },
+    {
+      personaId: "miao",
+      vault: miaoVault,
+      socialGraph: { schemaVersion: 1, personaId: "miao", updatedAt: "", updatedByDevice: "", links: [] }
+    }
+  ];
+  const savedAutoRecords = [];
+  let completedTurn = null;
+  const grpStreamRes = await streamGroupChat(
+    config,
+    clearAvRes.body.group,
+    members,
+    { content: "@白洲月 @白栖澪 明天一起去吃提拉米苏吧！", localTime: "2026/12/30 02:00:00" },
+    {
+      onAutoSaveMemory: async (pid, proposal) => {
+        const res = await saveMemory(bucket, "cloud-soul", {
+          personaId: pid,
+          deviceId: "mobile-pwa",
+          layer: "journal",
+          source: "auto",
+          title: proposal.title,
+          content: proposal.content,
+          mood: proposal.mood,
+          tags: proposal.tags,
+          importance: proposal.importance
+        });
+        savedAutoRecords.push({ pid, memory: res.memory });
+        return res.memory;
+      },
+      onCompleted: (turn) => {
+        completedTurn = turn;
+      },
+      fetchImpl: async (_url, init) => {
+        const reqBody = JSON.parse(String(init.body));
+        const sys = reqBody.messages[0].content;
+        const isLuna = sys.startsWith("你是白洲月");
+        const reply = isLuna
+          ? '好呀！说好了明天去吃提拉米苏哦！<cloud_soul_memory>{"title":"2026-12-30 02:00 提拉米苏之约","mood":"期待","tags":["群聊","甜点"],"importance":4,"content":"和主人还有白栖澪约好明天一起去吃提拉米苏。"}</cloud_soul_memory>'
+          : '听起来不错，前辈记得别把奶油沾到尾巴上。<cloud_soul_memory>{"title":"2026-12-30 02:00 甜点小聚计划","mood":"温和","tags":["群聊","计划"],"importance":4,"content":"大家约好明天一起去吃提拉米苏，前辈看起来很开心。"}</cloud_soul_memory>';
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      }
+    }
+  );
+  const grpSse = await grpStreamRes.text();
+  // Raw protocol tags are NEVER leaked into SSE deltas
+  assert.equal(grpSse.includes("<cloud_soul_memory>"), false);
+  assert.ok(grpSse.includes('"type":"memory_auto_saved"'));
+  assert.equal(savedAutoRecords.length, 2);
+  assert.equal(savedAutoRecords[0].pid, "luna");
+  assert.equal(savedAutoRecords[0].memory.source, "auto");
+  assert.equal(savedAutoRecords[1].pid, "miao");
+  assert.equal(savedAutoRecords[1].memory.source, "auto");
+
+  // Strict per-persona isolation: Luna has ONLY Luna's memory, Miao has ONLY Miao's memory
+  const [lunaAfter, miaoAfter] = await Promise.all([
+    loadPersonaVault(bucket, "cloud-soul", "luna"),
+    loadPersonaVault(bucket, "cloud-soul", "miao")
+  ]);
+  assert.ok(lunaAfter.memories.some((m) => m.title.includes("提拉米苏之约") && m.source === "auto"));
+  assert.equal(lunaAfter.memories.some((m) => m.title.includes("甜点小聚计划")), false);
+  assert.ok(miaoAfter.memories.some((m) => m.title.includes("甜点小聚计划") && m.source === "auto"));
+  assert.equal(miaoAfter.memories.some((m) => m.title.includes("提拉米苏之约")), false);
+
+  // 4. Automatic Social Graph evolution from group chat!
+  assert.ok(completedTurn);
+  const groupWithMsgs = { ...clearAvRes.body.group, messages: completedTurn.allMessages };
+  const evo = await evolveGroupSocialGraphs(
+    config,
+    bucket,
+    "cloud-soul",
+    groupWithMsgs,
+    [
+      { personaId: "luna", displayName: "白洲月", socialGraph: members[0].socialGraph },
+      { personaId: "miao", displayName: "白栖澪", socialGraph: members[1].socialGraph }
+    ],
+    {
+      deviceId: "mobile-pwa",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    updates: [
+                      {
+                        fromPersonaId: "luna",
+                        targetPersonaId: "miao",
+                        relationLabel: "机灵后辈",
+                        callsign: "小澪",
+                        familiarity: 74,
+                        attitude: "爱温和调侃自己，但相处起来很默契"
+                      },
+                      {
+                        fromPersonaId: "miao",
+                        targetPersonaId: "luna",
+                        relationLabel: "傲娇前辈",
+                        callsign: "前辈",
+                        familiarity: 76,
+                        attitude: "一提到甜点就尾巴摇不停的可爱前辈"
+                      }
+                    ]
+                  })
+                }
+              }
+            ]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        )
+    }
+  );
+  assert.equal(evo.updatedPersonas.length, 2);
+
+  const lunaGraphAfter = await callWorker(env, "/api/social-links?personaId=luna");
+  assert.equal(lunaGraphAfter.body.socialGraph.links.length, 1);
+  assert.equal(lunaGraphAfter.body.socialGraph.links[0].callsign, "小澪");
+  assert.equal(lunaGraphAfter.body.socialGraph.links[0].relationLabel, "机灵后辈");
+
+  const miaoGraphAfter = await callWorker(env, "/api/social-links?personaId=miao");
+  assert.equal(miaoGraphAfter.body.socialGraph.links.length, 1);
+  assert.equal(miaoGraphAfter.body.socialGraph.links[0].callsign, "前辈");
+  assert.equal(miaoGraphAfter.body.socialGraph.links[0].relationLabel, "傲娇前辈");
 });

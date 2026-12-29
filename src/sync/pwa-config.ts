@@ -134,6 +134,16 @@ export interface PwaTtsFallbackConfig {
   credentialId?: string;
 }
 
+export interface PwaPersonaVoiceOverride {
+  provider?: PwaTtsProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  credentialId?: string;
+  model?: string;
+  voiceId?: string;
+  baseStyle?: string;
+}
+
 export interface PwaTtsConfig {
   enabled: boolean;
   autoPlay: boolean;
@@ -146,6 +156,7 @@ export interface PwaTtsConfig {
   emotionMode: PwaTtsEmotionMode;
   credentialId?: string;
   fallback: PwaTtsFallbackConfig;
+  personaVoices?: Record<string, PwaPersonaVoiceOverride>;
 }
 
 export interface PwaSttConfig {
@@ -264,6 +275,18 @@ export interface PwaTtsUpdate {
   baseStyle?: string | null;
   emotionMode?: PwaTtsEmotionMode;
   fallback?: PwaTtsFallbackUpdate;
+  personaVoices?: Record<
+    string,
+    {
+      provider?: PwaTtsProvider | null;
+      baseUrl?: string | null;
+      apiKey?: string | null;
+      credentialId?: string | null;
+      model?: string | null;
+      voiceId?: string | null;
+      baseStyle?: string | null;
+    } | null
+  >;
 }
 
 export interface PwaSttUpdate {
@@ -352,6 +375,19 @@ export interface RedactedPwaRuntimeConfig {
     baseStyle: string;
     emotionMode: PwaTtsEmotionMode;
     credentialId?: string;
+    personaVoices?: Record<
+      string,
+      {
+        provider?: PwaTtsProvider;
+        baseUrl?: string;
+        hasApiKey: boolean;
+        apiKeyHint: string;
+        credentialId?: string;
+        model?: string;
+        voiceId?: string;
+        baseStyle?: string;
+      }
+    >;
     fallback: {
       type: PwaTtsFallbackType;
       baseUrl: string;
@@ -1444,6 +1480,63 @@ export function buildUpdatedPwaRuntimeConfig(
     fallbackApiKey = linkedFbProfile.apiKey;
   }
 
+  const existingPersonaVoices = isRecord(existingTts.personaVoices)
+    ? (existingTts.personaVoices as Record<string, PwaPersonaVoiceOverride>)
+    : {};
+  const nextPersonaVoices: Record<string, PwaPersonaVoiceOverride> = {};
+  const rawPvMap =
+    updateTts && hasOwn(updateTts, "personaVoices") && isRecord(updateTts.personaVoices)
+      ? updateTts.personaVoices
+      : existingPersonaVoices;
+  for (const [rawPid, rawEntry] of Object.entries(rawPvMap)) {
+    const pid = rawPid.trim().slice(0, 64);
+    if (!pid || !rawEntry || !isRecord(rawEntry)) continue;
+    const prevEntry = existingPersonaVoices[pid];
+    const pRaw = hasOwn(rawEntry, "provider") ? cleanString(rawEntry.provider) : cleanString(prevEntry?.provider);
+    const oProvider: PwaTtsProvider | undefined =
+      pRaw === "gemini-tts" || pRaw === "qwen-tts" || pRaw === "openai-tts" ? pRaw : undefined;
+    const oCredId = hasOwn(rawEntry, "credentialId")
+      ? optionalText(rawEntry.credentialId, 120)
+      : optionalText(prevEntry?.credentialId, 120);
+    const linkedPv = oCredId ? profileById.get(oCredId) : undefined;
+    const pvSlot =
+      (oProvider || provider) === "qwen-tts"
+        ? "tts-qwen"
+        : (oProvider || provider) === "openai-tts"
+          ? "tts-openai"
+          : "tts-gemini";
+    const oBaseUrl = hasOwn(rawEntry, "baseUrl")
+      ? normalizeOptionalHttpUrl(rawEntry.baseUrl, "Persona TTS base URL")
+      : linkedPv
+        ? resolveProfileBaseUrlForSlot(linkedPv, pvSlot)
+        : cleanString(prevEntry?.baseUrl).replace(/\/+$/, "");
+    let oApiKey = cleanString(prevEntry?.apiKey);
+    if (hasOwn(rawEntry, "apiKey")) {
+      oApiKey = rawEntry.apiKey === null ? "" : cleanString(rawEntry.apiKey).slice(0, 512);
+    }
+    if (!oApiKey && linkedPv?.apiKey) oApiKey = linkedPv.apiKey;
+    const oModel = hasOwn(rawEntry, "model")
+      ? cleanString(rawEntry.model).slice(0, 120)
+      : cleanString(prevEntry?.model).slice(0, 120);
+    const oVoiceId = hasOwn(rawEntry, "voiceId")
+      ? cleanString(rawEntry.voiceId).slice(0, 120)
+      : cleanString(prevEntry?.voiceId).slice(0, 120);
+    const oBaseStyle = hasOwn(rawEntry, "baseStyle")
+      ? cleanString(rawEntry.baseStyle).slice(0, 320)
+      : cleanString(prevEntry?.baseStyle).slice(0, 320);
+    if (oProvider || oBaseUrl || oApiKey || linkedPv || oModel || oVoiceId || oBaseStyle) {
+      nextPersonaVoices[pid] = {
+        ...(oProvider ? { provider: oProvider } : {}),
+        ...(oBaseUrl ? { baseUrl: oBaseUrl } : {}),
+        ...(oApiKey ? { apiKey: oApiKey } : {}),
+        ...(linkedPv ? { credentialId: linkedPv.id } : {}),
+        ...(oModel ? { model: oModel } : {}),
+        ...(oVoiceId ? { voiceId: oVoiceId } : {}),
+        ...(oBaseStyle ? { baseStyle: oBaseStyle } : {})
+      };
+    }
+  }
+
   const tts: PwaTtsConfig = {
     enabled:
       typeof updateTts?.enabled === "boolean"
@@ -1470,6 +1563,7 @@ export function buildUpdatedPwaRuntimeConfig(
         ? cleanString(updateTts.baseStyle).slice(0, 320)
         : cleanString(existingTts.baseStyle, defaultTts.baseStyle || ""),
     emotionMode,
+    ...(Object.keys(nextPersonaVoices).length > 0 ? { personaVoices: nextPersonaVoices } : {}),
     fallback: {
       type: fallbackType,
       baseUrl: fallbackBaseUrl,
@@ -1749,6 +1843,34 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
         emotionMode,
         ...(typeof raw.credentialId === "string" && raw.credentialId.trim()
           ? { credentialId: raw.credentialId.trim() }
+          : {}),
+        ...(isRecord(raw.personaVoices)
+          ? {
+              personaVoices: Object.fromEntries(
+                Object.entries(raw.personaVoices)
+                  .filter(([, entry]) => isRecord(entry))
+                  .map(([pid, entry]) => {
+                    const e = entry as Record<string, unknown>;
+                    const eKey = cleanString(e.apiKey);
+                    const eProv = cleanString(e.provider);
+                    return [
+                      pid,
+                      {
+                        ...(eProv === "gemini-tts" || eProv === "qwen-tts" || eProv === "openai-tts"
+                          ? { provider: eProv as PwaTtsProvider }
+                          : {}),
+                        ...(cleanString(e.baseUrl) ? { baseUrl: cleanString(e.baseUrl) } : {}),
+                        hasApiKey: Boolean(eKey),
+                        apiKeyHint: secretHint(eKey),
+                        ...(cleanString(e.credentialId) ? { credentialId: cleanString(e.credentialId) } : {}),
+                        ...(cleanString(e.model) ? { model: cleanString(e.model) } : {}),
+                        ...(cleanString(e.voiceId) ? { voiceId: cleanString(e.voiceId) } : {}),
+                        ...(cleanString(e.baseStyle) ? { baseStyle: cleanString(e.baseStyle) } : {})
+                      }
+                    ];
+                  })
+              )
+            }
           : {}),
         fallback: {
           type: fbType,

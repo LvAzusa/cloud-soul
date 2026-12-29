@@ -1,0 +1,1193 @@
+/**
+ * CloudSoul PWA Multi-Persona Group Chat Director & Single-SSE Relay Engine.
+ *
+ * Key guarantees:
+ * 1. Strict Per-Persona Vault Isolation: when Speaker A generates her reply, ONLY A's
+ *    persona card, A's core memories, A's outfit, A's sticker catalog, and the subset
+ *    of A's own directional `socialLinks` pointing to present group members are injected.
+ *    Private chats / memories of other members are NEVER read or leaked.
+ * 2. Natural Turn Scheduling: explicit `@name` mentions take absolute priority; otherwise
+ *    a lightweight director (reusing summaryEndpointId / flash endpoint) selects 1..N
+ *    most fitting speakers in ~0.3s, with deterministic fallback if the director fails.
+ * 3. Single SSE Stream Sequential Relay: speakers generate one after another so Speaker B
+ *    naturally reacts to what Speaker A just said, emitting `plan` -> `speaker_start` ->
+ *    `delta` -> `speaker_done` -> ... -> `done`.
+ */
+
+import {
+  enabledLlmEndpoints,
+  resolveExpressionConfig,
+  type PwaLlmEndpoint,
+  type PwaRuntimeConfig
+} from "./config.ts";
+import {
+  MemoryTagFilter,
+  StickerTagFilter,
+  buildAutoMemoryInstruction,
+  buildCompletionsUrl,
+  buildDailyStatusPromptSection,
+  buildExpressionStyleSection,
+  buildOutfitPromptSection,
+  buildStickerInstruction,
+  extractDelta,
+  extractMessageContent,
+  extractStickerCatalog,
+  formatCompactLocalTime,
+  orderCandidateEndpoints,
+  type MemoryProposal
+} from "./chat.ts";
+import {
+  listGroups,
+  loadGroupSession,
+  type PwaGroupAutoMemoryRef,
+  type PwaGroupMessage,
+  type PwaGroupMessageQuote,
+  type PwaGroupSession
+} from "./groups.ts";
+import {
+  createUlid,
+  listPersonas,
+  loadPersonaCard,
+  readSocialGraph,
+  saveSocialGraph,
+  type HydratedVault,
+  type MemoryItem,
+  type PersonaDailyStatus,
+  type PersonaOutfit,
+  type PersonaSocialGraph,
+  type PersonaSocialLink,
+  type PwaSessionStickerRef
+} from "./vault.ts";
+
+export interface GroupMemberContext {
+  personaId: string;
+  vault: HydratedVault;
+  socialGraph: PersonaSocialGraph;
+  outfit?: PersonaOutfit | null;
+  dailyStatus?: PersonaDailyStatus | null;
+}
+
+export interface GroupChatRequestBody {
+  content?: string;
+  quote?: PwaGroupMessageQuote;
+  continueOnly?: boolean;
+  /** Optional explicit speaker override (e.g. regenerate one specific member's reply). */
+  targetSpeakerId?: string;
+  endpointId?: string;
+  localTime?: string;
+}
+
+const SSE_HEADERS: HeadersInit = {
+  "content-type": "text/event-stream; charset=utf-8",
+  "cache-control": "no-cache, no-store",
+  "x-accel-buffering": "no"
+};
+
+function jsonError(status: number, message: string, code?: string): Response {
+  return new Response(
+    JSON.stringify({ ok: false, ...(code ? { code } : {}), error: message }),
+    {
+      status,
+      headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+    }
+  );
+}
+
+function pickLightEndpoint(config: PwaRuntimeConfig): PwaLlmEndpoint | null {
+  const enabled = enabledLlmEndpoints(config);
+  if (enabled.length === 0) return null;
+  if (config.summaryEndpointId?.trim()) {
+    const chosen = enabled.find((e) => e.id === config.summaryEndpointId!.trim());
+    if (chosen) return chosen;
+  }
+  const flash = enabled.find((e) => /flash|lite|mini|turbo/i.test(e.model));
+  return flash || enabled[0];
+}
+
+export function extractMentionedMemberIds(
+  text: string,
+  members: GroupMemberContext[]
+): string[] {
+  const raw = String(text || "");
+  if (!raw.includes("@")) return [];
+  const matches: Array<{ index: number; id: string }> = [];
+  const lower = raw.toLowerCase();
+  for (const m of members) {
+    const aliases = [
+      m.vault.persona.displayName,
+      m.vault.persona.name,
+      m.personaId
+    ]
+      .map((s) => (s || "").trim())
+      .filter(Boolean);
+    let bestIdx = -1;
+    for (const alias of aliases) {
+      const needle = `@${alias.toLowerCase()}`;
+      const pos = lower.indexOf(needle);
+      if (pos >= 0 && (bestIdx < 0 || pos < bestIdx)) bestIdx = pos;
+    }
+    if (bestIdx >= 0) matches.push({ index: bestIdx, id: m.personaId });
+  }
+  matches.sort((a, b) => a.index - b.index);
+  return matches.map((m) => m.id);
+}
+
+function fallbackPickSpeakers(
+  members: GroupMemberContext[],
+  history: PwaGroupMessage[],
+  maxSpeakers: number,
+  continueOnly: boolean
+): string[] {
+  if (members.length === 0) return [];
+  const count = Math.max(1, Math.min(maxSpeakers, members.length));
+  const lastAssistant = [...history].reverse().find((m) => m.role === "assistant" && m.speakerPersonaId);
+  const lastId = lastAssistant?.speakerPersonaId || "";
+  const ordered = members.map((m) => m.personaId);
+  if (lastId && ordered.length > 1) {
+    const idx = ordered.indexOf(lastId);
+    if (idx >= 0) {
+      const rotated = [...ordered.slice(idx + 1), ...ordered.slice(0, idx)];
+      if (!continueOnly) rotated.push(lastId);
+      return rotated.slice(0, count);
+    }
+  }
+  return ordered.slice(0, count);
+}
+
+/**
+ * Lightweight Group Turn Director:
+ * - Explicit `@mentions` or `targetSpeakerId` bypass LLM scheduling cleanly.
+ * - Otherwise asks the summary/flash model to pick 1..maxSpeakersPerTurn best-fitting speakers.
+ */
+export async function pickGroupSpeakers(
+  config: PwaRuntimeConfig,
+  group: PwaGroupSession,
+  members: GroupMemberContext[],
+  history: PwaGroupMessage[],
+  options: {
+    userContent?: string;
+    continueOnly?: boolean;
+    targetSpeakerId?: string;
+    signal?: AbortSignal;
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<string[]> {
+  const validIds = new Set(members.map((m) => m.personaId));
+  if (options.targetSpeakerId && validIds.has(options.targetSpeakerId)) {
+    return [options.targetSpeakerId];
+  }
+  const maxSpeakers = Math.max(1, Math.min(3, group.maxSpeakersPerTurn || 2));
+
+  if (!options.continueOnly && options.userContent) {
+    const mentioned = extractMentionedMemberIds(options.userContent, members);
+    if (mentioned.length > 0) {
+      return mentioned.slice(0, Math.max(maxSpeakers, mentioned.length));
+    }
+  }
+
+  const lightEp = pickLightEndpoint(config);
+  if (!lightEp || members.length <= 1) {
+    return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+  }
+
+  const rosterLines = members.map((m) => {
+    const p = m.vault.persona;
+    const desc = (p.anchorSummary || p.description || p.systemPrompt || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 90);
+    return `- id="${p.id}" 名字="${p.displayName || p.name}"：${desc}`;
+  });
+
+  const recentLines = history.slice(-6).map((m) => {
+    const who = m.role === "user" ? "用户" : m.speakerName || m.speakerPersonaId || "成员";
+    return `${who}：${m.content.replace(/\s+/g, " ").trim().slice(0, 90)}`;
+  });
+  if (!options.continueOnly && options.userContent) {
+    recentLines.push(`用户：${options.userContent.replace(/\s+/g, " ").trim().slice(0, 120)}`);
+  }
+
+  const lastSpeakerId =
+    [...history].reverse().find((m) => m.role === "assistant" && m.speakerPersonaId)?.speakerPersonaId || "";
+
+  const directorSystem = [
+    "你是多人设群聊的发言导演，只负责决定接下来由哪 1 到 " + maxSpeakers + " 位成员按顺序发言。",
+    "规则：",
+    `1. 从成员列表中挑选最适合回应当前话题的 1~${maxSpeakers} 位，不要让全员机械轮流复读。`,
+    options.continueOnly
+      ? `2. 当前是「继续聊一轮」模式：优先选还没发言或能自然接茬拌嘴的成员，第一位尽量不要重复上一位（${lastSpeakerId || "无"}）。`
+      : "2. 结合成员性格与话题相关性决定谁最先开口、是否需要第二位自然接梗或吐槽。",
+    '3. 只输出严格 JSON：{"speakers":["personaId1","personaId2"]}，不要解释或代码块。'
+  ].join("\n");
+
+  const directorUser = [
+    `群名：${group.name}`,
+    group.scenePrompt ? `群场景：${group.scenePrompt}` : "",
+    "群成员：",
+    ...rosterLines,
+    "最近发言：",
+    ...(recentLines.length > 0 ? recentLines : ["（群聊刚开场）"])
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  const onAbort = () => controller.abort();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (lightEp.apiKey?.trim()) headers.authorization = `Bearer ${lightEp.apiKey.trim()}`;
+    const resp = await fetchImpl(buildCompletionsUrl(lightEp.baseUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: lightEp.model,
+        stream: false,
+        temperature: 0.35,
+        max_tokens: 120,
+        messages: [
+          { role: "system", content: directorSystem },
+          { role: "user", content: directorUser }
+        ]
+      }),
+      signal: controller.signal
+    });
+    if (!resp.ok) {
+      return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+    }
+    const payload = (await resp.json()) as unknown;
+    const rawText = extractMessageContent(payload).trim();
+    const first = rawText.indexOf("{");
+    const last = rawText.lastIndexOf("}");
+    if (first >= 0 && last > first) {
+      const parsed = JSON.parse(rawText.slice(first, last + 1)) as { speakers?: unknown };
+      if (Array.isArray(parsed.speakers)) {
+        const picked: string[] = [];
+        for (const id of parsed.speakers) {
+          if (typeof id === "string" && validIds.has(id) && !picked.includes(id)) {
+            picked.push(id);
+            if (picked.length >= maxSpeakers) break;
+          }
+        }
+        if (picked.length > 0) return picked;
+      }
+    }
+  } catch {
+    // Graceful deterministic fallback
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+  return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+}
+
+/**
+ * Strictly isolated per-speaker group system prompt:
+ * injects ONLY this speaker's own vault + ONLY the directional social links pointing to
+ * other members currently present in the group.
+ */
+export function buildGroupMemberSystemPrompt(
+  speaker: GroupMemberContext,
+  group: PwaGroupSession,
+  allMembers: GroupMemberContext[],
+  config: PwaRuntimeConfig
+): string {
+  const { persona } = speaker.vault;
+  const selfName = persona.displayName || persona.name;
+  const coreMemories = speaker.vault.memories.filter((m) => !m.archived && m.layer === "core");
+  const otherMembers = allMembers.filter((m) => m.personaId !== speaker.personaId);
+  const otherIds = new Set(otherMembers.map((m) => m.personaId));
+  const otherNameMap = new Map(
+    otherMembers.map((m) => [m.personaId, m.vault.persona.displayName || m.vault.persona.name])
+  );
+
+  const sections: string[] = [];
+  sections.push((persona.systemPrompt || "").trim());
+
+  if (coreMemories.length > 0) {
+    sections.push(
+      `## Core Memories\n${coreMemories.map((m) => `### ${m.title}\n${m.content.trim()}`).join("\n\n")}`
+    );
+  }
+
+  if (persona.relationship) {
+    const rel = persona.relationship;
+    sections.push(
+      [
+        "## 你与用户的羁绊",
+        `- 关系：${rel.relationshipLabel}（亲密度 ${rel.intimacy}/100）`,
+        rel.mood ? `- 当前心情：${rel.mood}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n")
+    );
+  }
+
+  // Only inject directional social links targeting members present in THIS group
+  const relevantLinks = (speaker.socialGraph?.links || []).filter((l) =>
+    otherIds.has(l.targetPersonaId)
+  );
+  if (relevantLinks.length > 0) {
+    const linkLines = relevantLinks.map((l) => {
+      const targetName = otherNameMap.get(l.targetPersonaId) || l.targetPersonaId;
+      const call = l.callsign ? `（你平时称呼对方「${l.callsign}」）` : "";
+      const note = l.attitude ? `：${l.attitude}` : "";
+      return `- 对 **${targetName}**${call} [${l.relationLabel} · 熟悉度 ${l.familiarity}/100]${note}`;
+    });
+    sections.push(`## 你对在场群成员的主观印象与关系\n${linkLines.join("\n")}`);
+  }
+
+  const expression = resolveExpressionConfig(config);
+  sections.push(buildExpressionStyleSection(expression));
+
+  const stickerList = extractStickerCatalog(speaker.vault.assets);
+  const stickerSec = buildStickerInstruction(stickerList, Math.min(expression.stickerProbability, 35));
+  if (stickerSec) sections.push(stickerSec);
+
+  const outfitSec = buildOutfitPromptSection(speaker.outfit, speaker.vault.assets);
+  if (outfitSec) sections.push(outfitSec);
+
+  const dailySec = buildDailyStatusPromptSection(speaker.dailyStatus);
+  if (dailySec) sections.push(dailySec);
+
+  if (
+    config.features.allowAutoMemoryCard !== false &&
+    persona.memoryPolicy?.autoMemoryEnabled !== false
+  ) {
+    sections.push(
+      `${buildAutoMemoryInstruction()}\nGroup rule: only save moments genuinely important to YOU personally (promises, deep feelings, key plans, new preferences), written strictly from ${selfName}'s own subjective perspective with tag "群聊"; omit for ordinary chatter.`
+    );
+  }
+
+  const rosterText = allMembers
+    .map((m) => {
+      const p = m.vault.persona;
+      const tag = m.personaId === speaker.personaId ? "（你自己）" : "";
+      return `${p.displayName || p.name}${tag}`;
+    })
+    .join("、");
+
+  sections.push(
+    [
+      `## 群聊房间规则（你正在群聊「${group.name}」中）`,
+      `- 在场成员：用户、${rosterText}`,
+      group.scenePrompt ? `- 当前群场景/氛围：${group.scenePrompt}` : "",
+      `- 你只能以「${selfName}」本人的口吻发一条自然流畅的群聊消息；绝不要代替用户或其他群成员发言，也不要在开头写「${selfName}：」或名字前缀。`,
+      `- 可以自然回应用户，也可以顺着刚才其他成员的话接梗、互动、轻吐槽或微吃醋；长度保持轻快自然的聊天感，不要写长篇大论。`
+    ]
+      .filter(Boolean)
+      .join("\n")
+  );
+
+  if (group.rollingSummary?.trim()) {
+    sections.push(`## 群聊前情摘要\n${group.rollingSummary.trim()}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+function buildGroupUpstreamMessages(
+  systemPrompt: string,
+  speakerId: string,
+  history: PwaGroupMessage[],
+  localTime?: string
+): Array<Record<string, unknown>> {
+  const recent = history.slice(-20);
+  const compactTime = formatCompactLocalTime(localTime);
+  const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
+
+  for (let i = 0; i < recent.length; i += 1) {
+    const m = recent[i];
+    const quotePrefix = m.quote?.excerpt
+      ? `[引用 ${m.quote.speakerName || "消息"}：${m.quote.excerpt}]\n`
+      : "";
+    if (m.role === "assistant" && m.speakerPersonaId === speakerId) {
+      messages.push({ role: "assistant", content: m.content });
+    } else if (m.role === "user") {
+      const timeTag = i === recent.length - 1 && compactTime ? `[${compactTime}] ` : "";
+      messages.push({
+        role: "user",
+        content: `${timeTag}${quotePrefix}[用户] ${m.content}`
+      });
+    } else {
+      const otherName = m.speakerName || m.speakerPersonaId || "群友";
+      messages.push({
+        role: "user",
+        content: `[群成员 ${otherName}] ${m.content}`
+      });
+    }
+  }
+
+  // Ensure the final turn prompts this speaker cleanly if the last message was her own
+  const lastMsg = messages[messages.length - 1];
+  if (!lastMsg || lastMsg.role === "assistant") {
+    messages.push({
+      role: "user",
+      content: `${compactTime ? `[${compactTime}] ` : ""}[群聊提示] 请你接着大家刚才的话题自然聊一句。`
+    });
+  }
+  return messages;
+}
+
+export interface CompletedGroupTurn {
+  newMessages: PwaGroupMessage[];
+  allMessages: PwaGroupMessage[];
+  endpoint: PwaLlmEndpoint;
+}
+
+export async function streamGroupChat(
+  config: PwaRuntimeConfig,
+  group: PwaGroupSession,
+  members: GroupMemberContext[],
+  body: GroupChatRequestBody,
+  options?: {
+    signal?: AbortSignal;
+    onAutoSaveMemory?: (personaId: string, proposal: MemoryProposal) => Promise<MemoryItem | null>;
+    onCompleted?: (turn: CompletedGroupTurn) => void | Promise<void>;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<Response> {
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const candidates = orderCandidateEndpoints(config, body.endpointId);
+  if (candidates.length === 0) {
+    return jsonError(503, "请先在桌面端配置可用的 LLM 端点", "LLM_NOT_CONFIGURED");
+  }
+  if (members.length === 0) {
+    return jsonError(400, "群聊中没有可用的人设成员", "NO_MEMBERS");
+  }
+
+  const continueOnly = body.continueOnly === true;
+  const userContent = typeof body.content === "string" ? body.content.trim().slice(0, 12_000) : "";
+  if (!continueOnly && !userContent && !body.targetSpeakerId) {
+    return jsonError(400, "消息不能为空", "EMPTY_MESSAGE");
+  }
+
+  const memberMap = new Map(members.map((m) => [m.personaId, m]));
+  const workingHistory: PwaGroupMessage[] = [...group.messages];
+  const createdMessages: PwaGroupMessage[] = [];
+
+  if (!continueOnly && userContent) {
+    const now = Date.now();
+    const userMsg: PwaGroupMessage = {
+      id: `gu-${createUlid(now).toLowerCase()}`,
+      role: "user",
+      content: userContent,
+      ts: now,
+      ...(body.quote?.excerpt
+        ? {
+            quote: {
+              ...(body.quote.id ? { id: String(body.quote.id).slice(0, 120) } : {}),
+              ...(body.quote.speakerName ? { speakerName: String(body.quote.speakerName).slice(0, 60) } : {}),
+              excerpt: String(body.quote.excerpt).trim().slice(0, 240)
+            }
+          }
+        : {})
+    };
+    workingHistory.push(userMsg);
+    createdMessages.push(userMsg);
+  }
+
+  const speakerIds = await pickGroupSpeakers(
+    config,
+    group,
+    members,
+    group.messages,
+    {
+      userContent,
+      continueOnly,
+      targetSpeakerId: body.targetSpeakerId,
+      signal: options?.signal
+    },
+    fetchImpl
+  );
+  if (speakerIds.length === 0) {
+    return jsonError(400, "无法调度群聊发言成员", "NO_SPEAKERS");
+  }
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let closed = false;
+      const send = (event: Record<string, unknown>) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        } catch {
+          closed = true;
+        }
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // ignore
+        }
+      };
+
+      let usedEndpoint = candidates[0];
+      try {
+        send({
+          type: "plan",
+          groupId: group.id,
+          userMessage: createdMessages[0] || null,
+          speakers: speakerIds.map((pid) => {
+            const p = memberMap.get(pid)?.vault.persona;
+            return { personaId: pid, displayName: p?.displayName || p?.name || pid };
+          })
+        });
+
+        for (let si = 0; si < speakerIds.length; si += 1) {
+          if (options?.signal?.aborted) break;
+          const pid = speakerIds[si];
+          const member = memberMap.get(pid);
+          if (!member) continue;
+          const displayName = member.vault.persona.displayName || member.vault.persona.name;
+          const msgId = `ga-${createUlid(Date.now() + si).toLowerCase()}`;
+
+          send({
+            type: "speaker_start",
+            personaId: pid,
+            displayName,
+            messageId: msgId,
+            index: si,
+            total: speakerIds.length
+          });
+
+          const systemPrompt = buildGroupMemberSystemPrompt(member, group, members, config);
+          const upstreamMessages = buildGroupUpstreamMessages(
+            systemPrompt,
+            pid,
+            workingHistory,
+            body.localTime
+          );
+          const stickerItems = extractStickerCatalog(member.vault.assets);
+          const stickerCatalog = new Map(stickerItems.map((s) => [s.id, s]));
+          const stickerAliasMap = new Map(stickerItems.map((s) => [s.code.toLowerCase(), s.id]));
+          const memoryFilter = new MemoryTagFilter();
+          const stickerFilter = new StickerTagFilter({
+            allowedIds: stickerCatalog.keys(),
+            aliasMap: stickerAliasMap
+          });
+          const matchedStickerIds: string[] = [];
+          const collectedProposals: MemoryProposal[] = [];
+
+          let speakerText = "";
+          let speakerDone = false;
+          let lastErr = "所有模型端点均不可用";
+
+          for (const ep of candidates) {
+            if (options?.signal?.aborted) break;
+            const epController = new AbortController();
+            const timeoutMs = Math.max(8000, config.llm.retryPolicy.requestTimeoutMs || 25000);
+            const timer = setTimeout(() => epController.abort(), timeoutMs);
+            const onAbort = () => epController.abort();
+            options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+            try {
+              const headers: Record<string, string> = {
+                "content-type": "application/json",
+                accept: "text/event-stream, application/json"
+              };
+              if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+              const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  model: ep.model,
+                  stream: true,
+                  messages: upstreamMessages
+                }),
+                signal: epController.signal
+              });
+              if (!resp.ok) {
+                lastErr = `HTTP ${resp.status}`;
+                continue;
+              }
+              usedEndpoint = ep;
+              const emitClean = (rawChunk: string) => {
+                const afterMem = memoryFilter.feed(rawChunk);
+                for (const p of memoryFilter.takeProposals()) {
+                  collectedProposals.push(p);
+                }
+                if (!afterMem) return;
+                const safe = stickerFilter.feed(afterMem);
+                for (const sid of stickerFilter.takeStickerIds()) {
+                  if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
+                }
+                if (safe) {
+                  speakerText += safe;
+                  send({ type: "delta", personaId: pid, messageId: msgId, delta: safe });
+                }
+              };
+
+              const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+              if (ctype.includes("text/event-stream") && resp.body) {
+                const reader = resp.body.getReader();
+                const decoder = new TextDecoder();
+                let buf = "";
+                let sawDone = false;
+                while (!sawDone) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  buf += decoder.decode(value, { stream: true });
+                  const lines = buf.split(/\r?\n/);
+                  buf = lines.pop() ?? "";
+                  for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed.startsWith("data:")) continue;
+                    const dataStr = trimmed.slice(5).trim();
+                    if (!dataStr || dataStr === "[DONE]") {
+                      if (dataStr === "[DONE]") sawDone = true;
+                      break;
+                    }
+                    try {
+                      const parsed = JSON.parse(dataStr) as unknown;
+                      const d = extractDelta(parsed);
+                      if (d.content) emitClean(d.content);
+                    } catch {
+                      // ignore malformed chunk
+                    }
+                  }
+                }
+              } else {
+                const data = (await resp.json()) as unknown;
+                const full = extractMessageContent(data);
+                if (full) emitClean(full);
+              }
+              const memTail = memoryFilter.flush();
+              for (const p of memoryFilter.takeProposals()) {
+                collectedProposals.push(p);
+              }
+              if (memTail) {
+                const safeFromTail = stickerFilter.feed(memTail);
+                if (safeFromTail) {
+                  speakerText += safeFromTail;
+                  send({ type: "delta", personaId: pid, messageId: msgId, delta: safeFromTail });
+                }
+              }
+              const tail = stickerFilter.flush();
+              for (const sid of stickerFilter.takeStickerIds()) {
+                if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
+              }
+              if (tail) {
+                speakerText += tail;
+                send({ type: "delta", personaId: pid, messageId: msgId, delta: tail });
+              }
+              speakerDone = true;
+              break;
+            } catch (err) {
+              lastErr = err instanceof Error ? err.message : String(err);
+              if (speakerText.length > 0) {
+                speakerDone = true;
+                break;
+              }
+            } finally {
+              clearTimeout(timer);
+              options?.signal?.removeEventListener("abort", onAbort);
+            }
+          }
+
+          if (!speakerDone && !speakerText) {
+            send({ type: "error", personaId: pid, error: `${displayName} 发言失败：${lastErr}` });
+            continue;
+          }
+
+          // Auto-record any important memories strictly into THIS speaker's isolated vault
+          const autoMemories: PwaGroupAutoMemoryRef[] = [];
+          if (
+            options?.onAutoSaveMemory &&
+            member.vault.persona.memoryPolicy?.autoMemoryEnabled !== false &&
+            collectedProposals.length > 0
+          ) {
+            for (const prop of collectedProposals.slice(0, 2)) {
+              try {
+                const savedMem = await options.onAutoSaveMemory(pid, prop);
+                if (savedMem) {
+                  const ref: PwaGroupAutoMemoryRef = {
+                    id: savedMem.id,
+                    title: savedMem.title,
+                    ...(savedMem.mood ? { mood: savedMem.mood } : {}),
+                    ...(savedMem.tags?.length ? { tags: savedMem.tags.slice(0, 5) } : {})
+                  };
+                  autoMemories.push(ref);
+                  send({
+                    type: "memory_auto_saved",
+                    personaId: pid,
+                    displayName,
+                    messageId: msgId,
+                    memory: ref
+                  });
+                }
+              } catch {
+                // Never disrupt group chat stream on best-effort memory archive
+              }
+            }
+          }
+
+          // Strip accidental self-prefix like "白洲月："
+          const cleanContent = speakerText
+            .replace(new RegExp(`^(?:\\[?${displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]?\\s*[：:])\\s*`), "")
+            .trim();
+          const stickers: PwaSessionStickerRef[] = matchedStickerIds
+            .map((sid) => stickerCatalog.get(sid))
+            .filter((s): s is NonNullable<typeof s> => Boolean(s))
+            .map((s) => ({
+              assetId: s.id,
+              sha256: s.sha256,
+              label: s.cue
+            }));
+
+          const assistantMsg: PwaGroupMessage = {
+            id: msgId,
+            role: "assistant",
+            speakerPersonaId: pid,
+            speakerName: displayName,
+            content: cleanContent || "（眨了眨眼）",
+            ts: Date.now(),
+            ...(stickers.length > 0 ? { stickers } : {}),
+            ...(autoMemories.length > 0 ? { autoMemories } : {})
+          };
+          workingHistory.push(assistantMsg);
+          createdMessages.push(assistantMsg);
+
+          send({
+            type: "speaker_done",
+            personaId: pid,
+            displayName,
+            messageId: msgId,
+            content: assistantMsg.content,
+            stickers,
+            autoMemories,
+            ts: assistantMsg.ts
+          });
+        }
+
+        if (createdMessages.length > 0 && options?.onCompleted) {
+          await options.onCompleted({
+            newMessages: createdMessages,
+            allMessages: workingHistory,
+            endpoint: usedEndpoint
+          });
+        }
+
+        send({
+          type: "done",
+          groupId: group.id,
+          newMessages: createdMessages,
+          endpointId: usedEndpoint.id,
+          endpointName: usedEndpoint.name,
+          model: usedEndpoint.model
+        });
+      } catch (err) {
+        send({
+          type: "error",
+          error: err instanceof Error ? err.message : String(err)
+        });
+      } finally {
+        close();
+      }
+    }
+  });
+
+  return new Response(stream, { status: 200, headers: SSE_HEADERS });
+}
+
+export async function generateGroupRollingSummary(
+  config: PwaRuntimeConfig,
+  group: PwaGroupSession,
+  chunk: PwaGroupMessage[],
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<string | null> {
+  const ep = pickLightEndpoint(config);
+  if (!ep || chunk.length === 0) return null;
+  const transcript = chunk
+    .map((m) => `${m.role === "user" ? "用户" : m.speakerName || m.speakerPersonaId || "成员"}：${m.content.slice(0, 180)}`)
+    .join("\n");
+  const prompt = [
+    group.rollingSummary ? `已有前情摘要：\n${group.rollingSummary}` : "",
+    `新增群聊片段（群名：${group.name}）：\n${transcript}`,
+    "请将以上群聊浓缩成 180 字以内的中文前情摘要，保留关键话题、大家各自的态度/约定和好玩互动。只输出纯文本摘要。"
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+    const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: ep.model,
+        stream: false,
+        temperature: 0.2,
+        max_tokens: 320,
+        messages: [
+          { role: "system", content: "你是简洁精准的群聊记录整理助手。" },
+          { role: "user", content: prompt }
+        ]
+      }),
+      signal: controller.signal
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as unknown;
+    const out = extractMessageContent(data).trim();
+    return out ? out.slice(0, 1200) : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function summarizeGroupToMemoryDraft(
+  config: PwaRuntimeConfig,
+  group: PwaGroupSession,
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<{ title: string; content: string; mood: string; tags: string[] }> {
+  const recent = group.messages.slice(-24);
+  const transcript = recent
+    .map((m) => `${m.role === "user" ? "用户" : m.speakerName || "成员"}：${m.content.slice(0, 220)}`)
+    .join("\n");
+  const fallback = {
+    title: `群聊回顾 · ${group.name}`,
+    content: transcript.slice(0, 800) || `在「${group.name}」里聊了一会儿。`,
+    mood: "热闹开心",
+    tags: ["群聊", group.name.slice(0, 16)]
+  };
+  const ep = pickLightEndpoint(config);
+  if (!ep || recent.length === 0) return fallback;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+    const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: ep.model,
+        stream: false,
+        temperature: 0.3,
+        max_tokens: 450,
+        messages: [
+          {
+            role: "system",
+            content:
+              '将群聊提炼成一条温馨手记草稿，只输出严格 JSON：{"title":"简洁标题","content":"120-260字回忆正文","mood":"2-4字心情","tags":["群聊","主题"]}'
+          },
+          { role: "user", content: `群名：${group.name}\n\n${transcript}` }
+        ]
+      }),
+      signal: controller.signal
+    });
+    if (!resp.ok) return fallback;
+    const raw = extractMessageContent(await resp.json()).trim();
+    const first = raw.indexOf("{");
+    const last = raw.lastIndexOf("}");
+    if (first < 0 || last <= first) return fallback;
+    const parsed = JSON.parse(raw.slice(first, last + 1)) as Record<string, unknown>;
+    return {
+      title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 80) : fallback.title,
+      content: typeof parsed.content === "string" && parsed.content.trim() ? parsed.content.trim().slice(0, 1500) : fallback.content,
+      mood: typeof parsed.mood === "string" && parsed.mood.trim() ? parsed.mood.trim().slice(0, 16) : fallback.mood,
+      tags: Array.isArray(parsed.tags)
+        ? parsed.tags.map((t) => (typeof t === "string" ? t.trim().slice(0, 20) : "")).filter(Boolean).slice(0, 6)
+        : fallback.tags
+    };
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface AutoSocialLinkUpdate {
+  fromPersonaId: string;
+  targetPersonaId: string;
+  relationLabel: string;
+  callsign?: string;
+  attitude?: string;
+  familiarity: number;
+}
+
+function mergeSocialLinkUpdates(
+  existingLinks: PersonaSocialLink[],
+  fromPersonaId: string,
+  updates: AutoSocialLinkUpdate[],
+  nowIso: string
+): PersonaSocialLink[] {
+  const map = new Map<string, PersonaSocialLink>();
+  for (const l of existingLinks) {
+    if (l.targetPersonaId && l.targetPersonaId !== fromPersonaId) {
+      map.set(l.targetPersonaId, l);
+    }
+  }
+  for (const u of updates) {
+    if (u.fromPersonaId !== fromPersonaId) continue;
+    if (!u.targetPersonaId || u.targetPersonaId === fromPersonaId) continue;
+    const prev = map.get(u.targetPersonaId);
+    map.set(u.targetPersonaId, {
+      targetPersonaId: u.targetPersonaId,
+      relationLabel: (u.relationLabel || prev?.relationLabel || "群聊伙伴").trim().slice(0, 40),
+      ...(u.callsign?.trim()
+        ? { callsign: u.callsign.trim().slice(0, 32) }
+        : prev?.callsign
+          ? { callsign: prev.callsign }
+          : {}),
+      attitude: (u.attitude?.trim() || prev?.attitude || "").slice(0, 280),
+      familiarity: Math.max(0, Math.min(100, Math.round(Number(u.familiarity ?? prev?.familiarity ?? 55)))),
+      updatedAt: nowIso
+    });
+  }
+  return Array.from(map.values());
+}
+
+function parseAutoSocialUpdates(
+  rawText: string,
+  validMemberIds: Set<string>
+): AutoSocialLinkUpdate[] {
+  const first = rawText.indexOf("{");
+  const last = rawText.lastIndexOf("}");
+  if (first < 0 || last <= first) return [];
+  try {
+    const parsed = JSON.parse(rawText.slice(first, last + 1)) as { updates?: unknown };
+    if (!Array.isArray(parsed.updates)) return [];
+    const out: AutoSocialLinkUpdate[] = [];
+    for (const item of parsed.updates) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const fromId = typeof rec.fromPersonaId === "string" ? rec.fromPersonaId.trim() : "";
+      const toId = typeof rec.targetPersonaId === "string" ? rec.targetPersonaId.trim() : "";
+      if (!fromId || !toId || fromId === toId) continue;
+      if (!validMemberIds.has(fromId) || !validMemberIds.has(toId)) continue;
+      const relationLabel =
+        typeof rec.relationLabel === "string" && rec.relationLabel.trim()
+          ? rec.relationLabel.trim().slice(0, 40)
+          : "群聊伙伴";
+      const famNum = Number(rec.familiarity);
+      const familiarity = Number.isFinite(famNum) ? Math.max(0, Math.min(100, Math.round(famNum))) : 55;
+      out.push({
+        fromPersonaId: fromId,
+        targetPersonaId: toId,
+        relationLabel,
+        ...(typeof rec.callsign === "string" && rec.callsign.trim()
+          ? { callsign: rec.callsign.trim().slice(0, 32) }
+          : {}),
+        ...(typeof rec.attitude === "string" && rec.attitude.trim()
+          ? { attitude: rec.attitude.trim().slice(0, 280) }
+          : {}),
+        familiarity
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Automatically summarizes and evolves each participating member's subjective directed
+ * relationships toward other present members based on recent group chat dialogue.
+ * Strictly isolated: links to non-present personas are never touched or read across members.
+ */
+export async function evolveGroupSocialGraphs(
+  config: PwaRuntimeConfig,
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  group: PwaGroupSession,
+  members: Array<{ personaId: string; displayName: string; socialGraph: PersonaSocialGraph }>,
+  options?: {
+    deviceId?: string;
+    focusPersonaId?: string;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<{ updatedPersonas: string[]; updates: AutoSocialLinkUpdate[] }> {
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const deviceId = options?.deviceId || "mobile-pwa";
+  if (members.length < 2 || group.messages.length < 2) {
+    return { updatedPersonas: [], updates: [] };
+  }
+  const ep = pickLightEndpoint(config);
+  const validIds = new Set(members.map((m) => m.personaId));
+  const recent = group.messages.slice(-16);
+  const transcript = recent
+    .map((m) => {
+      const who =
+        m.role === "user"
+          ? "用户"
+          : `${m.speakerName || m.speakerPersonaId || "成员"}(${m.speakerPersonaId || ""})`;
+      return `${who}：${m.content.replace(/\s+/g, " ").trim().slice(0, 180)}`;
+    })
+    .join("\n");
+
+  const memberIntro = members
+    .map((m) => {
+      const curLinks = (m.socialGraph.links || [])
+        .filter((l) => validIds.has(l.targetPersonaId))
+        .map(
+          (l) =>
+            `${l.targetPersonaId}(${l.relationLabel},称呼:${l.callsign || "无"},熟悉:${l.familiarity},${l.attitude || ""})`
+        )
+        .join("；");
+      return `- id="${m.personaId}" 名字="${m.displayName}" 已有印象：${curLinks || "暂无"}`;
+    })
+    .join("\n");
+
+  const focusRule = options?.focusPersonaId
+    ? `重点更新 fromPersonaId="${options.focusPersonaId}" 对其他成员的主观关系。`
+    : "为在场互动过的成员更新彼此之间的有向主观关系（A 对 B 与 B 对 A 可以有不同称呼与态度）。";
+
+  let updates: AutoSocialLinkUpdate[] = [];
+  if (ep) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14_000);
+    try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+      const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: ep.model,
+          stream: false,
+          temperature: 0.3,
+          max_tokens: 700,
+          messages: [
+            {
+              role: "system",
+              content: [
+                "你是多人设群聊的「关系网自动总结器」。根据群聊记录，为每位人设总结她对其他群成员的客观/主观有向关系。",
+                focusRule,
+                '只输出严格 JSON：{"updates":[{"fromPersonaId":"...","targetPersonaId":"...","relationLabel":"2-6字关系标签如欢喜冤家/前后辈/挚友","callsign":"平时在群里对对方的称呼，没有可留空","familiarity":68,"attitude":"一句话总结她对对方的主观印象、互动化学反应与态度"}]}',
+                "要求：fromPersonaId 和 targetPersonaId 必须来自成员列表且互不相同；familiarity 随互动自然温和变化（0-100）；不要输出多余解释。"
+              ].join("\n")
+            },
+            {
+              role: "user",
+              content: `群名：${group.name}\n${group.scenePrompt ? `群场景：${group.scenePrompt}\n` : ""}\n成员与当前关系：\n${memberIntro}\n\n最近群聊记录：\n${transcript}`
+            }
+          ]
+        }),
+        signal: controller.signal
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as unknown;
+        updates = parseAutoSocialUpdates(extractMessageContent(data), validIds);
+      }
+    } catch {
+      // Fall through to heuristic fallback when focusPersonaId requested
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Deterministic fallback when explicitly requested (manual click) and LLM unavailable
+  if (updates.length === 0 && options?.focusPersonaId && validIds.has(options.focusPersonaId)) {
+    for (const other of members) {
+      if (other.personaId === options.focusPersonaId) continue;
+      const existing = members
+        .find((m) => m.personaId === options.focusPersonaId)
+        ?.socialGraph.links.find((l) => l.targetPersonaId === other.personaId);
+      updates.push({
+        fromPersonaId: options.focusPersonaId,
+        targetPersonaId: other.personaId,
+        relationLabel: existing?.relationLabel || "群聊伙伴",
+        ...(existing?.callsign ? { callsign: existing.callsign } : {}),
+        attitude: existing?.attitude || `在群聊「${group.name}」里有过轻松互动`,
+        familiarity: Math.min(100, (existing?.familiarity ?? 48) + 4)
+      });
+    }
+  }
+
+  if (updates.length === 0) {
+    return { updatedPersonas: [], updates: [] };
+  }
+
+  const nowIso = new Date().toISOString();
+  const byFrom = new Map<string, AutoSocialLinkUpdate[]>();
+  for (const u of updates) {
+    if (options?.focusPersonaId && u.fromPersonaId !== options.focusPersonaId) continue;
+    const list = byFrom.get(u.fromPersonaId) || [];
+    list.push(u);
+    byFrom.set(u.fromPersonaId, list);
+  }
+
+  const updatedPersonas: string[] = [];
+  for (const [fromId, list] of byFrom.entries()) {
+    const member = members.find((m) => m.personaId === fromId);
+    if (!member) continue;
+    const merged = mergeSocialLinkUpdates(member.socialGraph.links || [], fromId, list, nowIso);
+    await saveSocialGraph(bucket, rawPrefix, {
+      personaId: fromId,
+      deviceId,
+      links: merged
+    });
+    updatedPersonas.push(fromId);
+  }
+  return { updatedPersonas, updates };
+}
+
+/**
+ * On-demand AI summarization of one persona's directed relationships across ALL groups
+ * she participates in.
+ */
+export async function summarizeSocialLinksForPersona(
+  config: PwaRuntimeConfig,
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  deviceId: string,
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<{
+  socialGraph: PersonaSocialGraph;
+  relationship: HydratedVault["persona"]["relationship"] | null;
+  updatedCount: number;
+  analyzedGroups: number;
+}> {
+  const [groupIndex, allPersonas, personaCard] = await Promise.all([
+    listGroups(bucket, rawPrefix),
+    listPersonas(bucket, rawPrefix),
+    loadPersonaCard(bucket, rawPrefix, personaId)
+  ]);
+  const nameMap = new Map(allPersonas.map((p) => [p.id, p.displayName || p.name]));
+  const matchingGroups = groupIndex.groups
+    .filter((g) => g.memberPersonaIds.includes(personaId) && g.messageCount >= 2)
+    .slice(0, 4);
+
+  let updatedCount = 0;
+  let analyzedGroups = 0;
+  for (const gMeta of matchingGroups) {
+    const session = await loadGroupSession(bucket, rawPrefix, gMeta.id);
+    if (!session || session.messages.length < 2) continue;
+    analyzedGroups += 1;
+    const members = await Promise.all(
+      session.memberPersonaIds.map(async (pid) => ({
+        personaId: pid,
+        displayName: nameMap.get(pid) || pid,
+        socialGraph: await readSocialGraph(bucket, rawPrefix, pid)
+      }))
+    );
+    const res = await evolveGroupSocialGraphs(config, bucket, rawPrefix, session, members, {
+      deviceId,
+      focusPersonaId: personaId,
+      fetchImpl
+    });
+    updatedCount += res.updates.filter((u) => u.fromPersonaId === personaId).length;
+  }
+
+  const socialGraph = await readSocialGraph(bucket, rawPrefix, personaId);
+  return {
+    socialGraph,
+    relationship: personaCard?.relationship ?? null,
+    updatedCount,
+    analyzedGroups
+  };
+}

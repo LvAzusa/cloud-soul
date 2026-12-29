@@ -13,11 +13,14 @@ import {
   resolveDailySlotKey,
   type AssetRecord,
   type HydratedVault,
+  type MemoryItem,
   type PersonaDailyStatus,
   type PersonaGalleryConfig,
   type PersonaOutfit,
+  type PersonaSocialGraph,
   type PwaChatSession
 } from "./vault.ts";
+import type { RecentGroupDigest } from "./groups.ts";
 
 export interface IncomingChatImage {
   dataUrl?: string;
@@ -1243,7 +1246,7 @@ function timeoutReason(policy: PwaRetryPolicy): string {
   return `请求超时（${policy.requestTimeoutMs}ms）`;
 }
 
-function buildCompletionsUrl(baseUrl: string): string {
+export function buildCompletionsUrl(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (clean.endsWith("/chat/completions")) return clean;
   return `${clean}/chat/completions`;
@@ -1330,11 +1333,12 @@ interface AttemptContext {
   runSignal: AbortSignal;
   stream: boolean;
   stickerCatalog?: Map<string, StickerCatalogItem>;
+  onAutoSaveMemory?: (proposal: MemoryProposal) => Promise<MemoryItem | null>;
   /** Optional extra fields attached to the terminal `done` SSE event (e.g. rollingSummaryScheduled). */
   buildDoneExtras?: (finalText: string, endpoint: PwaLlmEndpoint) => Record<string, unknown> | undefined;
 }
 
-function extractDelta(parsed: unknown): { content: string; reasoning: string } {
+export function extractDelta(parsed: unknown): { content: string; reasoning: string } {
   if (!isRecord(parsed)) return { content: "", reasoning: "" };
   const choices = parsed.choices;
   if (!Array.isArray(choices) || choices.length === 0) return { content: "", reasoning: "" };
@@ -1351,7 +1355,7 @@ function extractDelta(parsed: unknown): { content: string; reasoning: string } {
   return { content, reasoning };
 }
 
-function extractMessageContent(parsed: unknown): string {
+export function extractMessageContent(parsed: unknown): string {
   if (!isRecord(parsed)) return "";
   const choices = parsed.choices;
   if (!Array.isArray(choices) || choices.length === 0) return "";
@@ -1457,9 +1461,14 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
         });
       }
     };
+    const collectedProposals: MemoryProposal[] = [];
     const emitProposals = () => {
       for (const proposal of filter.takeProposals()) {
-        send({ type: "memory_proposal", proposal });
+        if (ctx.onAutoSaveMemory) {
+          collectedProposals.push(proposal);
+        } else {
+          send({ type: "memory_proposal", proposal });
+        }
       }
     };
     const feedAssistantChunk = (chunk: string) => {
@@ -1546,6 +1555,29 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
 
       flushAssistantFilters();
       ensureConnected();
+      if (ctx.onAutoSaveMemory && collectedProposals.length > 0) {
+        for (const proposal of collectedProposals) {
+          try {
+            const saved = await ctx.onAutoSaveMemory(proposal);
+            if (saved) {
+              send({
+                type: "memory_auto_saved",
+                memory: {
+                  id: saved.id,
+                  title: saved.title,
+                  mood: saved.mood || "",
+                  tags: saved.tags || [],
+                  importance: saved.importance
+                }
+              });
+            } else {
+              send({ type: "memory_proposal", proposal });
+            }
+          } catch {
+            send({ type: "memory_proposal", proposal });
+          }
+        }
+      }
       const doneExtras = ctx.buildDoneExtras ? ctx.buildDoneExtras(collectedText, endpoint) : undefined;
       send({
         type: "done",
@@ -1595,6 +1627,30 @@ export interface CompletedChatTurn {
   rollingSummaryPlan: RollingSummaryPlan;
 }
 
+export function buildRecentGroupDigestsSection(digests?: RecentGroupDigest[]): string {
+  if (!Array.isArray(digests) || digests.length === 0) return "";
+  const lines = digests.map((d) => `- 【群聊·${d.groupName}】${d.summaryText}`);
+  return [
+    "## 近期共同群聊记忆（你也在群里）",
+    "以下为你近期与用户共同参与的群聊动态摘要；在私聊中若用户提起或话题自然衔接，你默认记得这些事，但切忌生硬背诵：",
+    ...lines
+  ].join("\n");
+}
+
+export function buildSocialLinksHintSection(
+  graph?: PersonaSocialGraph | null,
+  personaNameMap?: Map<string, string>
+): string {
+  if (!graph || !Array.isArray(graph.links) || graph.links.length === 0) return "";
+  const lines = graph.links.slice(0, 8).map((link) => {
+    const targetName = personaNameMap?.get(link.targetPersonaId) || link.targetPersonaId;
+    const call = link.callsign ? `（称呼「${link.callsign}」）` : "";
+    const note = link.attitude ? `：${link.attitude}` : "";
+    return `- ${targetName}${call} [${link.relationLabel} · 熟悉度 ${link.familiarity}]${note}`;
+  });
+  return `## 你的人际关系网（你的主观视角）\n${lines.join("\n")}`;
+}
+
 export async function streamCompatibleChat(
   config: PwaRuntimeConfig,
   vault: HydratedVault,
@@ -1604,6 +1660,10 @@ export async function streamCompatibleChat(
     session?: PwaChatSession | null;
     outfit?: PersonaOutfit | null;
     dailyStatus?: PersonaDailyStatus | null;
+    recentGroupDigests?: RecentGroupDigest[];
+    socialGraph?: PersonaSocialGraph | null;
+    personaNameMap?: Map<string, string>;
+    onAutoSaveMemory?: (proposal: MemoryProposal) => Promise<MemoryItem | null>;
     onCompleted?: (turn: CompletedChatTurn) => void | Promise<void>;
   }
 ): Promise<Response> {
@@ -1648,19 +1708,26 @@ export async function streamCompatibleChat(
   const stickerCatalog = new Map(stickerList.map((item) => [item.id, item]));
   const outfitSection = buildOutfitPromptSection(options?.outfit, vault.assets);
   const dailyStatusSection = buildDailyStatusPromptSection(options?.dailyStatus);
+  const socialLinksSection = buildSocialLinksHintSection(options?.socialGraph, options?.personaNameMap);
+  const recentGroupsSection = buildRecentGroupDigestsSection(options?.recentGroupDigests);
   const stickerSection = buildStickerInstruction(stickerList, expression.stickerProbability);
 
-  const autoMemory = config.features.allowAutoMemoryCard === true && body.autoMemoryEnabled !== false;
+  const autoMemory =
+    config.features.allowAutoMemoryCard !== false &&
+    body.autoMemoryEnabled !== false &&
+    vault.persona.memoryPolicy?.autoMemoryEnabled !== false;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
   // Static-first ordering maximizes automatic prefix prompt caching across turns.
   const systemPrompt = [
     buildPersonaSystemPrompt(vault),
+    socialLinksSection,
     expressionSection,
     stickerSection,
     autoMemory ? buildAutoMemoryInstruction() : "",
     outfitSection,
     dailyStatusSection,
+    recentGroupsSection,
     contextWindow.activeRollingSummary
       ? `## 本次会话前情摘要\n${contextWindow.activeRollingSummary}`
       : "",
@@ -1725,6 +1792,7 @@ export async function streamCompatibleChat(
               runSignal: runAbort.signal,
               stream: true,
               stickerCatalog,
+              onAutoSaveMemory: autoMemory ? options?.onAutoSaveMemory : undefined,
               buildDoneExtras: (finalText) => {
                 if (!options?.onCompleted || !finalText.trim()) return undefined;
                 const assistantMsg: SanitizedMessage = {

@@ -28,12 +28,37 @@ import {
   listEndpointSummaries,
   loadRuntimeConfig,
   resolveExpressionConfig,
+  resolvePersonaTtsConfig,
   resolveWebPushConfig,
   summarizeVoiceCapabilities,
   type PwaApprovalAction,
   type RuntimeConfigEnv,
   type PwaApprovalRequest
 } from "./config.ts";
+import {
+  appendGroupMessages,
+  applyGroupRollingSummary,
+  clearGroupAvatar,
+  createGroup,
+  deleteGroup,
+  listGroups,
+  loadGroupSession,
+  loadRecentGroupDigestsForPersona,
+  loadSocialHubOverview,
+  markGroupSocialAnalyzed,
+  readGroupAvatar,
+  saveGroupAvatar,
+  updateGroup
+} from "./groups.ts";
+import {
+  evolveGroupSocialGraphs,
+  generateGroupRollingSummary,
+  streamGroupChat,
+  summarizeGroupToMemoryDraft,
+  summarizeSocialLinksForPersona,
+  type GroupChatRequestBody,
+  type GroupMemberContext
+} from "./group-chat.ts";
 import {
   PushError,
   broadcastWebPush,
@@ -70,6 +95,7 @@ import {
   listApprovals,
   listPersonas,
   listSessions,
+  loadPersonaCard,
   loadPersonaVault,
   loadSession,
   parseTagsInput,
@@ -77,6 +103,7 @@ import {
   readGalleryConfig,
   readHandoff,
   readOutfit,
+  readSocialGraph,
   resolveDailySlotKey,
   safeRasterImageMime,
   saveDailyStatus,
@@ -85,6 +112,7 @@ import {
   saveMemory,
   saveOutfit,
   saveSession,
+  saveSocialGraph,
   sniffRasterImageMime,
   updateAsset,
   updateHandoffStatus,
@@ -383,9 +411,14 @@ async function handleRequest(
             body.localHour <= 23
               ? Math.floor(body.localHour)
               : undefined;
+          const ttsPersonaId =
+            typeof body.personaId === "string" && isValidId(body.personaId.trim())
+              ? body.personaId.trim()
+              : undefined;
           const resolved = await loadRuntimeConfig(env);
+          const effectiveTts = resolvePersonaTtsConfig(resolved.config.tts, ttsPersonaId);
           const result = await synthesizeSpeechWithFailover(
-            resolved.config.tts,
+            effectiveTts,
             rawText,
             globalThis.fetch,
             { runtimeConfig: resolved.config, localHour }
@@ -507,12 +540,14 @@ async function handleRequest(
             return json({ ok: false, error: `Persona "${targetId}" not found in R2` }, 404);
           }
 
-          const [handoff, outfit, dailyStatus, galleryConfig, allApprovals, resolved] =
+          const [handoff, outfit, dailyStatus, galleryConfig, socialGraph, recentGroupDigests, allApprovals, resolved] =
             await Promise.all([
               readHandoff(bucket, prefix, targetId),
               readOutfit(bucket, prefix, targetId),
               readDailyStatus(bucket, prefix, targetId),
               readGalleryConfig(bucket, prefix, targetId),
+              readSocialGraph(bucket, prefix, targetId),
+              loadRecentGroupDigestsForPersona(bucket, prefix, targetId),
               listApprovals(bucket, prefix),
               loadRuntimeConfig(env)
             ]);
@@ -533,6 +568,8 @@ async function handleRequest(
               outfit,
               dailyStatus,
               galleryConfig,
+              socialGraph,
+              recentGroupDigests,
               approvals,
               endpoints: listEndpointSummaries(config),
               summaryEndpointId: config.summaryEndpointId ?? null,
@@ -542,6 +579,352 @@ async function handleRequest(
               configSource: resolved.source
             }
           });
+        }
+
+        // GET /api/social-hub?tzOffset=480 — unified Friends & Groups overview for Proposal A
+        if (pathname === "/api/social-hub" && request.method === "GET") {
+          const tzOffset = clampTimezoneOffsetMinutes(url.searchParams.get("tzOffset"), 480);
+          const hub = await loadSocialHubOverview(bucket, prefix, tzOffset);
+          return json({ ok: true, ...hub });
+        }
+
+        // GET / PUT /api/social-links — per-persona directed relationship graph + user bond
+        if (pathname === "/api/social-links") {
+          if (request.method === "GET") {
+            const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
+            if ("response" in persona) return persona.response;
+            const [socialGraph, personaCard] = await Promise.all([
+              readSocialGraph(bucket, prefix, persona.id),
+              loadPersonaCard(bucket, prefix, persona.id)
+            ]);
+            return json({
+              ok: true,
+              socialGraph,
+              relationship: personaCard?.relationship ?? null
+            });
+          }
+          if (request.method === "PUT") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            const persona = await resolvePersonaId(
+              bucket,
+              prefix,
+              body.personaId ?? url.searchParams.get("personaId")
+            );
+            if ("response" in persona) return persona.response;
+            try {
+              const socialGraph = await saveSocialGraph(bucket, prefix, {
+                personaId: persona.id,
+                deviceId,
+                links: body.links
+              });
+              return json({ ok: true, socialGraph });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+        }
+
+        // POST /api/social-links/auto-summarize — AI summarizes persona's peer relationships from group chats
+        if (pathname === "/api/social-links/auto-summarize" && request.method === "POST") {
+          const body = (await parseJsonObject(request)) ?? {};
+          const persona = await resolvePersonaId(
+            bucket,
+            prefix,
+            body.personaId ?? url.searchParams.get("personaId")
+          );
+          if ("response" in persona) return persona.response;
+          try {
+            const resolved = await loadRuntimeConfig(env);
+            const result = await summarizeSocialLinksForPersona(
+              resolved.config,
+              bucket,
+              prefix,
+              persona.id,
+              deviceId
+            );
+            return json({ ok: true, ...result });
+          } catch (err) {
+            return errorResponse(err);
+          }
+        }
+
+        // GET /api/groups/avatars/:sha256 — custom group avatar image
+        const groupAvatarReadMatch = pathname.match(/^\/api\/groups\/avatars\/([a-f0-9]{64})$/i);
+        if (groupAvatarReadMatch && request.method === "GET") {
+          const sha256 = groupAvatarReadMatch[1].toLowerCase();
+          const obj = await readGroupAvatar(bucket, prefix, sha256);
+          if (!obj) return json({ ok: false, error: "Group avatar not found" }, 404);
+          return new Response(obj.body, {
+            status: 200,
+            headers: safeGroupAvatarHeaders(obj.httpMetadata?.contentType || "image/jpeg")
+          });
+        }
+
+        // POST / DELETE /api/groups/:id/avatar — upload or clear custom group avatar
+        const groupAvatarWriteMatch = pathname.match(/^\/api\/groups\/([^/]+)\/avatar$/);
+        if (groupAvatarWriteMatch) {
+          const groupId = decodePathSegment(groupAvatarWriteMatch[1]);
+          if (groupId === null || !isValidId(groupId)) {
+            return json({ ok: false, error: "无效的群聊 ID" }, 400);
+          }
+          if (request.method === "DELETE") {
+            try {
+              const group = await clearGroupAvatar(bucket, prefix, groupId);
+              return json({ ok: true, group });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+          if (request.method === "POST") {
+            const ct = (request.headers.get("content-type") || "").toLowerCase();
+            if (!ct.includes("multipart/form-data")) {
+              return json({ ok: false, error: "请使用 multipart/form-data 上传群头像" }, 400);
+            }
+            if (contentLengthExceeds(request, 6 * 1024 * 1024)) {
+              return payloadTooLarge();
+            }
+            let form: FormData;
+            try {
+              form = await request.formData();
+            } catch {
+              return json({ ok: false, error: "无法解析上传表单" }, 400);
+            }
+            const fileValue = form.get("file");
+            if (
+              !fileValue ||
+              typeof fileValue !== "object" ||
+              typeof (fileValue as Blob).arrayBuffer !== "function"
+            ) {
+              return json({ ok: false, error: "缺少头像图片文件字段 file" }, 400);
+            }
+            const fileBlob = fileValue as File;
+            if (fileBlob.size === 0 || fileBlob.size > 4 * 1024 * 1024) {
+              return json({ ok: false, error: "群头像图片大小需在 4MB 以内" }, 400);
+            }
+            const bytes = new Uint8Array(await fileBlob.arrayBuffer());
+            const mimeType = sniffRasterImageMime(bytes);
+            if (!mimeType) {
+              return json({ ok: false, error: "仅支持 JPEG / PNG / WebP / GIF 图片" }, 400);
+            }
+            try {
+              const group = await saveGroupAvatar(bucket, prefix, groupId, bytes, mimeType);
+              return json({ ok: true, group });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+        }
+
+        // GET / POST /api/groups — list & create multi-persona group chats
+        if (pathname === "/api/groups") {
+          if (request.method === "GET") {
+            const index = await listGroups(bucket, prefix);
+            return json({ ok: true, updatedAt: index.updatedAt, groups: index.groups });
+          }
+          if (request.method === "POST") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            try {
+              const group = await createGroup(bucket, prefix, {
+                name: stringField(body, "name"),
+                description: stringField(body, "description"),
+                scenePrompt: stringField(body, "scenePrompt"),
+                memberPersonaIds: body.memberPersonaIds,
+                maxSpeakersPerTurn:
+                  typeof body.maxSpeakersPerTurn === "number" ? body.maxSpeakersPerTurn : undefined,
+                syncToDm: typeof body.syncToDm === "boolean" ? body.syncToDm : true,
+                pinned: body.pinned === true
+              });
+              return json({ ok: true, group }, 201);
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+        }
+
+        // POST /api/groups/:id/chat — multi-persona group chat SSE stream
+        const groupChatMatch = pathname.match(/^\/api\/groups\/([^/]+)\/chat$/);
+        if (groupChatMatch && request.method === "POST") {
+          const groupId = decodePathSegment(groupChatMatch[1]);
+          if (groupId === null || !isValidId(groupId)) {
+            return json({ ok: false, error: "无效的群聊 ID" }, 400);
+          }
+          const body = await parseJsonObject(request);
+          if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+          const [group, resolved] = await Promise.all([
+            loadGroupSession(bucket, prefix, groupId),
+            loadRuntimeConfig(env)
+          ]);
+          if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
+
+          const memberContextsRaw = await Promise.all(
+            group.memberPersonaIds.map(async (pid): Promise<GroupMemberContext | null> => {
+              const [mv, socialGraph, outfit, dailyStatus] = await Promise.all([
+                loadPersonaVault(bucket, prefix, pid),
+                readSocialGraph(bucket, prefix, pid),
+                readOutfit(bucket, prefix, pid),
+                readDailyStatus(bucket, prefix, pid)
+              ]);
+              if (!mv) return null;
+              const validDaily =
+                dailyStatus &&
+                dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
+                  ? dailyStatus
+                  : null;
+              return {
+                personaId: pid,
+                vault: mv,
+                socialGraph,
+                outfit,
+                dailyStatus: validDaily
+              };
+            })
+          );
+          const members = memberContextsRaw.filter((x): x is GroupMemberContext => x !== null);
+          const groupChatBody = body as GroupChatRequestBody;
+          return streamGroupChat(resolved.config, group, members, groupChatBody, {
+            signal: request.signal,
+            onAutoSaveMemory: async (speakerPid, proposal) => {
+              const extraTags = Array.from(new Set(["群聊", group.name.slice(0, 18), ...(proposal.tags || [])])).slice(
+                0,
+                8
+              );
+              const res = await saveMemory(bucket, prefix, {
+                personaId: speakerPid,
+                deviceId,
+                layer: "journal",
+                source: "auto",
+                title: formatAutoMemoryTitle(proposal.title, groupChatBody.localTime),
+                content: proposal.content,
+                mood: proposal.mood,
+                tags: extraTags,
+                importance: proposal.importance
+              });
+              return res.memory;
+            },
+            onCompleted: async (turn) => {
+              const saved = await appendGroupMessages(bucket, prefix, group.id, turn.newMessages);
+              const summarizedSoFar = saved.summarizedCount || 0;
+              const unsummarized = saved.messages.length - summarizedSoFar;
+              if (unsummarized > 20) {
+                const chunk = saved.messages.slice(summarizedSoFar, summarizedSoFar + 10);
+                const task = (async () => {
+                  const summary = await generateGroupRollingSummary(resolved.config, saved, chunk);
+                  if (summary) {
+                    const lastChunk = chunk[chunk.length - 1];
+                    await applyGroupRollingSummary(bucket, prefix, {
+                      groupId: saved.id,
+                      rollingSummary: summary,
+                      summarizedCount: summarizedSoFar + chunk.length,
+                      summarizedUpToMessageId: lastChunk?.id
+                    });
+                  }
+                })();
+                if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+                else void task;
+              }
+
+              // Automatically summarize & evolve participating members' directed social graphs
+              const lastAnalyzed = saved.lastSocialAnalyzedCount || 0;
+              const deltaMsgs = saved.messages.length - lastAnalyzed;
+              const hasMissingLink = members.some((m) =>
+                members.some(
+                  (other) =>
+                    other.personaId !== m.personaId &&
+                    !(m.socialGraph.links || []).some((l) => l.targetPersonaId === other.personaId)
+                )
+              );
+              if (
+                members.length >= 2 &&
+                saved.messages.length >= 2 &&
+                (deltaMsgs >= 4 || (hasMissingLink && deltaMsgs >= 2))
+              ) {
+                const socialTask = (async () => {
+                  try {
+                    const evo = await evolveGroupSocialGraphs(
+                      resolved.config,
+                      bucket,
+                      prefix,
+                      saved,
+                      members.map((m) => ({
+                        personaId: m.personaId,
+                        displayName: m.vault.persona.displayName || m.vault.persona.name,
+                        socialGraph: m.socialGraph
+                      })),
+                      { deviceId }
+                    );
+                    if (evo.updatedPersonas.length > 0) {
+                      await markGroupSocialAnalyzed(bucket, prefix, saved.id, saved.messages.length);
+                    }
+                  } catch (err) {
+                    console.error("group social graph auto-evolution failed", err);
+                  }
+                })();
+                if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(socialTask);
+                else void socialTask;
+              }
+            }
+          });
+        }
+
+        // POST /api/groups/:id/summarize-memory — distill group conversation into a shared memory draft
+        const groupSummarizeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/summarize-memory$/);
+        if (groupSummarizeMatch && request.method === "POST") {
+          const groupId = decodePathSegment(groupSummarizeMatch[1]);
+          if (groupId === null || !isValidId(groupId)) {
+            return json({ ok: false, error: "无效的群聊 ID" }, 400);
+          }
+          const [group, resolved] = await Promise.all([
+            loadGroupSession(bucket, prefix, groupId),
+            loadRuntimeConfig(env)
+          ]);
+          if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
+          const draft = await summarizeGroupToMemoryDraft(resolved.config, group);
+          return json({ ok: true, draft });
+        }
+
+        // GET / PUT / DELETE /api/groups/:id
+        const groupItemMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
+        if (groupItemMatch) {
+          const groupId = decodePathSegment(groupItemMatch[1]);
+          if (groupId === null || !isValidId(groupId)) {
+            return json({ ok: false, error: "无效的群聊 ID" }, 400);
+          }
+          if (request.method === "GET") {
+            const group = await loadGroupSession(bucket, prefix, groupId);
+            if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
+            return json({ ok: true, group });
+          }
+          if (request.method === "PUT") {
+            const body = await parseJsonObject(request);
+            if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
+            try {
+              const group = await updateGroup(bucket, prefix, groupId, {
+                name: stringField(body, "name"),
+                description: stringField(body, "description"),
+                scenePrompt: stringField(body, "scenePrompt"),
+                memberPersonaIds: body.memberPersonaIds,
+                maxSpeakersPerTurn:
+                  typeof body.maxSpeakersPerTurn === "number" ? body.maxSpeakersPerTurn : undefined,
+                syncToDm: typeof body.syncToDm === "boolean" ? body.syncToDm : undefined,
+                pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
+                messages: body.messages,
+                clearMessages: body.clearMessages === true
+              });
+              return json({ ok: true, group });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
+          if (request.method === "DELETE") {
+            try {
+              const result = await deleteGroup(bucket, prefix, groupId);
+              return json({ ok: true, deleted: result.deleted });
+            } catch (err) {
+              return errorResponse(err);
+            }
+          }
         }
 
         // GET / PUT / DELETE /api/outfit — wardrobe outfit linkage
@@ -782,11 +1165,14 @@ async function handleRequest(
             typeof chatBody.sessionId === "string" && isValidId(chatBody.sessionId.trim())
               ? chatBody.sessionId.trim()
               : "";
-          const [vault, existingSession, outfit, dailyStatus, resolved] = await Promise.all([
+          const [vault, existingSession, outfit, dailyStatus, socialGraph, recentGroupDigests, allPersonas, resolved] = await Promise.all([
             loadPersonaVault(bucket, prefix, persona.id),
             sessionId ? loadSession(bucket, prefix, persona.id, sessionId) : Promise.resolve(null),
             readOutfit(bucket, prefix, persona.id),
             readDailyStatus(bucket, prefix, persona.id),
+            readSocialGraph(bucket, prefix, persona.id),
+            loadRecentGroupDigestsForPersona(bucket, prefix, persona.id),
+            listPersonas(bucket, prefix),
             loadRuntimeConfig(env)
           ]);
           if (!vault) {
@@ -797,11 +1183,29 @@ async function handleRequest(
             dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
               ? dailyStatus
               : null;
+          const personaNameMap = new Map(allPersonas.map((p) => [p.id, p.displayName || p.name]));
           return streamCompatibleChat(resolved.config, vault, { ...chatBody, personaId: persona.id }, {
             signal: request.signal,
             session: existingSession,
             outfit,
             dailyStatus: validDailyStatus,
+            recentGroupDigests,
+            socialGraph,
+            personaNameMap,
+            onAutoSaveMemory: async (proposal) => {
+              const res = await saveMemory(bucket, prefix, {
+                personaId: persona.id,
+                deviceId,
+                layer: "journal",
+                source: "auto",
+                title: formatAutoMemoryTitle(proposal.title, chatBody.localTime),
+                content: proposal.content,
+                mood: proposal.mood,
+                tags: proposal.tags.length > 0 ? proposal.tags : ["自主回忆", "手机端"],
+                importance: proposal.importance
+              });
+              return res.memory;
+            },
             onCompleted: sessionId
               ? (turn) => {
                   if (!turn.rollingSummaryPlan.shouldSummarize) return;
@@ -1746,6 +2150,27 @@ export async function runProactivePushCron(
     total: summary.total,
     preview: generated.preview,
     ...(summary.delivered === 0 ? { reason: "delivery_failed" } : {})
+  };
+}
+
+function formatAutoMemoryTitle(rawTitle: string, localTime?: string): string {
+  const clean = (rawTitle || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(clean)) return clean;
+  if (localTime) {
+    const m = /(\d{4})[/-](\d{1,2})[/-](\d{1,2})[\sT]+(\d{1,2}):(\d{2})/.exec(localTime);
+    if (m) {
+      const stamp = `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")} ${m[4].padStart(2, "0")}:${m[5]}`;
+      return `${stamp} ${clean || "重要回忆"}`;
+    }
+  }
+  return clean || "重要回忆";
+}
+
+function safeGroupAvatarHeaders(mimeType: string): HeadersInit {
+  return {
+    "content-type": mimeType || "image/jpeg",
+    "cache-control": "private, max-age=31536000, immutable",
+    "x-content-type-options": "nosniff"
   };
 }
 

@@ -151,6 +151,11 @@
         <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></symbol>
         <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></symbol>
         <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+        <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 19.5a6.5 6.5 0 0 1 13 0"/><circle cx="16.8" cy="9.5" r="2.7"/><path d="M16.8 14.2a5 5 0 0 1 4.7 5.3"/></symbol>
+        <symbol id="i-network" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.6"/><circle cx="18" cy="7" r="2.6"/><circle cx="12" cy="18" r="2.6"/><path d="M8.4 6.5l7 .4M7.4 8.2l3.4 7.5M16.7 9.2l-3.5 6.6"/></symbol>
+        <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></symbol>
+        <symbol id="i-pin" viewBox="0 0 24 24"><path d="M15 4.5l4.5 4.5-2 2-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-4 4-1-1 4-4-3.5-3.5 1.5-1.5 2.5.5 3.5-3.5-.5-1.5z"/></symbol>
+        <symbol id="i-at" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a2.5 2.5 0 0 0 5 0v-1a9 9 0 1 0-3.6 7.2"/></symbol>
       </defs>
     </svg>
 
@@ -186,7 +191,7 @@
         <div class="nav-items">
           <button class="nav-btn active" data-tab="chat" type="button">
             <span class="nav-icon" aria-hidden="true"><svg class="icon"><use href="#i-chat"></use></svg></span>
-            <span>对话</span>
+            <span>消息</span>
           </button>
           <button class="nav-btn" data-tab="gallery" type="button">
             <span class="nav-icon" aria-hidden="true"><svg class="icon"><use href="#i-folder"></use></svg></span>
@@ -222,12 +227,15 @@
       <main class="app-main" id="appMain">
         <header class="top-bar">
           <div class="top-bar-left">
+            <button id="btnBackToHub" class="topbar-icon-btn topbar-back-btn" type="button" aria-label="返回消息列表" title="返回消息列表" hidden>
+              <svg class="icon" aria-hidden="true"><use href="#i-chevron-left"></use></svg>
+            </button>
             <div class="mobile-avatar avatar-ring" id="mobileAvatar" aria-hidden="true">
               <svg class="icon avatar-fallback"><use href="#i-sparkles"></use></svg>
             </div>
             <div class="title-group">
               <div class="title-line">
-                <h1 id="pageTitle">对话</h1>
+                <h1 id="pageTitle">消息</h1>
                 <span class="sync-orb" id="syncOrb" title="R2 云端同步状态" aria-hidden="true"></span>
               </div>
               <div class="subline">
@@ -244,6 +252,9 @@
               <span class="dot"></span>
               <span id="healthText">检测中...</span>
             </div>
+            <button id="btnOpenSocialGraph" class="topbar-icon-btn" type="button" aria-label="人设关系网" title="人设关系网">
+              <svg class="icon" aria-hidden="true"><use href="#i-network"></use></svg>
+            </button>
             <button id="btnOpenThemeTop" class="topbar-icon-btn" data-open-theme type="button" aria-label="打开主题与壁纸工作室" title="主题工作室">
               <svg class="icon" aria-hidden="true"><use href="#i-palette"></use></svg>
             </button>
@@ -263,116 +274,177 @@
           <span>当前未设置访问密码（本地预览模式）。部署到公网前请务必设置 APP_PASSWORD 或在桌面端启用 PWA 密码。</span>
         </div>
 
-        <!-- ============================= Screen 1 · 对话 ============================= -->
-        <section class="tab-panel active" id="tab-chat" aria-label="对话">
-          <div class="chat-utility-bar chat-bar" aria-label="对话工具">
-            <button
-              type="button"
-              class="utility-pill session-summary"
-              id="chatSessionToggle"
-              aria-haspopup="true"
-              aria-expanded="false"
-              aria-controls="chatSessionPanel"
-              title="会话列表"
-            >
-              <svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>
-              <strong id="chatSessionSummary">新对话</strong>
-              <svg class="icon caret" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
-            </button>
-
-            <label class="endpoint-select utility-pill" id="endpointSelectWrap" hidden>
-              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
-              <span class="sr-only">模型端点</span>
-              <select id="chatEndpointSelect" aria-label="选择模型端点"></select>
-            </label>
-
-            <button id="btnHandoffOpen" class="utility-pill handoff-btn" type="button" title="跨端 / 跨对话接力">
-              <span id="handoffDot" class="handoff-dot" hidden aria-hidden="true"></span>
-              <svg class="icon" aria-hidden="true"><use href="#i-handoff"></use></svg>
-              <span>接力</span>
-            </button>
-
-            <button id="btnSummarizeMemory" class="utility-pill summarize-btn" type="button" title="AI 提炼手记">
-              <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
-              <span id="btnSummarizeLabel">AI 提炼</span>
-            </button>
-
-            <button id="btnNewChatTop" class="utility-icon-btn" type="button" title="新建对话" aria-label="新建对话">
-              <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-            </button>
-          </div>
-
-          <div class="handoff-auto-bar" id="handoffAutoBar" hidden></div>
-
-          <div class="chat-status-strip" id="chatStatusStrip" role="status" aria-live="polite" hidden>
-            <span class="chat-status-dot" aria-hidden="true"></span>
-            <span id="chatStatusText"></span>
-          </div>
-
-          <div class="handoff-notice-card" id="handoffNoticeCard" hidden></div>
-
-          <div class="chat-feed" id="chatFeed" role="log" aria-live="polite" aria-label="对话消息"></div>
-
-          <div class="composer-dock" id="composerDock">
-            <div class="sticker-tray glass-panel" id="stickerTray" hidden>
-              <div class="sticker-tray-head">
-                <span class="sticker-tray-title"><svg class="icon" aria-hidden="true"><use href="#i-smile"></use></svg><span>表情包贴纸</span></span>
-                <div class="sticker-tray-actions">
-                  <button type="button" class="btn-ghost btn-xs" id="btnUploadStickerQuick">+ 批量导入</button>
-                  <button type="button" class="icon-btn btn-xs" id="btnCloseStickerTray" aria-label="收起表情包">
-                    <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
-                  </button>
-                </div>
+        <!-- ============================= Screen 1 · 消息与对话 ============================= -->
+        <section class="tab-panel active" id="tab-chat" aria-label="消息">
+          <!-- Proposal A · 星云消息流 (好友列表 + 群聊聚合) -->
+          <div class="chat-hub-view" id="chatHubView" hidden>
+            <div class="hub-head">
+              <div class="hub-head-copy">
+                <strong>好友与群聊</strong>
+                <small id="hubMetaText">点击好友进入私聊，或拉起多人设群聊</small>
               </div>
-              <div class="chip-row no-scrollbar sticker-tray-moods" id="stickerTrayMoods" aria-label="按情绪筛选表情包"></div>
-              <div class="sticker-tray-grid" id="stickerTrayGrid"></div>
+              <button type="button" class="btn-primary btn-xs" id="btnCreateGroupHub">
+                <svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg>
+                <span>发起群聊</span>
+              </button>
             </div>
 
-            <div class="composer-tools glass-panel" id="composerTools" hidden>
-              <button type="button" class="tool-btn" id="btnPickChatImage">
-                <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg><span>相册</span>
-              </button>
-              <button type="button" class="tool-btn" id="btnOpenCamera">
-                <svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg><span>拍照</span>
-              </button>
-              <button type="button" class="tool-btn" id="btnPickGalleryAsset">
-                <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>资源库</span>
-              </button>
-              <button type="button" class="tool-btn" id="btnOpenStickerPicker">
-                <svg class="icon" aria-hidden="true"><use href="#i-smile"></use></svg><span>表情包</span>
-              </button>
-              <label class="check-inline" id="saveAttachmentsLabel">
-                <input type="checkbox" id="chkSaveAttachments" checked />
-                <span>同时存入资源库</span>
+            <div class="hub-strip no-scrollbar" id="socialFriendStrip" aria-label="在线好友"></div>
+
+            <div class="hub-controls">
+              <label class="search-pill hub-search">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+                <input id="hubSearchInput" type="search" placeholder="搜索好友、群聊或最近对话..." autocomplete="off" aria-label="搜索消息" />
               </label>
-              <input id="chatImageInput" type="file" accept="image/*" hidden />
-              <input id="chatCameraInput" type="file" accept="image/*" capture="environment" hidden />
+              <div class="hub-filter-pills no-scrollbar" id="hubFilterPills" role="tablist" aria-label="消息筛选">
+                <button type="button" class="chip chip-xs active" data-hub-filter="all">全部</button>
+                <button type="button" class="chip chip-xs" data-hub-filter="dm">好友私聊</button>
+                <button type="button" class="chip chip-xs" data-hub-filter="group">群聊</button>
+              </div>
             </div>
 
-            <div class="attachment-bar" id="attachmentBar" hidden>
-              <div class="attachment-preview" id="attachmentPreview"></div>
-            </div>
+            <div class="hub-list" id="socialHubList"></div>
+          </div>
 
-            <div class="voice-record-bar glass-panel" id="voiceRecordBar" hidden role="status" aria-live="polite">
-              <span class="voice-rec-dot" aria-hidden="true"></span>
-              <span class="voice-rec-text" id="voiceRecordText">录音中 0:00 · 轻点麦克风或松开即可转写</span>
-              <button type="button" class="btn-ghost btn-xs" id="btnCancelVoiceRecord">取消</button>
-            </div>
+          <!-- Room View · 私聊 / 群聊房间 -->
+          <div class="chat-room-view" id="chatRoomView">
+            <div class="chat-utility-bar chat-bar" id="dmUtilityBar" aria-label="对话工具">
+              <button
+                type="button"
+                class="utility-pill session-summary"
+                id="chatSessionToggle"
+                aria-haspopup="true"
+                aria-expanded="false"
+                aria-controls="chatSessionPanel"
+                title="会话列表"
+              >
+                <svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg>
+                <strong id="chatSessionSummary">新对话</strong>
+                <svg class="icon caret" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+              </button>
 
-            <form class="chat-composer" id="chatForm" autocomplete="off">
-              <button type="button" id="btnComposerAdd" class="composer-icon-btn" aria-label="添加图片附件" aria-expanded="false" title="添加图片附件">
+              <label class="endpoint-select utility-pill" id="endpointSelectWrap" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+                <span class="sr-only">模型端点</span>
+                <select id="chatEndpointSelect" aria-label="选择模型端点"></select>
+              </label>
+
+              <button id="btnHandoffOpen" class="utility-pill handoff-btn" type="button" title="跨端 / 跨对话接力">
+                <span id="handoffDot" class="handoff-dot" hidden aria-hidden="true"></span>
+                <svg class="icon" aria-hidden="true"><use href="#i-handoff"></use></svg>
+                <span>接力</span>
+              </button>
+
+              <button id="btnSummarizeMemory" class="utility-pill summarize-btn" type="button" title="AI 提炼手记">
+                <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+                <span id="btnSummarizeLabel">AI 提炼</span>
+              </button>
+
+              <button id="btnNewChatTop" class="utility-icon-btn" type="button" title="新建对话" aria-label="新建对话">
                 <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
               </button>
-              <textarea id="chatInput" rows="1" placeholder="发一句话开始对话..." autocomplete="off" aria-label="消息输入框"></textarea>
-              <button type="button" id="btnVoiceInput" class="composer-icon-btn voice-mic-btn" aria-label="语音输入" aria-pressed="false" title="点击或按住说话" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+            </div>
+
+            <div class="chat-utility-bar group-utility-bar" id="groupUtilityBar" aria-label="群聊工具" hidden>
+              <div class="group-mention-strip no-scrollbar" id="groupMentionStrip" aria-label="快速 @ 成员"></div>
+              <button id="btnGroupContinue" class="utility-pill summarize-btn" type="button" title="让成员们继续聊一轮">
+                <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+                <span>再聊一轮</span>
               </button>
-              <button type="submit" class="send-btn" id="btnSendChat" aria-label="发送消息">
-                <span id="btnSendLabel" class="sr-only">发送</span>
-                <svg class="icon send-icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
-                <svg class="icon stop-icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+              <button id="btnGroupMemory" class="utility-pill" type="button" title="提炼群聊回忆并存入成员手记">
+                <svg class="icon" aria-hidden="true"><use href="#i-bookmark"></use></svg>
+                <span>群回忆</span>
               </button>
-            </form>
+              <button id="btnGroupSettings" class="utility-icon-btn" type="button" title="群聊设置" aria-label="群聊设置">
+                <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              </button>
+            </div>
+
+            <div class="dm-group-sync-bar" id="dmGroupSyncBar" hidden></div>
+
+            <div class="handoff-auto-bar" id="handoffAutoBar" hidden></div>
+
+            <div class="chat-status-strip" id="chatStatusStrip" role="status" aria-live="polite" hidden>
+              <span class="chat-status-dot" aria-hidden="true"></span>
+              <span id="chatStatusText"></span>
+            </div>
+
+            <div class="handoff-notice-card" id="handoffNoticeCard" hidden></div>
+
+            <div class="chat-feed" id="chatFeed" role="log" aria-live="polite" aria-label="对话消息"></div>
+
+            <div class="composer-dock" id="composerDock">
+              <div class="chat-quote-bar" id="chatQuoteBar" hidden>
+                <span class="chat-quote-icon" aria-hidden="true"><svg class="icon"><use href="#i-reply"></use></svg></span>
+                <div class="chat-quote-copy">
+                  <strong id="chatQuoteSpeaker">引用消息</strong>
+                  <span id="chatQuoteExcerpt"></span>
+                </div>
+                <button type="button" class="icon-btn btn-xs" id="btnClearQuote" aria-label="取消引用">
+                  <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                </button>
+              </div>
+
+              <div class="sticker-tray glass-panel" id="stickerTray" hidden>
+                <div class="sticker-tray-head">
+                  <span class="sticker-tray-title"><svg class="icon" aria-hidden="true"><use href="#i-smile"></use></svg><span>表情包贴纸</span></span>
+                  <div class="sticker-tray-actions">
+                    <button type="button" class="btn-ghost btn-xs" id="btnUploadStickerQuick">+ 批量导入</button>
+                    <button type="button" class="icon-btn btn-xs" id="btnCloseStickerTray" aria-label="收起表情包">
+                      <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="chip-row no-scrollbar sticker-tray-moods" id="stickerTrayMoods" aria-label="按情绪筛选表情包"></div>
+                <div class="sticker-tray-grid" id="stickerTrayGrid"></div>
+              </div>
+
+              <div class="composer-tools glass-panel" id="composerTools" hidden>
+                <button type="button" class="tool-btn" id="btnPickChatImage">
+                  <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg><span>相册</span>
+                </button>
+                <button type="button" class="tool-btn" id="btnOpenCamera">
+                  <svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg><span>拍照</span>
+                </button>
+                <button type="button" class="tool-btn" id="btnPickGalleryAsset">
+                  <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>资源库</span>
+                </button>
+                <button type="button" class="tool-btn" id="btnOpenStickerPicker">
+                  <svg class="icon" aria-hidden="true"><use href="#i-smile"></use></svg><span>表情包</span>
+                </button>
+                <label class="check-inline" id="saveAttachmentsLabel">
+                  <input type="checkbox" id="chkSaveAttachments" checked />
+                  <span>同时存入资源库</span>
+                </label>
+                <input id="chatImageInput" type="file" accept="image/*" hidden />
+                <input id="chatCameraInput" type="file" accept="image/*" capture="environment" hidden />
+              </div>
+
+              <div class="attachment-bar" id="attachmentBar" hidden>
+                <div class="attachment-preview" id="attachmentPreview"></div>
+              </div>
+
+              <div class="voice-record-bar glass-panel" id="voiceRecordBar" hidden role="status" aria-live="polite">
+                <span class="voice-rec-dot" aria-hidden="true"></span>
+                <span class="voice-rec-text" id="voiceRecordText">录音中 0:00 · 轻点麦克风或松开即可转写</span>
+                <button type="button" class="btn-ghost btn-xs" id="btnCancelVoiceRecord">取消</button>
+              </div>
+
+              <form class="chat-composer" id="chatForm" autocomplete="off">
+                <button type="button" id="btnComposerAdd" class="composer-icon-btn" aria-label="添加图片附件" aria-expanded="false" title="添加图片附件">
+                  <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                </button>
+                <textarea id="chatInput" rows="1" placeholder="发一句话开始对话..." autocomplete="off" aria-label="消息输入框"></textarea>
+                <button type="button" id="btnVoiceInput" class="composer-icon-btn voice-mic-btn" aria-label="语音输入" aria-pressed="false" title="点击或按住说话" hidden>
+                  <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+                </button>
+                <button type="submit" class="send-btn" id="btnSendChat" aria-label="发送消息">
+                  <span id="btnSendLabel" class="sr-only">发送</span>
+                  <svg class="icon send-icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
+                  <svg class="icon stop-icon" aria-hidden="true"><use href="#i-stop"></use></svg>
+                </button>
+              </form>
+            </div>
           </div>
         </section>
 
@@ -552,6 +624,10 @@
               <div class="profile-outfit-row" id="profileOutfitRow" hidden></div>
 
               <div class="hero-actions">
+                <button id="btnOpenSocialGraphProfile" class="btn-secondary btn-sm" type="button">
+                  <svg class="icon" aria-hidden="true"><use href="#i-network"></use></svg>
+                  <span>人设关系网</span>
+                </button>
                 <button id="btnRequestPersonaUpdate" class="btn-secondary btn-sm" type="button">
                   <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
                   <span>申请修改人设</span>
@@ -738,7 +814,7 @@
           <span class="tab-capsule" id="tabIndicator" aria-hidden="true"></span>
           <button class="nav-btn mobile-nav-btn active" data-tab="chat" type="button" aria-current="page">
             <span class="tab-icon-wrap"><svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg></span>
-            <span class="tab-label">对话</span>
+            <span class="tab-label">消息</span>
           </button>
           <button class="nav-btn mobile-nav-btn" data-tab="gallery" type="button">
             <span class="tab-icon-wrap"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></span>
@@ -1443,6 +1519,205 @@
         <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
         <span>新建会话</span>
       </button>
+    </div>
+
+    <!-- Clean 3x2 Long-Press Bubble Secondary Action Panel (No blur, no duplicated message preview) -->
+    <div class="bubble-menu-backdrop" id="bubbleMenuBackdrop" hidden></div>
+    <div class="bubble-action-sheet" id="bubbleActionSheet" role="menu" aria-label="消息操作" hidden>
+      <div class="bubble-action-grid" id="bubbleActionGrid"></div>
+    </div>
+
+    <!-- ============================= Create / Edit Group Chat Modal ============================= -->
+    <div id="groupModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle" hidden>
+      <form class="composer-card modal-surface sheet-panel" id="groupForm">
+        <div class="sheet-handle-zone" aria-hidden="true"><span class="sheet-grip"></span></div>
+        <div class="lightbox-header sheet-swipe-header">
+          <strong id="groupModalTitle">发起群聊</strong>
+          <button id="btnCloseGroupModal" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+        <div class="composer-body">
+          <input id="grpEditId" type="hidden" value="" />
+          <div class="grp-avatar-editor" id="grpAvatarEditor">
+            <div class="grp-avatar-preview" id="grpAvatarPreview" aria-hidden="true"></div>
+            <div class="grp-avatar-controls">
+              <strong>群聊头像</strong>
+              <small>可自定义上传照片，未设置时自动显示成员拼贴头像</small>
+              <div class="grp-avatar-btns">
+                <button type="button" class="btn-secondary btn-xs" id="btnPickGroupAvatar">
+                  <svg class="icon" aria-hidden="true"><use href="#i-image"></use></svg>
+                  <span>上传自定义头像</span>
+                </button>
+                <button type="button" class="btn-ghost btn-xs" id="btnClearGroupAvatar" hidden>恢复默认拼贴</button>
+              </div>
+              <input id="grpAvatarInput" type="file" accept="image/*" hidden />
+            </div>
+          </div>
+          <label class="form-field">
+            <span>群聊名称</span>
+            <input id="grpName" type="text" maxlength="60" placeholder="例如：星云午茶会 / 深夜吐槽群" />
+          </label>
+          <div class="form-field">
+            <span>选择群成员（至少 2 位好友）</span>
+            <div class="group-member-picker" id="grpMemberPicker"></div>
+          </div>
+          <label class="form-field">
+            <span>群聊场景 / 氛围设定（可选）</span>
+            <textarea id="grpScenePrompt" rows="2" maxlength="600" placeholder="例如：大家围在客厅喝热可可、互损打趣，偶尔轻轻吃醋~"></textarea>
+          </label>
+          <div class="form-row-2">
+            <label class="form-field">
+              <span>每轮最多接话人数</span>
+              <select id="grpMaxSpeakers">
+                <option value="1">1 位（克制有序）</option>
+                <option value="2" selected>2 位（自然接梗，推荐）</option>
+                <option value="3">3 位（热闹群聊）</option>
+              </select>
+            </label>
+            <div class="form-field group-toggles-field">
+              <span>记忆与置顶</span>
+              <label class="check-inline">
+                <input id="grpSyncToDm" type="checkbox" checked />
+                <span>私聊记得最近群聊</span>
+              </label>
+              <label class="check-inline">
+                <input id="grpPinned" type="checkbox" />
+                <span>置顶此群聊</span>
+              </label>
+            </div>
+          </div>
+          <p class="error-text" id="groupError" hidden></p>
+          <div class="composer-actions group-modal-actions">
+            <div class="group-modal-danger-zone" id="grpEditDangerActions" hidden>
+              <button id="btnClearGroupMessages" class="btn-ghost btn-sm" type="button">清空记录</button>
+              <button id="btnDeleteGroup" class="btn-ghost btn-sm danger-text" type="button">删除群聊</button>
+            </div>
+            <div class="group-modal-right">
+              <button id="btnCancelGroup" class="btn-secondary" type="button">取消</button>
+              <button id="btnSaveGroup" class="btn-primary" type="submit">创建群聊</button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- ============================= Per-Persona Social Relationship Graph Modal ============================= -->
+    <div id="socialGraphModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="socialGraphTitle" hidden>
+      <div class="composer-card composer-card-wide modal-surface sheet-panel">
+        <div class="sheet-handle-zone" aria-hidden="true"><span class="sheet-grip"></span></div>
+        <div class="lightbox-header sheet-swipe-header">
+          <div class="lightbox-title-wrap">
+            <span class="lightbox-kicker mono">DIRECTED SOCIAL GRAPH</span>
+            <strong id="socialGraphTitle">单人设独立关系网</strong>
+          </div>
+          <button id="btnCloseSocialGraph" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+        <div class="composer-body">
+          <div class="sg-top-bar">
+            <div class="chip-row no-scrollbar sg-persona-tabs" id="sgPersonaTabs" aria-label="切换查看人设"></div>
+            <button type="button" class="btn-primary btn-xs sg-auto-btn" id="btnSgAutoSummarize">
+              <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+              <span id="btnSgAutoLabel">AI 从群聊总结</span>
+            </button>
+          </div>
+          <p class="form-hint" id="sgIsolationHint">严格按单人设隔离：群聊互动后会自动总结更新，也可随时点击右上角立即总结。</p>
+
+          <section class="sg-user-bond-card" id="sgUserBondCard" aria-label="与你的羁绊"></section>
+
+          <div class="sg-section-head">
+            <span>与其他人设的关系（群聊自动总结）</span>
+          </div>
+          <div class="sg-links-list" id="sgLinksList"></div>
+
+          <details class="sg-manual-fold" id="sgManualFold">
+            <summary>
+              <span>手动微调或补充关系</span>
+              <svg class="icon fold-chevron" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+            </summary>
+            <form class="sg-add-form" id="sgAddForm">
+              <div class="form-row-2">
+                <label class="form-field">
+                  <span>指向好友</span>
+                  <select id="sgTargetPersona"></select>
+                </label>
+                <label class="form-field">
+                  <span>关系标签</span>
+                  <input id="sgRelationLabel" type="text" maxlength="32" placeholder="如：挚友 / 欢喜冤家 / 前辈" required />
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label class="form-field">
+                  <span>平时称呼（可选）</span>
+                  <input id="sgCallsign" type="text" maxlength="24" placeholder="如：前辈 / 小星" />
+                </label>
+                <label class="form-field">
+                  <span>熟悉度 <output id="sgFamiliarityVal" class="mono">65</output>/100</span>
+                  <input id="sgFamiliarity" type="range" min="0" max="100" step="1" value="65" />
+                </label>
+              </div>
+              <label class="form-field">
+                <span>主观印象与互动风格（可选）</span>
+                <textarea id="sgAttitude" rows="2" maxlength="280" placeholder="例如：表面爱拌嘴，其实总在群里悄悄护着对方"></textarea>
+              </label>
+              <p class="error-text" id="sgError" hidden></p>
+              <div class="composer-actions">
+                <button type="button" class="btn-secondary btn-sm" id="btnSgResetForm">重置</button>
+                <button type="submit" class="btn-primary btn-sm" id="btnSgSaveLink">保存到云端关系网</button>
+              </div>
+            </form>
+          </details>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================= Group Memory Distill Modal ============================= -->
+    <div id="groupMemoryModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="groupMemoryTitle" hidden>
+      <form class="composer-card modal-surface sheet-panel" id="groupMemoryForm">
+        <div class="sheet-handle-zone" aria-hidden="true"><span class="sheet-grip"></span></div>
+        <div class="lightbox-header sheet-swipe-header">
+          <strong id="groupMemoryTitle">提炼群聊回忆 · 存入成员手记</strong>
+          <button id="btnCloseGroupMemory" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+        <div class="composer-body">
+          <p class="form-hint">选择要记住这段群聊回忆的成员，将分别安全写入各自独立手记（彼此私有金库仍完全隔离）。</p>
+          <div class="form-field">
+            <span>存入哪些成员的手记</span>
+            <div class="group-member-picker compact" id="gmTargetPersonas"></div>
+          </div>
+          <label class="form-field">
+            <span>回忆标题</span>
+            <input id="gmTitle" type="text" maxlength="100" required />
+          </label>
+          <div class="form-row-2">
+            <label class="form-field">
+              <span>氛围心境</span>
+              <input id="gmMood" type="text" maxlength="24" placeholder="热闹开心" />
+            </label>
+            <label class="form-field">
+              <span>标签（逗号或空格分隔）</span>
+              <input id="gmTags" type="text" placeholder="群聊, 日常" />
+            </label>
+          </div>
+          <label class="form-field">
+            <span>回忆正文</span>
+            <textarea id="gmContent" rows="5" required></textarea>
+          </label>
+          <p class="error-text" id="gmError" hidden></p>
+          <div class="composer-actions">
+            <button id="btnGmRedraft" class="btn-secondary btn-sm" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+              <span>重新提炼</span>
+            </button>
+            <button id="btnGmCancel" class="btn-secondary" type="button">取消</button>
+            <button id="btnGmSubmit" class="btn-primary" type="submit">存入选中成员手记</button>
+          </div>
+        </div>
+      </form>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

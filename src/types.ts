@@ -182,6 +182,23 @@ export interface SessionHandoff {
   updatedAt: string;
 }
 
+export interface PersonaSocialLink {
+  targetPersonaId: string;
+  relationLabel: string;
+  callsign?: string;
+  attitude: string;
+  familiarity: number; // 0-100
+  updatedAt: string;
+}
+
+export interface PersonaSocialGraph {
+  schemaVersion: 1;
+  personaId: string;
+  links: PersonaSocialLink[];
+  updatedAt: string;
+  updatedByDevice: string;
+}
+
 export interface SyncState {
   lastSyncAt: string | null;
   lastError: string | null;
@@ -190,6 +207,7 @@ export interface SyncState {
   remotePersonaEtags?: Record<string, string>;
   remoteHandoffEtags?: Record<string, string>;
   remoteGalleryConfigEtags?: Record<string, string>;
+  remoteSocialGraphEtags?: Record<string, string>;
   remotePersonaVersions: Record<string, number>;
   uploadedEventBytes: Record<string, number>;
 }

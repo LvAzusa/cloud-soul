@@ -17,6 +17,8 @@ import type {
   PersonaCard,
   PersonaGalleryConfig,
   PersonaRelationship,
+  PersonaSocialGraph,
+  PersonaSocialLink,
   SessionHandoff,
   SyncState,
   VaultEvent
@@ -41,6 +43,7 @@ import {
   personaEventsDir,
   personaGalleryConfigPath,
   personaHandoffPath,
+  personaSocialGraphPath,
   thumbLocalPath,
   type VaultPaths
 } from "./paths.js";
@@ -1348,6 +1351,104 @@ export class VaultStore {
     assertValidPersonaId(config.personaId);
     const normalized = normalizeGalleryConfig(config.personaId, config);
     writeJsonAtomic(personaGalleryConfigPath(this.paths, config.personaId), normalized);
+  }
+
+  // ---- Per-Persona Directed Social Relationship Graph ----
+
+  private normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGraph {
+    const empty: PersonaSocialGraph = {
+      schemaVersion: 1,
+      personaId,
+      links: [],
+      updatedAt: "",
+      updatedByDevice: ""
+    };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
+    const rec = raw as Record<string, unknown>;
+    const nowIso = new Date().toISOString();
+    const links: PersonaSocialLink[] = [];
+    const seen = new Set<string>();
+    if (Array.isArray(rec.links)) {
+      for (const item of rec.links) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const obj = item as Record<string, unknown>;
+        const targetPersonaId =
+          typeof obj.targetPersonaId === "string" ? obj.targetPersonaId.trim() : "";
+        if (!targetPersonaId || targetPersonaId === personaId || !isValidPersonaId(targetPersonaId)) {
+          continue;
+        }
+        if (seen.has(targetPersonaId)) continue;
+        seen.add(targetPersonaId);
+        const relationLabel =
+          typeof obj.relationLabel === "string" && obj.relationLabel.trim()
+            ? obj.relationLabel.trim().slice(0, 40)
+            : "认识的伙伴";
+        const callsign =
+          typeof obj.callsign === "string" && obj.callsign.trim()
+            ? obj.callsign.trim().slice(0, 32)
+            : undefined;
+        const attitude = typeof obj.attitude === "string" ? obj.attitude.trim().slice(0, 280) : "";
+        const rawFam = typeof obj.familiarity === "number" ? obj.familiarity : Number(obj.familiarity);
+        const familiarity = Number.isFinite(rawFam)
+          ? Math.max(0, Math.min(100, Math.round(rawFam)))
+          : 50;
+        const updatedAt =
+          typeof obj.updatedAt === "string" && obj.updatedAt.trim() ? obj.updatedAt.trim() : nowIso;
+        links.push({
+          targetPersonaId,
+          relationLabel,
+          ...(callsign ? { callsign } : {}),
+          attitude,
+          familiarity,
+          updatedAt
+        });
+        if (links.length >= 40) break;
+      }
+    }
+    return {
+      schemaVersion: 1,
+      personaId,
+      links,
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
+      updatedByDevice: typeof rec.updatedByDevice === "string" ? rec.updatedByDevice : ""
+    };
+  }
+
+  hasLocalSocialGraph(personaId: string): boolean {
+    if (!isValidPersonaId(personaId)) return false;
+    return fs.existsSync(personaSocialGraphPath(this.paths, personaId));
+  }
+
+  getSocialGraph(personaId: string): PersonaSocialGraph {
+    if (!isValidPersonaId(personaId)) {
+      return { schemaVersion: 1, personaId: personaId || "default", links: [], updatedAt: "", updatedByDevice: "" };
+    }
+    const raw = readJsonIfExists<unknown>(personaSocialGraphPath(this.paths, personaId));
+    return this.normalizeSocialGraph(personaId, raw);
+  }
+
+  saveSocialGraph(personaId: string, links: unknown): PersonaSocialGraph {
+    assertValidPersonaId(personaId);
+    const cfg = this.getConfig();
+    const current = this.getSocialGraph(personaId);
+    const prevMs = Date.parse(current.updatedAt || "");
+    const nowMs = Date.now();
+    const nowIso = new Date(
+      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs
+    ).toISOString();
+    const normalized = this.normalizeSocialGraph(personaId, {
+      links,
+      updatedAt: nowIso,
+      updatedByDevice: cfg.deviceId
+    });
+    writeJsonAtomic(personaSocialGraphPath(this.paths, personaId), normalized);
+    return normalized;
+  }
+
+  writeRemoteSocialGraphRaw(graph: PersonaSocialGraph): void {
+    assertValidPersonaId(graph.personaId);
+    const normalized = this.normalizeSocialGraph(graph.personaId, graph);
+    writeJsonAtomic(personaSocialGraphPath(this.paths, graph.personaId), normalized);
   }
 
   archiveAsset(id: string, archived = true): AssetRecord {

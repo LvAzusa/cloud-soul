@@ -1967,6 +1967,155 @@ function renderHeroPersona() {
   });
 }
 
+async function openSocialGraphModal(card) {
+  const others = state.personas.filter((p) => p.id !== card.id);
+  let links = [];
+  try {
+    const res = await api(`/api/personas/${encodeURIComponent(card.id)}/social-links`);
+    links = Array.isArray(res.socialGraph?.links) ? res.socialGraph.links.map((l) => ({ ...l })) : [];
+  } catch (e) {
+    toast("读取关系网失败：" + e.message, "err");
+    return;
+  }
+
+  const renderUserBondHtml = () => {
+    const rel = card.relationship || {};
+    const label = rel.relationshipLabel || "专属伴侣";
+    const intimacy = Math.max(0, Math.min(100, Number(rel.intimacy) || 0));
+    const mood = rel.mood ? String(rel.mood).trim() : "";
+    const impression = rel.impression ? String(rel.impression).trim() : "";
+    return `
+      <div class="item-card" style="gap:6px;border-color:rgba(255,177,196,0.35);background:linear-gradient(135deg,rgba(255,177,196,0.12),rgba(139,110,255,0.08))">
+        <div class="row between">
+          <strong>${esc(card.displayName)} → 你（用户羁绊）</strong>
+          <span class="badge">${esc(label)} · 亲密度 ${intimacy}/100</span>
+        </div>
+        <div style="height:6px;border-radius:999px;background:rgba(255,255,255,0.1);overflow:hidden">
+          <div style="height:100%;width:${intimacy}%;background:linear-gradient(90deg,#8b6eff,#ffb1c4)"></div>
+        </div>
+        ${mood ? `<div class="muted" style="font-size:11.5px">此刻心境：${esc(mood)}</div>` : ""}
+        ${impression ? `<div style="font-size:12px;line-height:1.5">${esc(impression)}</div>` : `<div class="muted" style="font-size:11.5px">与你的羁绊会随日常相处自然累积。</div>`}
+      </div>`;
+  };
+
+  const renderBody = () => {
+    const bondCard = renderUserBondHtml();
+    if (!others.length) {
+      return `<div class="stack" style="gap:10px">${bondCard}<div class="muted">当前金库只有 1 张人设卡，新建其他人设卡后即可在群聊中自动总结并同步「${esc(card.displayName)}」对其他伙伴的主观印象与关系网。</div></div>`;
+    }
+    const usedIds = new Set(links.map((l) => l.targetPersonaId));
+    const available = others.filter((o) => !usedIds.has(o.id));
+    const rowsHtml = links.length
+      ? links
+          .map((l, idx) => {
+            const target = others.find((o) => o.id === l.targetPersonaId);
+            const tName = target ? `${target.displayName} (${target.id})` : l.targetPersonaId;
+            return `
+              <div class="item-card" data-sg-idx="${idx}" style="gap:8px">
+                <div class="row between">
+                  <strong>对 ${esc(tName)}</strong>
+                  <button type="button" class="btn-ghost btn-sm" data-sg-del="${idx}">移除</button>
+                </div>
+                <div class="grid3">
+                  <label class="field">关系标签
+                    <input data-sg-field="relationLabel" value="${esc(l.relationLabel || "")}" placeholder="如：挚友 / 欢喜冤家" />
+                  </label>
+                  <label class="field">平时称呼对方
+                    <input data-sg-field="callsign" value="${esc(l.callsign || "")}" placeholder="如：前辈 / 小星" />
+                  </label>
+                  <label class="field">熟悉度 (0-100)
+                    <input data-sg-field="familiarity" type="number" min="0" max="100" value="${Number(l.familiarity ?? 50)}" />
+                  </label>
+                </div>
+                <label class="field">主观印象与相处方式（群聊互动时会自动总结更新，也可在此手动微调）
+                  <textarea data-sg-field="attitude" rows="2" placeholder="从「${esc(card.displayName)}」自己的视角描述她怎么看对方...">${esc(l.attitude || "")}</textarea>
+                </label>
+              </div>`;
+          })
+          .join("")
+      : `<div class="muted">还没有从群聊总结出对外关系边。在手机端拉群聊几句会自动总结并同步回来，也可以点下方手动添加。</div>`;
+
+    const addBarHtml = available.length
+      ? `<div class="row" style="gap:8px;padding-top:4px">
+           <select id="sgAddTarget" style="flex:1">
+             ${available.map((o) => `<option value="${esc(o.id)}">${esc(o.displayName)} (${esc(o.id)})</option>`).join("")}
+           </select>
+           <button type="button" id="sgAddBtn" class="btn-secondary btn-sm">+ 手动补充关系</button>
+         </div>`
+      : `<div class="muted" style="font-size:11.5px">已涵盖当前所有其他人设。</div>`;
+
+    return `
+      <div class="stack" style="gap:10px">
+        ${bondCard}
+        <div class="muted" style="font-size:12px">以下为「${esc(card.displayName)}」对其他人设的有向主观关系（群聊互动会自动总结演化并同步回桌面端，单人设严格隔离）。</div>
+        <div id="sgRows" class="stack" style="gap:8px">${rowsHtml}</div>
+        ${addBarHtml}
+      </div>`;
+  };
+
+  const captureFromDom = (body) => {
+    body.querySelectorAll("[data-sg-idx]").forEach((row) => {
+      const i = Number(row.dataset.sgIdx);
+      if (!links[i]) return;
+      links[i].relationLabel = row.querySelector('[data-sg-field="relationLabel"]')?.value?.trim() || "认识的伙伴";
+      links[i].callsign = row.querySelector('[data-sg-field="callsign"]')?.value?.trim() || "";
+      links[i].familiarity = Math.max(0, Math.min(100, Math.round(Number(row.querySelector('[data-sg-field="familiarity"]')?.value || 50))));
+      links[i].attitude = row.querySelector('[data-sg-field="attitude"]')?.value?.trim() || "";
+    });
+  };
+
+  const mountModal = () => {
+    openModal({
+      title: `独立关系网 · ${card.displayName}`,
+      wide: true,
+      bodyHtml: renderBody(),
+      footerHtml: `<button id="sgCancel" type="button" class="btn-secondary">取消</button><button id="sgSave" type="button" class="btn-primary">保存关系网并同步</button>`,
+      onMount: (body, footer) => {
+        enhanceAllNativeSelects(body);
+        body.querySelectorAll("[data-sg-del]").forEach((btn) => {
+          btn.onclick = () => {
+            captureFromDom(body);
+            links.splice(Number(btn.dataset.sgDel), 1);
+            mountModal();
+          };
+        });
+        const addBtn = body.querySelector("#sgAddBtn");
+        if (addBtn) {
+          addBtn.onclick = () => {
+            captureFromDom(body);
+            const targetId = body.querySelector("#sgAddTarget")?.value;
+            if (!targetId) return;
+            links.push({
+              targetPersonaId: targetId,
+              relationLabel: "认识的伙伴",
+              callsign: "",
+              familiarity: 60,
+              attitude: ""
+            });
+            mountModal();
+          };
+        }
+        footer.querySelector("#sgCancel").onclick = closeModal;
+        footer.querySelector("#sgSave").onclick = async () => {
+          captureFromDom(body);
+          try {
+            await api(`/api/personas/${encodeURIComponent(card.id)}/social-links`, {
+              method: "PUT",
+              body: JSON.stringify({ links })
+            });
+            closeModal();
+            toast(`已保存「${card.displayName}」的关系网`, "ok");
+            await maybeAutoSync();
+          } catch (e) {
+            toast("保存关系网失败：" + e.message, "err");
+          }
+        };
+      }
+    });
+  };
+  mountModal();
+}
+
 function openRelationshipModal(card) {
   const rel = card.relationship || { intimacy: 50, relationshipLabel: "", userCallsign: "", mood: "", impression: "" };
   const presets = ["心有灵犀的专属伴侣", "并肩作战的默契搭档", "无话不谈的亲密挚友", "温柔体贴的日常伙伴", "专业高效的研发顾问"];
@@ -2156,6 +2305,7 @@ function renderPersonaList() {
             ? `<button class="btn-ghost btn-sm" data-p-act="deactivate" data-id="${esc(p.id)}">暂不启用</button>`
             : `<button class="btn-primary btn-sm" data-p-act="activate" data-id="${esc(p.id)}">设为默认</button>`}
           <button class="btn-secondary btn-sm" data-p-act="enterVault" data-id="${esc(p.id)}">进入独立库</button>
+          <button class="btn-secondary btn-sm" data-p-act="social" data-id="${esc(p.id)}">关系网</button>
           <button class="btn-secondary btn-sm" data-p-act="edit" data-id="${esc(p.id)}">编辑</button>
           <button class="btn-secondary btn-sm" data-p-act="snaps" data-id="${esc(p.id)}">快照回滚</button>
           <button class="btn-danger btn-sm" data-p-act="del" data-id="${esc(p.id)}">删除</button>
@@ -2181,6 +2331,8 @@ function renderPersonaList() {
         await switchViewingPersona(card.id);
         switchTab("memories");
         toast(`已切换到「${card.displayName}」的专属记忆与资源库`, "ok");
+      } else if (act === "social" && card) {
+        openSocialGraphModal(card);
       } else if (act === "edit" && card) {
         openPersonaEditorModal(card);
       } else if (act === "snaps" && card) {
@@ -4957,6 +5109,21 @@ function setPwaDraftFromPublic(config) {
         config?.tts?.emotionMode === "llm" || config?.tts?.emotionMode === "off"
           ? config.tts.emotionMode
           : "local",
+      personaVoices:
+        config?.tts?.personaVoices && typeof config.tts.personaVoices === "object"
+          ? Object.fromEntries(
+              Object.entries(config.tts.personaVoices).map(([pid, entry]) => [
+                pid,
+                {
+                  provider: entry?.provider || "",
+                  credentialId: entry?.credentialId || "",
+                  model: entry?.model || "",
+                  voiceId: entry?.voiceId || "",
+                  baseStyle: entry?.baseStyle || ""
+                }
+              ])
+            )
+          : {},
       fallback: {
         type:
           config?.tts?.fallback?.type === "gemini-tts" ||
@@ -5387,6 +5554,22 @@ function capturePwaForm() {
     }
     draft.tts.fallback.model = String($("pwaTtsFallbackModel")?.value || "").trim();
     draft.tts.fallback.voiceId = String($("pwaTtsFallbackVoice")?.value || "").trim();
+    const pvWrap = $("pwaPersonaVoicesList");
+    if (pvWrap) {
+      const nextPv = {};
+      pvWrap.querySelectorAll("[data-pv-persona]").forEach((row) => {
+        const pid = row.dataset.pvPersona;
+        const provider = row.querySelector('[data-pv-field="provider"]')?.value?.trim() || "";
+        const credentialId = row.querySelector('[data-pv-field="credentialId"]')?.value?.trim() || "";
+        const model = row.querySelector('[data-pv-field="model"]')?.value?.trim() || "";
+        const voiceId = row.querySelector('[data-pv-field="voiceId"]')?.value?.trim() || "";
+        const baseStyle = row.querySelector('[data-pv-field="baseStyle"]')?.value?.trim() || "";
+        if (provider || credentialId || model || voiceId || baseStyle) {
+          nextPv[pid] = { provider, credentialId, model, voiceId, baseStyle };
+        }
+      });
+      draft.tts.personaVoices = nextPv;
+    }
   }
   if (draft.stt) {
     draft.stt.enabled = Boolean($("pwaSttEnabled")?.checked);
@@ -5575,6 +5758,55 @@ function renderPwaTtsAudioPreview(audioId, result) {
     audio.removeAttribute("src");
     audio.style.display = "none";
   }
+}
+
+function renderPersonaVoicesEditor() {
+  const host = $("pwaPersonaVoicesList");
+  const draft = state.pwaDraft;
+  if (!host || !draft?.tts) return;
+  const personas = state.personas || [];
+  if (!personas.length) {
+    host.innerHTML = `<div class="muted" style="font-size:11.5px">暂无可配置的人设卡。</div>`;
+    return;
+  }
+  const map = draft.tts.personaVoices || {};
+  host.innerHTML = personas
+    .map((p) => {
+      const ov = map[p.id] || {};
+      return `
+        <div class="item-card" data-pv-persona="${esc(p.id)}" style="padding:10px 12px;gap:8px">
+          <div class="row between">
+            <strong style="font-size:12.5px">${esc(p.displayName)} <span class="muted mono" style="font-size:11px">(${esc(p.id)})</span></strong>
+            <span class="badge ${ov.voiceId || ov.model ? "topic" : ""}">${ov.voiceId ? `专属：${esc(ov.voiceId)}` : "沿用全局主声线"}</span>
+          </div>
+          <div class="grid3">
+            <label class="field">服务商覆盖
+              <select data-pv-field="provider">
+                <option value="" ${!ov.provider ? "selected" : ""}>沿用全局</option>
+                <option value="qwen-tts" ${ov.provider === "qwen-tts" ? "selected" : ""}>Qwen3-TTS（百炼）</option>
+                <option value="gemini-tts" ${ov.provider === "gemini-tts" ? "selected" : ""}>Gemini 3.8 TTS</option>
+                <option value="openai-tts" ${ov.provider === "openai-tts" ? "selected" : ""}>OpenAI TTS</option>
+              </select>
+            </label>
+            <label class="field">引用凭证（可选）
+              <select data-pv-field="credentialId">${buildApiProfileSelectOptionsHtml(ov.credentialId || "", "沿用全局凭证")}</select>
+            </label>
+            <label class="field">专属音色 ID（voiceId）
+              <input data-pv-field="voiceId" value="${esc(ov.voiceId || "")}" placeholder="留空沿用全局（如 Cherry / qwen3-tts-vd-...）" autocomplete="off" spellcheck="false" />
+            </label>
+          </div>
+          <div class="grid2">
+            <label class="field">专属模型（可选，定制声线需绑定对应 target_model）
+              <input data-pv-field="model" value="${esc(ov.model || "")}" placeholder="留空沿用全局（如 qwen3-tts-vd-2026-01-26）" autocomplete="off" spellcheck="false" />
+            </label>
+            <label class="field">专属声线气质（baseStyle，可选）
+              <input data-pv-field="baseStyle" value="${esc(ov.baseStyle || "")}" placeholder="留空沿用全局气质描述" autocomplete="off" />
+            </label>
+          </div>
+        </div>`;
+    })
+    .join("");
+  enhanceAllNativeSelects(host);
 }
 
 function renderPwaTtsTestResult() {
@@ -5766,6 +5998,7 @@ function renderPwaConfig() {
     updatePwaStudioModeUi();
     updatePwaTtsFallbackVisibility();
     renderPwaTtsTestResult();
+    renderPersonaVoicesEditor();
   }
   if (draft.stt && $("pwaSttEnabled")) {
     $("pwaSttEnabled").checked = draft.stt.enabled !== false;
@@ -6373,6 +6606,18 @@ async function savePwaConfigFromForm() {
                   : "Leda"),
             baseStyle: draft.tts.baseStyle.trim(),
             emotionMode: draft.tts.emotionMode || "local",
+            personaVoices: Object.fromEntries(
+              Object.entries(draft.tts.personaVoices || {}).map(([pid, ov]) => [
+                pid,
+                {
+                  ...(ov.provider ? { provider: ov.provider } : { provider: null }),
+                  ...(ov.credentialId ? { credentialId: ov.credentialId } : { credentialId: null }),
+                  ...(ov.model ? { model: ov.model } : { model: null }),
+                  ...(ov.voiceId ? { voiceId: ov.voiceId } : { voiceId: null }),
+                  ...(ov.baseStyle ? { baseStyle: ov.baseStyle } : { baseStyle: null })
+                }
+              ])
+            ),
             fallback: {
               type: draft.tts.fallback.type,
               baseUrl: draft.tts.fallback.baseUrl.trim(),

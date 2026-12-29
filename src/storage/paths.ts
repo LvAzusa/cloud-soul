@@ -93,6 +93,11 @@ export function personaGalleryConfigPath(paths: VaultPaths, personaId: string): 
   return resolveWithin(root, "gallery-categories.json");
 }
 
+export function personaSocialGraphPath(paths: VaultPaths, personaId: string): string {
+  const root = personaRootDir(paths, personaId);
+  return resolveWithin(root, "social-links.json");
+}
+
 export function blobLocalPath(paths: VaultPaths, personaId: string, sha256: string): string {
   assertValidPersonaId(personaId);
   const shard = sha256.slice(0, 2);

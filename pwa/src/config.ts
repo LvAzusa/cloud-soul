@@ -72,6 +72,16 @@ export interface PwaTtsFallbackConfig {
   model?: string;
 }
 
+export interface PwaPersonaVoiceOverride {
+  provider?: PwaTtsProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  credentialId?: string;
+  model?: string;
+  voiceId?: string;
+  baseStyle?: string;
+}
+
 export interface PwaTtsConfig {
   enabled: boolean;
   autoPlay: boolean;
@@ -83,6 +93,7 @@ export interface PwaTtsConfig {
   baseStyle?: string;
   emotionMode: PwaTtsEmotionMode;
   fallback?: PwaTtsFallbackConfig;
+  personaVoices?: Record<string, PwaPersonaVoiceOverride>;
 }
 
 export interface PwaSttConfig {
@@ -379,6 +390,33 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
   const emotionMode: PwaTtsEmotionMode =
     rawEmotion === "llm" || rawEmotion === "off" ? rawEmotion : "local";
 
+  const rawPersonaVoices = isRecord(ttsRaw?.personaVoices) ? ttsRaw!.personaVoices : null;
+  const personaVoices: Record<string, PwaPersonaVoiceOverride> = {};
+  if (rawPersonaVoices) {
+    for (const [pid, rawEntry] of Object.entries(rawPersonaVoices)) {
+      const cleanPid = pid.trim();
+      if (!cleanPid || !isRecord(rawEntry)) continue;
+      const pRaw = text(rawEntry.provider);
+      const oProvider: PwaTtsProvider | undefined =
+        pRaw === "gemini-tts" || pRaw === "qwen-tts" || pRaw === "openai-tts" ? pRaw : undefined;
+      const oBaseUrl = text(rawEntry.baseUrl).replace(/\/+$/, "");
+      const oApiKey = typeof rawEntry.apiKey === "string" ? rawEntry.apiKey.trim() : "";
+      const oModel = text(rawEntry.model);
+      const oVoiceId = text(rawEntry.voiceId);
+      const oBaseStyle = text(rawEntry.baseStyle);
+      if (oProvider || oBaseUrl || oApiKey || oModel || oVoiceId || oBaseStyle) {
+        personaVoices[cleanPid] = {
+          ...(oProvider ? { provider: oProvider } : {}),
+          ...(oBaseUrl ? { baseUrl: oBaseUrl } : {}),
+          ...(oApiKey ? { apiKey: oApiKey } : {}),
+          ...(oModel ? { model: oModel } : {}),
+          ...(oVoiceId ? { voiceId: oVoiceId } : {}),
+          ...(oBaseStyle ? { baseStyle: oBaseStyle } : {})
+        };
+      }
+    }
+  }
+
   const tts: PwaTtsConfig | undefined = ttsRaw
     ? {
         enabled: ttsRaw.enabled === true,
@@ -400,6 +438,7 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
           defaultVoiceFor(provider),
         baseStyle: text(ttsRaw.baseStyle),
         emotionMode,
+        ...(Object.keys(personaVoices).length > 0 ? { personaVoices } : {}),
         fallback: {
           type: fallbackType,
           baseUrl: legacyMigrated ? "" : text(ttsFallbackRaw.baseUrl).replace(/\/+$/, ""),
@@ -837,6 +876,28 @@ export function resolveWebPushConfig(config: PwaRuntimeConfig): PwaWebPushConfig
     cooldownMinutes: raw ? boundedNumber(raw.cooldownMinutes, 300, 30, 1440) : 300,
     timezoneOffsetMinutes: raw ? boundedNumber(raw.timezoneOffsetMinutes, 480, -720, 840) : 480,
     ...(raw?.activePersonaId?.trim() ? { activePersonaId: raw.activePersonaId.trim() } : {})
+  };
+}
+
+/** Merge per-persona voice override cleanly onto global TTS config for speaking as a specific persona. */
+export function resolvePersonaTtsConfig(
+  tts: PwaTtsConfig | undefined,
+  personaId?: string
+): PwaTtsConfig | undefined {
+  if (!tts) return undefined;
+  const pid = typeof personaId === "string" ? personaId.trim() : "";
+  const override = pid && tts.personaVoices ? tts.personaVoices[pid] : undefined;
+  if (!override) return tts;
+  const nextProvider = override.provider || tts.provider;
+  const sameProvider = nextProvider === tts.provider;
+  return {
+    ...tts,
+    provider: nextProvider,
+    baseUrl: override.baseUrl !== undefined ? override.baseUrl : sameProvider ? tts.baseUrl : "",
+    apiKey: override.apiKey ? override.apiKey : sameProvider ? tts.apiKey : tts.apiKey,
+    model: override.model || tts.model,
+    voiceId: override.voiceId || tts.voiceId,
+    baseStyle: override.baseStyle !== undefined ? override.baseStyle : tts.baseStyle
   };
 }
 

@@ -12,7 +12,7 @@ import {
 } from "./theme-studio.js";
 
 const TAB_META = {
-  chat: { title: "对话", subtitle: "随时续上云端记忆与对话" },
+  chat: { title: "消息", subtitle: "好友私聊 · 多人设群聊" },
   journal: { title: "手记", subtitle: "多端零冲突回忆时间轴" },
   gallery: { title: "资源库", subtitle: "轻缩略图秒开 · 点击查看原图" },
   status: { title: "我的", subtitle: "人设羁绊、主题外观与云端金库" }
@@ -126,7 +126,24 @@ const state = {
   quickMoodSelection: new Set(),
   editingCategoryId: null,
 
-  // Chat
+  // Chat & Social Hub (Proposal A)
+  chatMode: "dm", // "hub" | "dm" | "group"
+  bootedRoom: false,
+  socialHub: null, // { friends: [], groups: [] }
+  socialHubLoading: false,
+  hubFilter: "all", // "all" | "dm" | "group"
+  hubQuery: "",
+  activeGroupId: "",
+  activeGroup: null,
+  groupStreaming: null, // { controller, groupId, activeMessageId }
+  quotedMessage: null, // { id, speakerName, excerpt }
+  bubbleMenu: null, // { msgId, mode, bubbleEl }
+  memoryTargetPersonaId: "",
+  socialGraphUi: { personaId: "", links: [], relationship: null, loading: false, saving: false, summarizing: false },
+  groupAvatarDraft: { blob: null, previewUrl: "", clearRequested: false },
+  groupMemoryUi: { groupId: "", selectedIds: new Set(), drafting: false, saving: false },
+
+  // Chat sessions
   sessions: [],
   activeSessionId: "",
   sessionsPersonaId: "",
@@ -1678,6 +1695,21 @@ function updateTopBarSubtitle() {
   const subtitleEl = document.getElementById("pageSubtitle");
   if (!subtitleEl) return;
   if (state.currentTab === "chat") {
+    if (state.chatMode === "hub") {
+      subtitleEl.classList.remove("is-daily-status");
+      subtitleEl.title = "";
+      const fc = (state.socialHub?.friends || state.personas || []).length;
+      const gc = (state.socialHub?.groups || []).length;
+      subtitleEl.textContent = `${fc} 位好友 · ${gc} 个群聊`;
+      return;
+    }
+    if (state.chatMode === "group" && state.activeGroup) {
+      subtitleEl.classList.remove("is-daily-status");
+      subtitleEl.title = "";
+      const names = (state.activeGroup.memberPersonaIds || []).map((pid) => personaDisplayName(pid));
+      subtitleEl.textContent = names.length ? names.join("、") : "多人设群聊";
+      return;
+    }
     const dailyLine = activeDailyStatusLine();
     if (dailyLine) {
       subtitleEl.textContent = dailyLine;
@@ -2079,25 +2111,52 @@ function extractLegacyInlineStickers(msg) {
   return { text: cleaned.trim(), stickers: existingStickers };
 }
 
+function renderQuoteRefHtml(quote) {
+  if (!quote || !quote.excerpt) return "";
+  return `<div class="msg-quote-ref">
+    ${quote.speakerName ? `<strong>${escapeHtml(quote.speakerName)}</strong>` : ""}
+    <span>${escapeHtml(truncate(quote.excerpt, 120))}</span>
+  </div>`;
+}
+
+function renderAutoMemoriesHtml(msg, speakerName = "") {
+  const list = Array.isArray(msg?.autoMemories) ? msg.autoMemories : [];
+  if (list.length === 0) return "";
+  const prefix = speakerName ? `${speakerName} ` : "";
+  return list
+    .map(
+      (m) =>
+        `<div class="auto-memory-whisper" title="${escapeHtml(m.title)}">${svgIcon("sparkles")}<span>${escapeHtml(prefix)}已自动记入私人手记：${escapeHtml(truncate(m.title, 28))}</span></div>`
+    )
+    .join("");
+}
+
+function shouldShowVoiceCapsule(msg) {
+  if (!msg || !msg.id) return false;
+  return (
+    state.ttsPlayingId === msg.id ||
+    state.ttsLoadingId === msg.id ||
+    Boolean(state.ttsProgress[msg.id]?.duration)
+  );
+}
+
 function messageHtml(msg) {
   if (msg.role === "user") {
     const images = (msg.images || []).map(messageImageHtml).join("");
     const stickers = messageStickersHtml(msg);
-    const hasBubbleBody = Boolean(images) || Boolean((msg.content || "").trim());
+    const quoteHtml = renderQuoteRefHtml(msg.quote);
+    const hasBubbleBody = Boolean(images) || Boolean((msg.content || "").trim()) || Boolean(quoteHtml);
     return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
       ${
         hasBubbleBody
-          ? `<div class="msg-bubble user-bubble">
+          ? `<div class="msg-bubble user-bubble" data-msg-bubble="${escapeHtml(msg.id)}">
+        ${quoteHtml}
         ${images ? `<div class="msg-attachments">${images}</div>` : ""}
         ${msg.content ? `<div class="msg-text">${escapeHtml(msg.content)}</div>` : ""}
       </div>`
           : ""
       }
       ${stickers}
-      <div class="msg-actions">
-        <button type="button" class="msg-action" data-chat-action="copy">复制</button>
-        <button type="button" class="msg-action" data-chat-action="edit-resend">编辑重发</button>
-      </div>
     </article>`;
   }
 
@@ -2129,7 +2188,8 @@ function messageHtml(msg) {
   const errorHtml =
     msg.error && !msg.partial ? `<div class="msg-error">${escapeHtml(msg.error)}</div>` : "";
   const stickersHtml = messageStickersHtml({ ...msg, stickers: resolvedMsg.stickers });
-  const voiceHtml = !isStreaming ? renderVoiceCapsule(msg, resolvedMsg.text) : "";
+  const autoMemHtml = !isStreaming ? renderAutoMemoriesHtml(msg) : "";
+  const voiceHtml = !isStreaming && shouldShowVoiceCapsule(msg) ? renderVoiceCapsule(msg, resolvedMsg.text) : "";
   return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
     ${reasoningHtml}
     ${
@@ -2138,14 +2198,11 @@ function messageHtml(msg) {
         : ""
     }
     ${stickersHtml}
+    ${autoMemHtml}
     ${voiceHtml}
     ${errorHtml}
     ${partialHtml}
     ${renderProposalCard(msg)}
-    <div class="msg-actions">
-      <button type="button" class="msg-action" data-chat-action="copy">复制</button>
-      <button type="button" class="msg-action" data-chat-action="regenerate">重新生成</button>
-    </div>
   </article>`;
 }
 
@@ -2347,7 +2404,11 @@ async function fetchOrCacheTtsBlob(personaId, text) {
   const res = await api("/api/tts", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text, localHour: new Date().getHours() })
+    body: JSON.stringify({
+      text,
+      ...(personaId ? { personaId } : {}),
+      localHour: new Date().getHours()
+    })
   });
   const ct = (res.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json")) {
@@ -2398,10 +2459,26 @@ async function fetchOrCacheTtsBlob(personaId, text) {
   return { ok: true, blob, track, mood };
 }
 
+function ensureVoiceCapsuleMounted(msg) {
+  if (!msg || !msg.id) return;
+  if (document.querySelector(`[data-voice-capsule="${msg.id}"]`)) return;
+  const bubble = document.querySelector(`[data-msg-bubble="${msg.id}"]`);
+  if (!bubble) return;
+  const html = renderVoiceCapsule(msg, msg.content || "");
+  if (!html) return;
+  const temp = document.createElement("div");
+  temp.innerHTML = html;
+  const el = temp.firstElementChild;
+  if (el) bubble.insertAdjacentElement("afterend", el);
+}
+
 async function toggleMessageTts(msg, opts = {}) {
   if (!msg || !msg.id) return;
   const cap = voiceCapabilities();
-  if (!cap.ttsEnabled) return;
+  if (!cap.ttsEnabled) {
+    if (!opts.silentOnFail) showToast("尚未启用云端语音，请在桌面端控制台配置声音引擎");
+    return;
+  }
 
   if (state.ttsPlayingId === msg.id) {
     stopActiveTtsPlayback();
@@ -2416,10 +2493,12 @@ async function toggleMessageTts(msg, opts = {}) {
   const prevLoading = state.ttsLoadingId;
   state.ttsLoadingId = msg.id;
   if (prevLoading) updateVoiceCapsuleDom(prevLoading);
+  ensureVoiceCapsuleMounted(msg);
   updateVoiceCapsuleDom(msg.id);
 
   try {
-    const result = await fetchOrCacheTtsBlob(state.activePersonaId, text);
+    const targetPersonaId = msg.speakerPersonaId || state.activePersonaId;
+    const result = await fetchOrCacheTtsBlob(targetPersonaId, text);
     if (state.ttsLoadingId !== msg.id) return;
     state.ttsLoadingId = "";
 
@@ -2765,6 +2844,10 @@ function renderRollingSummaryBanner(session) {
 }
 
 function renderChatFeed() {
+  if (state.chatMode === "group") {
+    renderGroupFeed();
+    return;
+  }
   const feed = document.getElementById("chatFeed");
   const session = currentSession();
   const messages = session ? session.messages : [];
@@ -2851,10 +2934,23 @@ function hideChatStatus() {
 }
 
 function renderChatAll() {
+  syncChatViewLayout();
+  if (state.chatMode === "hub") {
+    renderSocialHub();
+    return;
+  }
+  if (state.chatMode === "group") {
+    renderGroupUtilityBar();
+    renderChatQuoteBar();
+    renderGroupFeed();
+    return;
+  }
   renderSessionMenu();
   renderEndpointSelector();
+  renderDmGroupSyncBar();
   renderHandoffStrip();
   renderAttachmentBar();
+  renderChatQuoteBar();
   renderChatFeed();
   const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
   document.getElementById("chkSaveAttachments").disabled = !allowUpload;
@@ -2981,6 +3077,18 @@ function handleChatEvent(ev, assistant, streamMeta) {
       flushStreamingMessageDom();
       assistant.memoryProposal = { proposal: ev.proposal, state: "pending" };
       renderChatFeed();
+      break;
+    }
+    case "memory_auto_saved": {
+      flushStreamingMessageDom();
+      if (ev.memory && ev.memory.title) {
+        if (!Array.isArray(assistant.autoMemories)) assistant.autoMemories = [];
+        if (!assistant.autoMemories.some((m) => m.id === ev.memory.id)) {
+          assistant.autoMemories.push(ev.memory);
+        }
+        renderChatFeed();
+        refreshVault().catch(() => undefined);
+      }
       break;
     }
     case "partial_error": {
@@ -3198,8 +3306,18 @@ async function sendStickerMessage(asset) {
 }
 
 async function sendChatMessage(text) {
-  if (state.streaming) return;
+  if (isAnyStreaming()) return;
+  if (state.chatMode === "group") {
+    await sendGroupChatMessage({ text });
+    return;
+  }
   const session = ensureSession();
+  const quote = state.quotedMessage ? { ...state.quotedMessage } : null;
+  state.quotedMessage = null;
+  renderChatQuoteBar();
+  const contentWithQuote = quote
+    ? `> 引用 ${quote.speakerName || "消息"}：${quote.excerpt}\n\n${text}`
+    : text;
   const attachments = state.pendingAttachments.map((a) => ({
     dataUrl: a.dataUrl,
     name: a.name || "图片",
@@ -3221,8 +3339,9 @@ async function sendChatMessage(text) {
   const userMsg = {
     id: uid("u"),
     role: "user",
-    content: text,
+    content: contentWithQuote,
     ts: Date.now(),
+    ...(quote ? { quote } : {}),
     ...(attachments.length > 0 ? { images: attachments } : {})
   };
   session.messages.push(userMsg);
@@ -4322,8 +4441,15 @@ function renderMemoryAssetPicker() {
 
 function openMemoryModal(prefill = {}) {
   state.editingMemoryId = prefill.id || null;
+  state.memoryTargetPersonaId = prefill.targetPersonaId || "";
   document.getElementById("memEditId").value = prefill.id || "";
-  document.getElementById("memoryModalTitle").textContent = prefill.id ? "编辑云端记忆" : "写入云端回忆";
+  const targetLabel =
+    state.memoryTargetPersonaId && state.memoryTargetPersonaId !== state.activePersonaId
+      ? `（存入 ${personaDisplayName(state.memoryTargetPersonaId)}）`
+      : "";
+  document.getElementById("memoryModalTitle").textContent = prefill.id
+    ? "编辑云端记忆"
+    : `写入云端回忆${targetLabel}`;
   document.getElementById("memTitle").value = prefill.title || `${localStampNow()} `;
   document.getElementById("memLayer").value = prefill.layer || "journal";
   document.getElementById("memTopic").value = prefill.topic || "";
@@ -4348,6 +4474,7 @@ function closeMemoryModal() {
   closeModal("memoryModal");
   state.editingMemoryId = null;
   state.memoryDraftContext = null;
+  state.memoryTargetPersonaId = "";
   document.getElementById("memEditId").value = "";
 }
 
@@ -5916,6 +6043,7 @@ function currentTabId() {
 }
 
 function switchTab(tabId) {
+  const wasSameChatTab = state.currentTab === "chat" && tabId === "chat";
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
@@ -5923,14 +6051,12 @@ function switchTab(tabId) {
     panel.classList.toggle("active", panel.id === `tab-${tabId}`);
   });
   state.currentTab = tabId;
-  const meta = TAB_META[tabId];
-  if (meta) {
-    document.getElementById("pageTitle").textContent =
-      tabId === "chat" && state.vault?.persona
-        ? state.vault.persona.displayName || state.vault.persona.name
-        : meta.title;
-    updateTopBarSubtitle();
+  closeBubbleActionMenu();
+  if (wasSameChatTab && state.chatMode !== "hub") {
+    enterSocialHub();
+    return;
   }
+  updateTopBarForMode();
   updateTabIndicator();
   if (tabId !== "chat") {
     closeSessionMenu();
@@ -5938,7 +6064,7 @@ function switchTab(tabId) {
   }
   requestAnimationFrame(() => {
     updateMemorySegmentIndicator();
-    if (tabId === "chat" && currentSession()?.messages?.length) scrollFeedToBottom();
+    if (tabId === "chat" && state.chatMode !== "hub") scrollFeedToBottom();
   });
 }
 
@@ -6074,9 +6200,7 @@ function renderPersonaHeader() {
     if (sidebarBond) sidebarBond.hidden = true;
   }
 
-  if (currentTabId() === "chat") {
-    document.getElementById("pageTitle").textContent = displayName;
-  }
+  updateTopBarForMode();
 }
 
 function renderAll() {
@@ -6160,6 +6284,12 @@ async function loadVaultData() {
     renderAll();
     syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
     ensureDailyStatus().catch(() => undefined);
+    if (!state.bootedRoom) {
+      state.bootedRoom = true;
+      restoreInitialChatRoom().catch(() => undefined);
+    } else {
+      loadSocialHub({ silent: true }).catch(() => undefined);
+    }
     return true;
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) {
@@ -6623,8 +6753,7 @@ function setupEvents() {
     const article = btn.closest(".msg");
     const messageId = article?.dataset.msgId;
     if (!messageId) return;
-    const session = currentSession();
-    const msg = session?.messages.find((m) => m.id === messageId);
+    const msg = findActiveRoomMessage(messageId);
     if (!msg) return;
     const action = btn.dataset.chatAction;
     if (action === "copy") {
@@ -6704,8 +6833,12 @@ function setupEvents() {
       state.streaming.controller.abort();
       return;
     }
+    if (state.groupStreaming) {
+      state.groupStreaming.controller.abort();
+      return;
+    }
     const text = input.value.trim();
-    const hasAttachments = state.pendingAttachments.length > 0;
+    const hasAttachments = state.chatMode === "dm" && state.pendingAttachments.length > 0;
     if (!text && !hasAttachments) return;
     input.value = "";
     autoResizeChatInput();
@@ -6988,12 +7121,13 @@ function setupEvents() {
     submitBtn.disabled = true;
     const originalLabel = submitBtn.textContent;
     submitBtn.textContent = "同步中...";
+    const targetPid = state.memoryTargetPersonaId || state.activePersonaId;
     try {
       const res = await api("/api/memories", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          personaId: state.activePersonaId,
+          personaId: targetPid,
           ...(state.editingMemoryId ? { id: state.editingMemoryId } : {}),
           title,
           content,
@@ -7762,6 +7896,10 @@ function setupEvents() {
     }
     if (e.key !== "Escape") return;
     if (loginOpen) return; // login must stay
+    if (state.bubbleMenu) {
+      closeBubbleActionMenu();
+      return;
+    }
     if (isSessionMenuOpen()) {
       closeSessionMenu();
       return;
@@ -7773,6 +7911,9 @@ function setupEvents() {
     }
     const closers = [
       ["themeModal", () => closeModal("themeModal")],
+      ["groupMemoryModal", closeGroupMemoryModal],
+      ["socialGraphModal", closeSocialGraphModal],
+      ["groupModal", closeGroupModal],
       ["stickerMoodModal", closeStickerMoodModal],
       ["categoryModal", closeCategoryModal],
       ["batchUploadModal", closeBatchUploadModal],
@@ -7792,6 +7933,7 @@ function setupEvents() {
     }
   });
 
+  setupSocialAndLongPressEvents();
   setupSheetGestures();
   setupViewportTracking();
   setupWebPushEvents();
@@ -8059,7 +8201,11 @@ async function applyPendingPushDeepLink(override) {
       selectSession(match.id);
     }
   }
+  state.chatMode = "dm";
+  state.activeGroupId = "";
+  state.activeGroup = null;
   switchTab("chat");
+  renderChatAll();
   scrollFeedToBottom();
   try {
     if (window.location.search.includes("sessionId=") || window.location.search.includes("personaId=")) {
@@ -8089,6 +8235,1989 @@ function setupWebPushEvents() {
       }
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Proposal A · 星云消息流 (Social Hub), Group Chat, Relationship Graph &
+// Clean 3x2 Long-Press Bubble Secondary Action Panel
+// ---------------------------------------------------------------------------
+
+function isAnyStreaming() {
+  return Boolean(state.streaming || state.groupStreaming);
+}
+
+function findActiveRoomMessage(messageId) {
+  if (!messageId) return null;
+  if (state.chatMode === "group") {
+    return (state.activeGroup?.messages || []).find((m) => m.id === messageId) || null;
+  }
+  const session = currentSession();
+  return (session?.messages || []).find((m) => m.id === messageId) || null;
+}
+
+function personaDisplayName(personaId) {
+  if (!personaId) return "好友";
+  if (state.vault?.persona?.id === personaId) {
+    return state.vault.persona.displayName || state.vault.persona.name || personaId;
+  }
+  const fromHub = (state.socialHub?.friends || []).find((f) => f.id === personaId);
+  if (fromHub) return fromHub.displayName || fromHub.name || personaId;
+  const fromList = (state.personas || []).find((p) => p.id === personaId);
+  if (fromList) return fromList.displayName || fromList.name || personaId;
+  return personaId;
+}
+
+function personaAvatarThumbSrc(personaId) {
+  if (!personaId) return "";
+  if (state.vault?.persona?.id === personaId) {
+    const asset = activeDisplayAvatarAsset();
+    return asset ? thumbUrl(asset) : "";
+  }
+  const fromHub = (state.socialHub?.friends || []).find((f) => f.id === personaId);
+  if (fromHub?.avatarSha256 && ASSET_SHA256_RE.test(fromHub.avatarSha256)) {
+    return thumbUrl({ personaId, sha256: fromHub.avatarSha256 });
+  }
+  return "";
+}
+
+function personaAvatarInnerHtml(personaId) {
+  const src = personaAvatarThumbSrc(personaId);
+  if (src) {
+    return `<img src="${escapeHtml(src)}" alt="${escapeHtml(personaDisplayName(personaId))}" loading="lazy" />`;
+  }
+  const name = personaDisplayName(personaId);
+  const initial = (name || "?").trim().slice(0, 1).toUpperCase();
+  return initial ? `<span style="font-size:12px;font-weight:700">${escapeHtml(initial)}</span>` : svgIcon("sparkles", "avatar-fallback");
+}
+
+function groupAvatarUrl(sha256) {
+  const s = typeof sha256 === "string" ? sha256.trim() : "";
+  if (!ASSET_SHA256_RE.test(s)) return "";
+  return `/api/groups/avatars/${encodeURIComponent(s.toLowerCase())}`;
+}
+
+function renderGroupAvatarHtml(group, opts = {}) {
+  const src = group?.avatarSha256 ? groupAvatarUrl(group.avatarSha256) : "";
+  if (src) {
+    if (opts.bareImg) {
+      return `<img src="${escapeHtml(src)}" alt="${escapeHtml(group.name || "群头像")}" loading="lazy" />`;
+    }
+    return `<div class="hub-avatar-custom"><img src="${escapeHtml(src)}" alt="${escapeHtml(group.name || "群头像")}" loading="lazy" /></div>`;
+  }
+  return renderGroupCollageHtml(group?.memberPersonaIds || []);
+}
+
+function renderGroupCollageHtml(memberIds) {
+  const picks = (memberIds || []).slice(0, 4);
+  const cells = picks
+    .map((pid) => {
+      const src = personaAvatarThumbSrc(pid);
+      if (src) {
+        return `<span class="hub-avatar-collage-cell"><img src="${escapeHtml(src)}" alt="${escapeHtml(personaDisplayName(pid))}" loading="lazy" /></span>`;
+      }
+      const ch = personaDisplayName(pid).slice(0, 1);
+      return `<span class="hub-avatar-collage-cell">${escapeHtml(ch)}</span>`;
+    })
+    .join("");
+  return `<div class="hub-avatar-collage" aria-hidden="true">${cells}</div>`;
+}
+
+function formatHubTime(ts) {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const pad = (n) => String(n).padStart(2, "0");
+  if (sameDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+function updateTopBarForMode() {
+  const backBtn = document.getElementById("btnBackToHub");
+  const titleEl = document.getElementById("pageTitle");
+  const bondPill = document.getElementById("bondPill");
+  const bondText = document.getElementById("bondPillText");
+  const mobileAvatar = document.getElementById("mobileAvatar");
+
+  const inChatTab = state.currentTab === "chat";
+  if (backBtn) {
+    backBtn.hidden = !(inChatTab && (state.chatMode === "dm" || state.chatMode === "group"));
+  }
+
+  if (!inChatTab) {
+    const meta = TAB_META[state.currentTab];
+    if (titleEl && meta) titleEl.textContent = meta.title;
+    renderAvatar(mobileAvatar, activeDisplayAvatarAsset());
+    updateTopBarSubtitle();
+    return;
+  }
+
+  if (state.chatMode === "hub") {
+    if (titleEl) titleEl.textContent = "消息";
+    renderAvatar(mobileAvatar, activeDisplayAvatarAsset());
+    if (bondPill) bondPill.hidden = true;
+    updateTopBarSubtitle();
+    return;
+  }
+
+  if (state.chatMode === "group" && state.activeGroup) {
+    if (titleEl) titleEl.textContent = state.activeGroup.name || "群聊";
+    if (mobileAvatar) {
+      mobileAvatar.innerHTML = renderGroupAvatarHtml(state.activeGroup, { bareImg: true });
+    }
+    if (bondPill && bondText) {
+      const cnt = (state.activeGroup.memberPersonaIds || []).length;
+      bondText.textContent = `群聊 · ${cnt} 位成员`;
+      bondPill.hidden = false;
+    }
+    updateTopBarSubtitle();
+    return;
+  }
+
+  // DM mode
+  const p = state.vault?.persona;
+  if (titleEl) titleEl.textContent = p ? p.displayName || p.name : "对话";
+  renderAvatar(mobileAvatar, activeDisplayAvatarAsset());
+  if (p?.relationship && bondPill && bondText) {
+    const rel = p.relationship;
+    const parts = [];
+    if (rel.relationshipLabel) parts.push(rel.relationshipLabel);
+    if (rel.intimacy !== undefined && rel.intimacy !== null) parts.push(String(rel.intimacy));
+    bondText.textContent = parts.join(" · ") || "羁绊";
+    bondPill.hidden = false;
+  } else if (bondPill) {
+    bondPill.hidden = true;
+  }
+  updateTopBarSubtitle();
+}
+
+function syncChatViewLayout() {
+  const hubView = document.getElementById("chatHubView");
+  const roomView = document.getElementById("chatRoomView");
+  const dmBar = document.getElementById("dmUtilityBar");
+  const grpBar = document.getElementById("groupUtilityBar");
+  const syncBar = document.getElementById("dmGroupSyncBar");
+  const handoffAuto = document.getElementById("handoffAutoBar");
+  const handoffNotice = document.getElementById("handoffNoticeCard");
+  const addBtn = document.getElementById("btnComposerAdd");
+  const composerTools = document.getElementById("composerTools");
+  const input = document.getElementById("chatInput");
+
+  const isHub = state.chatMode === "hub";
+  const isGroup = state.chatMode === "group";
+
+  if (hubView) hubView.hidden = !isHub;
+  if (roomView) roomView.hidden = isHub;
+  if (dmBar) dmBar.hidden = isGroup;
+  if (grpBar) grpBar.hidden = !isGroup;
+  if (syncBar && isGroup) syncBar.hidden = true;
+  if (handoffAuto && isGroup) handoffAuto.hidden = true;
+  if (handoffNotice && isGroup) handoffNotice.hidden = true;
+  if (addBtn) addBtn.hidden = isGroup;
+  if (composerTools && isGroup) composerTools.hidden = true;
+  if (input) {
+    input.placeholder = isGroup
+      ? "在群里说句话，或点击上方 @成员 指定接话..."
+      : "发一句话开始对话...";
+  }
+  updateTopBarForMode();
+}
+
+async function loadSocialHub(opts = {}) {
+  if (!state.health?.r2Bound) return null;
+  state.socialHubLoading = true;
+  if (!opts.silent && state.chatMode === "hub") renderSocialHub();
+  try {
+    const tz = localTimezoneOffsetMinutes();
+    const res = await api(`/api/social-hub?tzOffset=${encodeURIComponent(String(tz))}`);
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || !data.ok) return null;
+    state.socialHub = {
+      friends: Array.isArray(data.friends) ? data.friends : [],
+      groups: Array.isArray(data.groups) ? data.groups : []
+    };
+    if (state.chatMode === "hub") renderSocialHub();
+    if (state.chatMode === "group") renderGroupFeed();
+    updateTopBarForMode();
+    return state.socialHub;
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) console.error("loadSocialHub failed", err);
+    return null;
+  } finally {
+    state.socialHubLoading = false;
+  }
+}
+
+async function restoreInitialChatRoom() {
+  const lastRoom = storageGet("cs_last_room") || "";
+  const hubPromise = loadSocialHub({ silent: true });
+  if (lastRoom === "hub") {
+    state.chatMode = "hub";
+    renderChatAll();
+    await hubPromise;
+    renderSocialHub();
+    return;
+  }
+  if (lastRoom.startsWith("group:")) {
+    const gid = lastRoom.slice(6).trim();
+    if (gid) {
+      await hubPromise;
+      const ok = await openGroupRoom(gid, { silentFallback: true });
+      if (ok) return;
+    }
+  }
+  state.chatMode = "dm";
+  storageSet("cs_last_room", `dm:${state.activePersonaId}`);
+  renderChatAll();
+  await hubPromise;
+}
+
+function enterSocialHub() {
+  if (isAnyStreaming()) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  closeBubbleActionMenu();
+  closeSessionMenu();
+  closeStickerTray();
+  clearQuotedMessage();
+  state.chatMode = "hub";
+  storageSet("cs_last_room", "hub");
+  renderChatAll();
+  loadSocialHub({ silent: Boolean(state.socialHub) }).catch(() => undefined);
+}
+
+async function openFriendDm(personaId) {
+  if (isAnyStreaming()) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  closeBubbleActionMenu();
+  clearQuotedMessage();
+  state.activeGroupId = "";
+  state.activeGroup = null;
+  state.chatMode = "dm";
+  if (personaId && personaId !== state.activePersonaId) {
+    await switchPersona(personaId);
+  }
+  storageSet("cs_last_room", `dm:${state.activePersonaId}`);
+  renderChatAll();
+  requestAnimationFrame(() => scrollFeedToBottom());
+}
+
+async function openGroupRoom(groupId, opts = {}) {
+  if (!groupId) return false;
+  if (isAnyStreaming()) {
+    showToast("模型正在生成，请先停止");
+    return false;
+  }
+  closeBubbleActionMenu();
+  closeSessionMenu();
+  closeStickerTray();
+  clearQuotedMessage();
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(groupId)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.group) {
+      if (!opts.silentFallback) showToast(data.error || "加载群聊失败");
+      return false;
+    }
+    state.activeGroupId = data.group.id;
+    state.activeGroup = data.group;
+    state.chatMode = "group";
+    storageSet("cs_last_room", `group:${data.group.id}`);
+    hideChatStatus();
+    renderChatAll();
+    requestAnimationFrame(() => scrollFeedToBottom());
+    return true;
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError) && !opts.silentFallback) {
+      showToast(`打开群聊失败：${err.message || err}`);
+    }
+    return false;
+  }
+}
+
+function renderSocialHub() {
+  const stripEl = document.getElementById("socialFriendStrip");
+  const listEl = document.getElementById("socialHubList");
+  const metaEl = document.getElementById("hubMetaText");
+  if (!stripEl || !listEl) return;
+
+  const friends =
+    state.socialHub?.friends ||
+    (state.personas || []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      displayName: p.displayName || p.name,
+      description: p.description || "",
+      relationship: p.relationship,
+      lastUpdatedAt: Date.parse(p.updatedAt || "") || 0,
+      socialLinksCount: 0
+    }));
+  const groups = state.socialHub?.groups || [];
+
+  if (metaEl) {
+    metaEl.textContent = `${friends.length} 位好友 · ${groups.length} 个群聊 · 点好友私聊或拉群互动`;
+  }
+
+  document.querySelectorAll("#hubFilterPills [data-hub-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.hubFilter === state.hubFilter);
+  });
+
+  // Top online friend avatar strip + relationship graph shortcut
+  const friendStripHtml = friends
+    .map((f) => {
+      const isCurrent = f.id === state.activePersonaId;
+      const statusLabel = f.dailyStatusSlotLabel
+        ? f.dailyStatusSlotLabel
+        : f.relationship?.mood || (f.socialLinksCount > 0 ? `${f.socialLinksCount} 关系` : "在线");
+      return `<button type="button" class="hub-friend-pill" data-open-dm="${escapeHtml(f.id)}" title="${escapeHtml(f.dailyStatusText || f.displayName)}">
+        <span class="hub-friend-avatar-wrap">
+          <span class="avatar-ring hub-friend-avatar ${isCurrent ? "is-active" : ""}">${personaAvatarInnerHtml(f.id)}</span>
+          <span class="hub-online-dot" aria-hidden="true"></span>
+        </span>
+        <span class="hub-friend-name">${escapeHtml(f.displayName || f.name)}</span>
+        <span class="hub-friend-status">${escapeHtml(truncate(statusLabel, 8))}</span>
+      </button>`;
+    })
+    .join("");
+  const graphShortcutHtml = `<button type="button" class="hub-friend-pill" data-open-social-graph="1" title="编辑人设间关系网">
+    <span class="hub-friend-avatar-wrap">
+      <span class="avatar-ring hub-friend-avatar is-action">${svgIcon("network")}</span>
+    </span>
+    <span class="hub-friend-name">关系网</span>
+    <span class="hub-friend-status">人设关系</span>
+  </button>`;
+  stripEl.innerHTML = friendStripHtml + graphShortcutHtml;
+
+  // Unified conversation stream
+  const q = state.hubQuery.trim().toLowerCase();
+  const rows = [];
+
+  if (state.hubFilter === "all" || state.hubFilter === "group") {
+    for (const g of groups) {
+      const memberNames = (g.memberPersonaIds || []).map((id) => personaDisplayName(id)).join(" ");
+      const hay = `${g.name} ${g.lastPreview || ""} ${g.scenePrompt || ""} ${memberNames}`.toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      rows.push({
+        kind: "group",
+        pinned: Boolean(g.pinned),
+        updatedAt: g.updatedAt || g.createdAt || 0,
+        data: g
+      });
+    }
+  }
+
+  if (state.hubFilter === "all" || state.hubFilter === "dm") {
+    for (const f of friends) {
+      const hay = `${f.displayName} ${f.name} ${f.lastPreview || ""} ${f.dailyStatusText || ""} ${f.description || ""}`.toLowerCase();
+      if (q && !hay.includes(q)) continue;
+      rows.push({
+        kind: "dm",
+        pinned: false,
+        updatedAt: f.lastUpdatedAt || 0,
+        data: f
+      });
+    }
+  }
+
+  rows.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+
+  if (rows.length === 0) {
+    if (state.hubFilter === "group") {
+      listEl.innerHTML = `<div class="empty-card">
+        <div class="star-badge">${svgIcon("users")}</div>
+        <h2>还没有多人设群聊</h2>
+        <p>点右上角「发起群聊」，把 2 位以上好友拉进同一个房间，基于各自独立关系网自然接梗互动。</p>
+        <button type="button" class="btn-primary btn-sm" data-trigger-create-group="1">发起第一个群聊</button>
+      </div>`;
+    } else {
+      listEl.innerHTML = `<div class="empty-card"><p>${state.socialHubLoading ? "正在加载星云消息流…" : "没有匹配的好友或群聊。"}</p></div>`;
+    }
+    return;
+  }
+
+  listEl.innerHTML = rows
+    .map((item) => {
+      if (item.kind === "group") {
+        const g = item.data;
+        const preview = g.lastSpeakerName
+          ? `${g.lastSpeakerName}：${g.lastPreview || ""}`
+          : g.lastPreview || "群聊已创建，发句话开场吧";
+        return `<button type="button" class="hub-row ${g.pinned ? "is-pinned" : ""}" data-open-group="${escapeHtml(g.id)}">
+          <div class="hub-row-avatar">${renderGroupAvatarHtml(g)}</div>
+          <div class="hub-row-main">
+            <div class="hub-row-top">
+              <div class="hub-row-title-wrap">
+                ${g.pinned ? `<span class="hub-badge is-group">${svgIcon("pin")}</span>` : ""}
+                <strong class="hub-row-title">${escapeHtml(g.name)}</strong>
+                <span class="hub-badge is-group">${svgIcon("users")}<span>${(g.memberPersonaIds || []).length}人</span></span>
+                ${g.syncToDm !== false ? `<span class="hub-badge is-sync">群→私同步</span>` : ""}
+              </div>
+              <span class="hub-row-time mono">${escapeHtml(formatHubTime(g.updatedAt))}</span>
+            </div>
+            <div class="hub-row-preview">${escapeHtml(preview)}</div>
+          </div>
+        </button>`;
+      }
+      const f = item.data;
+      const bondText = f.relationship?.intimacy != null ? `${f.relationship.intimacy}` : "";
+      const preview = f.lastPreview || f.description || "点开开始私聊";
+      return `<button type="button" class="hub-row" data-open-dm="${escapeHtml(f.id)}">
+        <div class="hub-row-avatar">
+          <span class="avatar-ring hub-avatar-single">${personaAvatarInnerHtml(f.id)}</span>
+        </div>
+        <div class="hub-row-main">
+          <div class="hub-row-top">
+            <div class="hub-row-title-wrap">
+              <strong class="hub-row-title">${escapeHtml(f.displayName || f.name)}</strong>
+              ${bondText ? `<span class="hub-badge is-bond">${svgIcon("heart")}<span>${escapeHtml(bondText)}</span></span>` : ""}
+              ${f.socialLinksCount > 0 ? `<span class="hub-badge">${svgIcon("network")}<span>${f.socialLinksCount}</span></span>` : ""}
+            </div>
+            <span class="hub-row-time mono">${escapeHtml(formatHubTime(f.lastUpdatedAt))}</span>
+          </div>
+          <div class="hub-row-preview">${escapeHtml(preview)}</div>
+          ${
+            f.dailyStatusText
+              ? `<div class="hub-row-sub"><span class="hub-daily-chip">${escapeHtml(f.dailyStatusSlotLabel || "今日")} · ${escapeHtml(truncate(f.dailyStatusText, 28))}</span></div>`
+              : ""
+          }
+        </div>
+      </button>`;
+    })
+    .join("");
+}
+
+function renderDmGroupSyncBar() {
+  const bar = document.getElementById("dmGroupSyncBar");
+  if (!bar) return;
+  if (state.chatMode !== "dm") {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const digests = state.vault?.recentGroupDigests || [];
+  if (!Array.isArray(digests) || digests.length === 0) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  const names = digests.map((d) => `「${d.groupName}」`).join("、");
+  const latest = digests[0];
+  bar.hidden = false;
+  bar.innerHTML = `<span class="dm-group-sync-copy" title="${escapeHtml(latest.summaryText || "")}">
+    ${svgIcon("users")}
+    <span>已记住近期群聊：${escapeHtml(names)}</span>
+  </span>
+  <button type="button" class="btn-ghost btn-xs" data-jump-group="${escapeHtml(latest.groupId)}">进群看看</button>`;
+}
+
+// ---------------------------------------------------------------------------
+// Group Chat Rendering & Single-SSE Relay Stream
+// ---------------------------------------------------------------------------
+
+function renderGroupUtilityBar() {
+  const strip = document.getElementById("groupMentionStrip");
+  const btnContinue = document.getElementById("btnGroupContinue");
+  const g = state.activeGroup;
+  if (!strip || !g) return;
+  strip.innerHTML = (g.memberPersonaIds || [])
+    .map((pid) => {
+      const name = personaDisplayName(pid);
+      return `<button type="button" class="group-mention-pill" data-mention-name="${escapeHtml(name)}" title="在输入框插入 @${escapeHtml(name)}">
+        ${svgIcon("at")}<span>${escapeHtml(name)}</span>
+      </button>`;
+    })
+    .join("");
+  if (btnContinue) btnContinue.disabled = isAnyStreaming() || (g.messages || []).length === 0;
+}
+
+function groupMessageStickersHtml(msg) {
+  const stickers = Array.isArray(msg?.stickers) ? msg.stickers : [];
+  if (stickers.length === 0) return "";
+  const pid = msg.speakerPersonaId || state.activePersonaId;
+  const items = stickers
+    .map((s) => {
+      const src =
+        s.sha256 && pid && ASSET_SHA256_RE.test(s.sha256)
+          ? thumbUrl({ personaId: pid, sha256: s.sha256 })
+          : "";
+      if (!src) return "";
+      const label = s.label || "贴纸";
+      return `<span class="msg-sticker-btn" title="${escapeHtml(label)}">
+        <img class="msg-sticker-img" src="${escapeHtml(src)}" alt="${escapeHtml(label)}" loading="lazy" />
+      </span>`;
+    })
+    .filter(Boolean)
+    .join("");
+  return items ? `<div class="msg-stickers">${items}</div>` : "";
+}
+
+function groupMessageHtml(msg) {
+  if (msg.role === "user") {
+    const quoteHtml = renderQuoteRefHtml(msg.quote);
+    return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
+      <div class="msg-bubble user-bubble" data-msg-bubble="${escapeHtml(msg.id)}">
+        ${quoteHtml}
+        <div class="msg-text">${escapeHtml(msg.content || "")}</div>
+      </div>
+    </article>`;
+  }
+  const pid = msg.speakerPersonaId || "";
+  const speakerName = msg.speakerName || personaDisplayName(pid);
+  const isStreaming =
+    state.groupStreaming &&
+    state.groupStreaming.groupId === state.activeGroupId &&
+    state.groupStreaming.activeMessageId === msg.id;
+  const body = msg.content
+    ? renderMarkdown(msg.content)
+    : isStreaming
+      ? `<span class="thinking-dots">${escapeHtml(speakerName)} 正在输入…</span>`
+      : "";
+  const stickersHtml = groupMessageStickersHtml(msg);
+  const autoMemHtml = !isStreaming ? renderAutoMemoriesHtml(msg, speakerName) : "";
+  const voiceHtml = !isStreaming && shouldShowVoiceCapsule(msg) ? renderVoiceCapsule(msg, msg.content) : "";
+  const clock = msg.ts ? formatHubTime(msg.ts) : "";
+  return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+    <div class="msg-group-row">
+      <span class="avatar-ring msg-group-avatar" aria-hidden="true">${personaAvatarInnerHtml(pid)}</span>
+      <div class="msg-group-col">
+        <div class="msg-group-meta">
+          <span class="msg-group-name">${escapeHtml(speakerName)}</span>
+          ${clock ? `<span class="msg-group-time mono">${escapeHtml(clock)}</span>` : ""}
+        </div>
+        <div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>
+        ${stickersHtml}
+        ${autoMemHtml}
+        ${voiceHtml}
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderGroupFeed() {
+  const feed = document.getElementById("chatFeed");
+  const g = state.activeGroup;
+  if (!feed) return;
+  if (!g) {
+    feed.innerHTML = `<div class="empty-card"><p>正在加载群聊…</p></div>`;
+    return;
+  }
+  const messages = g.messages || [];
+  if (messages.length === 0) {
+    const memberNames = (g.memberPersonaIds || []).map((pid) => personaDisplayName(pid)).join("、");
+    feed.innerHTML = `<div class="empty-card">
+      <div class="star-badge">${svgIcon("users")}</div>
+      <h2>${escapeHtml(g.name)}</h2>
+      <p>成员：${escapeHtml(memberNames)}${g.scenePrompt ? `<br />场景：${escapeHtml(g.scenePrompt)}` : ""}</p>
+      <p class="empty-hint">直接发一句话开场，或点上方 @成员 按钮点名回复；每轮最多 ${g.maxSpeakersPerTurn || 2} 位好友接力发言。</p>
+    </div>`;
+    return;
+  }
+  const summaryHtml = g.rollingSummary
+    ? `<details class="rolling-summary-card">
+        <summary>
+          <span class="rolling-summary-title">${svgIcon("sparkles")}<span>群聊前情摘要${g.summarizedCount ? ` · 前 ${g.summarizedCount} 条` : ""}</span></span>
+          ${svgIcon("chevron-down", "fold-chevron")}
+        </summary>
+        <div class="rolling-summary-body">${escapeHtml(g.rollingSummary)}</div>
+      </details>`
+    : "";
+  feed.innerHTML = summaryHtml + messages.map(groupMessageHtml).join("");
+  scrollFeedToBottom();
+}
+
+async function sendGroupChatMessage(opts = {}) {
+  const group = state.activeGroup;
+  if (!group || isAnyStreaming()) return;
+  const continueOnly = opts.continueOnly === true;
+  const targetSpeakerId = opts.targetSpeakerId || "";
+  const text = typeof opts.text === "string" ? opts.text.trim() : "";
+  if (!continueOnly && !text && !targetSpeakerId) return;
+
+  const quote = !continueOnly && state.quotedMessage ? { ...state.quotedMessage } : null;
+  if (!continueOnly) {
+    state.quotedMessage = null;
+    renderChatQuoteBar();
+  }
+
+  let optimisticUserMsg = null;
+  if (!continueOnly && text) {
+    optimisticUserMsg = {
+      id: uid("gu"),
+      role: "user",
+      content: text,
+      ts: Date.now(),
+      ...(quote ? { quote } : {})
+    };
+    group.messages.push(optimisticUserMsg);
+    renderGroupFeed();
+  }
+
+  const controller = new AbortController();
+  state.groupStreaming = { controller, groupId: group.id, activeMessageId: "" };
+  setSendState(true);
+  renderGroupUtilityBar();
+  setChatStatus("connecting", continueOnly ? "正在调度下一位接话成员…" : "群聊导演正在安排发言顺序…");
+
+  const activeMsgs = new Map();
+  try {
+    const res = await fetch(`/api/groups/${encodeURIComponent(group.id)}/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        ...(text ? { content: text } : {}),
+        ...(quote ? { quote } : {}),
+        ...(continueOnly ? { continueOnly: true } : {}),
+        ...(targetSpeakerId ? { targetSpeakerId } : {}),
+        ...(state.endpointChoice ? { endpointId: state.endpointChoice } : {}),
+        localTime: new Date().toLocaleString("zh-CN", { hour12: false })
+      })
+    });
+
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      setChatStatus("error", errData.error || `群聊请求失败 (${res.status})`);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const consumeFrame = (frame) => {
+      for (const rawLine of frame.split("\n")) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload) continue;
+        let ev;
+        try {
+          ev = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        if (ev.type === "plan") {
+          if (ev.userMessage && optimisticUserMsg) {
+            optimisticUserMsg.id = ev.userMessage.id;
+            optimisticUserMsg.ts = ev.userMessage.ts;
+          }
+          const names = (ev.speakers || []).map((s) => s.displayName || personaDisplayName(s.personaId));
+          if (names.length > 0) {
+            setChatStatus("connected", `本轮发言顺序：${names.join(" → ")}`);
+          }
+        } else if (ev.type === "speaker_start") {
+          flushStreamingMessageDom();
+          const msgObj = {
+            id: ev.messageId,
+            role: "assistant",
+            speakerPersonaId: ev.personaId,
+            speakerName: ev.displayName || personaDisplayName(ev.personaId),
+            content: "",
+            ts: Date.now()
+          };
+          activeMsgs.set(ev.messageId, msgObj);
+          group.messages.push(msgObj);
+          if (state.groupStreaming) state.groupStreaming.activeMessageId = ev.messageId;
+          setChatStatus("connected", `${msgObj.speakerName} 正在输入…`);
+          renderGroupFeed();
+        } else if (ev.type === "delta") {
+          const msgObj = activeMsgs.get(ev.messageId);
+          if (msgObj) {
+            msgObj.content = (msgObj.content || "") + (ev.delta || "");
+            scheduleStreamingMessageDom(msgObj);
+          }
+        } else if (ev.type === "memory_auto_saved") {
+          const msgObj = activeMsgs.get(ev.messageId);
+          if (msgObj && ev.memory && ev.memory.title) {
+            if (!Array.isArray(msgObj.autoMemories)) msgObj.autoMemories = [];
+            if (!msgObj.autoMemories.some((m) => m.id === ev.memory.id)) {
+              msgObj.autoMemories.push(ev.memory);
+            }
+            if (ev.personaId === state.activePersonaId) {
+              refreshVault().catch(() => undefined);
+            }
+          }
+        } else if (ev.type === "speaker_done") {
+          flushStreamingMessageDom();
+          const msgObj = activeMsgs.get(ev.messageId);
+          if (msgObj) {
+            msgObj.content = ev.content ?? msgObj.content;
+            if (Array.isArray(ev.stickers) && ev.stickers.length > 0) msgObj.stickers = ev.stickers;
+            if (Array.isArray(ev.autoMemories) && ev.autoMemories.length > 0) {
+              msgObj.autoMemories = ev.autoMemories;
+            }
+            if (ev.ts) msgObj.ts = ev.ts;
+          }
+          if (state.groupStreaming) state.groupStreaming.activeMessageId = "";
+          renderGroupFeed();
+        } else if (ev.type === "error") {
+          setChatStatus("error", ev.error || "群聊生成出错");
+        } else if (ev.type === "done") {
+          flushStreamingMessageDom();
+          hideChatStatus();
+        }
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) consumeFrame(frame);
+    }
+    if (buffer.trim()) consumeFrame(buffer);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      setChatStatus("partial", "已停止群聊生成");
+    } else {
+      setChatStatus("error", `网络错误：${err?.message || err}`);
+    }
+  } finally {
+    flushStreamingMessageDom();
+    state.groupStreaming = null;
+    setSendState(false);
+    renderGroupUtilityBar();
+    renderGroupFeed();
+    loadSocialHub({ silent: true }).catch(() => undefined);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quote Reply Bar
+// ---------------------------------------------------------------------------
+
+function setQuotedMessage(msg) {
+  if (!msg) return;
+  const speakerName =
+    msg.role === "user"
+      ? "我"
+      : msg.speakerName || personaDisplayName(msg.speakerPersonaId || state.activePersonaId);
+  state.quotedMessage = {
+    id: msg.id,
+    speakerName,
+    excerpt: truncate((msg.content || "").replace(/\s+/g, " ").trim() || "[附件/贴纸]", 120)
+  };
+  renderChatQuoteBar();
+  const input = document.getElementById("chatInput");
+  if (input) input.focus();
+}
+
+function clearQuotedMessage() {
+  state.quotedMessage = null;
+  renderChatQuoteBar();
+}
+
+function renderChatQuoteBar() {
+  const bar = document.getElementById("chatQuoteBar");
+  const sp = document.getElementById("chatQuoteSpeaker");
+  const ex = document.getElementById("chatQuoteExcerpt");
+  if (!bar) return;
+  if (!state.quotedMessage) {
+    bar.hidden = true;
+    return;
+  }
+  if (sp) sp.textContent = `引用 ${state.quotedMessage.speakerName}`;
+  if (ex) ex.textContent = state.quotedMessage.excerpt;
+  bar.hidden = false;
+}
+
+// ---------------------------------------------------------------------------
+// Clean 3x2 Long-Press Bubble Secondary Action Panel (No blur, no preview)
+// ---------------------------------------------------------------------------
+
+let suppressNextFeedClick = false;
+
+function getSelectedTextInsideBubble(bubbleEl) {
+  if (!bubbleEl || typeof window.getSelection !== "function") return "";
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return "";
+  try {
+    const range = sel.getRangeAt(0);
+    if (!bubbleEl.contains(range.commonAncestorContainer)) return "";
+    return sel.toString().trim();
+  } catch {
+    return "";
+  }
+}
+
+function selectBubbleTextOnly(bubbleEl) {
+  if (!bubbleEl || typeof document.createRange !== "function" || typeof window.getSelection !== "function") {
+    return;
+  }
+  try {
+    const sel = window.getSelection();
+    if (!sel) return;
+    sel.removeAllRanges();
+    const targetNode = bubbleEl.querySelector(".msg-text") || bubbleEl;
+    const range = document.createRange();
+    if (targetNode === bubbleEl) {
+      // Exclude any leading quote-ref block so ONLY this message's own text is boxed/selected
+      const children = Array.from(bubbleEl.childNodes).filter(
+        (n) => !(n.nodeType === 1 && n.classList?.contains("msg-quote-ref"))
+      );
+      if (children.length === 0) return;
+      range.setStartBefore(children[0]);
+      range.setEndAfter(children[children.length - 1]);
+    } else {
+      range.selectNodeContents(targetNode);
+    }
+    sel.addRange(range);
+  } catch {
+    // ignore browser selection errors
+  }
+}
+
+function updateBubbleCopyTileLabel() {
+  if (!state.bubbleMenu?.bubbleEl) return;
+  const copyTile = document.querySelector('#bubbleActionGrid [data-bubble-act="copy"] span');
+  if (!copyTile) return;
+  const msg = findActiveRoomMessage(state.bubbleMenu.msgId);
+  const fullLen = (msg?.content || "").trim().length;
+  const selText = getSelectedTextInsideBubble(state.bubbleMenu.bubbleEl);
+  copyTile.textContent =
+    selText && fullLen > 0 && selText.length < fullLen ? "复制选中" : "复制全文";
+}
+
+function onBubbleMenuDocPointerDown(e) {
+  if (!state.bubbleMenu) return;
+  const sheet = document.getElementById("bubbleActionSheet");
+  if (sheet && sheet.contains(e.target)) return;
+  // Allow tapping/dragging selection handles inside the active bubble without dismissing the panel
+  if (state.bubbleMenu.bubbleEl && state.bubbleMenu.bubbleEl.contains(e.target)) return;
+  closeBubbleActionMenu();
+}
+
+function closeBubbleActionMenu() {
+  if (state.bubbleMenu?.bubbleEl) {
+    state.bubbleMenu.bubbleEl.classList.remove("is-menu-target");
+  }
+  state.bubbleMenu = null;
+  document.removeEventListener("pointerdown", onBubbleMenuDocPointerDown, true);
+  document.removeEventListener("selectionchange", updateBubbleCopyTileLabel);
+  try {
+    window.getSelection()?.removeAllRanges();
+  } catch {}
+  const backdrop = document.getElementById("bubbleMenuBackdrop");
+  const sheet = document.getElementById("bubbleActionSheet");
+  if (backdrop) backdrop.hidden = true;
+  if (sheet) sheet.hidden = true;
+}
+
+function openBubbleActionMenu(msgId, bubbleEl) {
+  const msg = findActiveRoomMessage(msgId);
+  if (!msg || !bubbleEl) return;
+  closeBubbleActionMenu();
+
+  bubbleEl.classList.add("is-menu-target");
+  state.bubbleMenu = { msgId, mode: state.chatMode, bubbleEl };
+
+  const isPlaying = state.ttsPlayingId === msg.id;
+  const isUser = msg.role === "user";
+  const grid = document.getElementById("bubbleActionGrid");
+  const sheet = document.getElementById("bubbleActionSheet");
+  const backdrop = document.getElementById("bubbleMenuBackdrop");
+  if (!grid || !sheet || !backdrop) return;
+
+  const tiles = [
+    {
+      action: "tts",
+      icon: isPlaying ? "pause" : "volume",
+      label: isPlaying ? "暂停播放" : "转语音播放",
+      cls: "is-accent"
+    },
+    {
+      action: "copy",
+      icon: "copy",
+      label: "复制全文",
+      cls: ""
+    },
+    isUser
+      ? { action: "edit", icon: "edit", label: "编辑重发", cls: "" }
+      : { action: "regen", icon: "refresh", label: "重新生成", cls: "" },
+    {
+      action: "quote",
+      icon: "reply",
+      label: "引用回复",
+      cls: ""
+    },
+    {
+      action: "memory",
+      icon: "bookmark",
+      label: "存入记忆",
+      cls: ""
+    },
+    {
+      action: "delete",
+      icon: "trash",
+      label: "删除消息",
+      cls: "is-danger"
+    }
+  ];
+
+  grid.innerHTML = tiles
+    .map(
+      (t) => `<button type="button" class="bubble-act-tile ${t.cls}" role="menuitem" data-bubble-act="${escapeHtml(t.action)}">
+        ${svgIcon(t.icon)}
+        <span>${escapeHtml(t.label)}</span>
+      </button>`
+    )
+    .join("");
+
+  backdrop.hidden = false;
+  sheet.hidden = false;
+
+  // Smart positioning near the pressed bubble while keeping its text clearly visible
+  const rect = bubbleEl.getBoundingClientRect();
+  const sheetHeight = sheet.offsetHeight || 176;
+  const vh = window.innerHeight;
+  let topPos = rect.bottom + 10;
+  if (topPos + sheetHeight > vh - 16) {
+    topPos = rect.top - sheetHeight - 10;
+  }
+  if (topPos < 64) {
+    topPos = Math.max(64, vh - sheetHeight - 16);
+  }
+  sheet.style.top = `${Math.round(topPos)}px`;
+  sheet.style.bottom = "auto";
+
+  // Select ONLY this single bubble's text (never the rest of the screen!)
+  requestAnimationFrame(() => {
+    if (state.bubbleMenu?.bubbleEl === bubbleEl) {
+      selectBubbleTextOnly(bubbleEl);
+      updateBubbleCopyTileLabel();
+    }
+  });
+  document.addEventListener("pointerdown", onBubbleMenuDocPointerDown, true);
+  document.addEventListener("selectionchange", updateBubbleCopyTileLabel);
+}
+
+async function deleteSingleMessage(msgId) {
+  if (isAnyStreaming()) {
+    showToast("模型正在生成，请先停止");
+    return;
+  }
+  if (state.chatMode === "group") {
+    const group = state.activeGroup;
+    if (!group) return;
+    const nextMsgs = (group.messages || []).filter((m) => m.id !== msgId);
+    if (nextMsgs.length === group.messages.length) return;
+    try {
+      const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: nextMsgs })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.group) {
+        showToast(data.error || "删除消息失败");
+        return;
+      }
+      state.activeGroup = data.group;
+      renderGroupFeed();
+      renderGroupUtilityBar();
+      loadSocialHub({ silent: true }).catch(() => undefined);
+      showToast("已删除该条群聊消息");
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`删除失败：${err.message || err}`);
+    }
+    return;
+  }
+
+  const session = currentSession();
+  if (!session) return;
+  const idx = session.messages.findIndex((m) => m.id === msgId);
+  if (idx < 0) return;
+  session.messages.splice(idx, 1);
+  if (
+    session.summarizedUpToMessageId &&
+    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
+  ) {
+    session.rollingSummary = "";
+    session.rollingSummaryUpdatedAt = "";
+    session.summarizedCount = 0;
+    session.summarizedUpToMessageId = "";
+  }
+  session.updatedAt = Date.now();
+  session.messageCount = session.messages.length;
+  session.lastPreview = computeLastPreview(session.messages);
+  saveSessions();
+  queueSessionCloudSave(session);
+  renderSessionMenu();
+  renderChatFeed();
+  showToast("已删除该条消息");
+}
+
+async function regenerateGroupAssistantMessage(msg) {
+  const group = state.activeGroup;
+  if (!group || !msg || isAnyStreaming()) return;
+  const idx = (group.messages || []).findIndex((m) => m.id === msg.id);
+  if (idx < 0) return;
+  const trimmed = group.messages.slice(0, idx);
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: trimmed })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.group) {
+      showToast(data.error || "重置消息失败");
+      return;
+    }
+    state.activeGroup = data.group;
+    renderGroupFeed();
+    await sendGroupChatMessage({
+      continueOnly: true,
+      targetSpeakerId: msg.speakerPersonaId || ""
+    });
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`重新生成失败：${err.message || err}`);
+  }
+}
+
+async function editAndResendGroupUserMessage(msg) {
+  const group = state.activeGroup;
+  if (!group || !msg || isAnyStreaming()) return;
+  const idx = (group.messages || []).findIndex((m) => m.id === msg.id);
+  if (idx < 0) return;
+  const trimmed = group.messages.slice(0, idx);
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: trimmed })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.group) {
+      showToast(data.error || "撤回消息失败");
+      return;
+    }
+    state.activeGroup = data.group;
+    renderGroupFeed();
+    const input = document.getElementById("chatInput");
+    if (input) {
+      input.value = msg.content || "";
+      autoResizeChatInput();
+      input.focus();
+    }
+    showToast("已载入输入框，修改后发送即可重发");
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`操作失败：${err.message || err}`);
+  }
+}
+
+async function handleBubbleAction(action) {
+  const menu = state.bubbleMenu;
+  if (!menu) return;
+  const msg = findActiveRoomMessage(menu.msgId);
+  const selectedSubtext = getSelectedTextInsideBubble(menu.bubbleEl);
+  closeBubbleActionMenu();
+  if (!msg) return;
+
+  if (action === "tts") {
+    if (!(msg.content || "").trim()) {
+      showToast("这条消息没有可朗读的文字");
+      return;
+    }
+    await toggleMessageTts(msg);
+  } else if (action === "copy") {
+    const fullText = msg.content || "";
+    const isPartial =
+      selectedSubtext && fullText.trim().length > 0 && selectedSubtext.length < fullText.trim().length;
+    const textToCopy = isPartial ? selectedSubtext : fullText;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      showToast(isPartial ? "已复制选中文本" : "已复制全文");
+    } catch {
+      showToast("复制失败，请重试");
+    }
+  } else if (action === "regen") {
+    if (state.chatMode === "group") await regenerateGroupAssistantMessage(msg);
+    else await regenerateMessage(msg.id);
+  } else if (action === "edit") {
+    if (state.chatMode === "group") await editAndResendGroupUserMessage(msg);
+    else editAndResend(msg.id);
+  } else if (action === "quote") {
+    setQuotedMessage(msg);
+  } else if (action === "memory") {
+    const targetPid =
+      state.chatMode === "group" && msg.speakerPersonaId
+        ? msg.speakerPersonaId
+        : state.activePersonaId;
+    const who =
+      msg.role === "user" ? "我" : msg.speakerName || personaDisplayName(targetPid);
+    state.memoryDraftContext = null;
+    openMemoryModal({
+      targetPersonaId: targetPid,
+      title: `${localStampNow()} ${who}的对话片段`,
+      layer: "journal",
+      tags: state.chatMode === "group" ? ["群聊", state.activeGroup?.name || "片段"] : ["对话片段", "手机端"],
+      content: msg.content || ""
+    });
+  } else if (action === "delete") {
+    await deleteSingleMessage(msg.id);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Group Create / Settings Modal
+// ---------------------------------------------------------------------------
+
+function clearGroupAvatarDraft() {
+  if (state.groupAvatarDraft.previewUrl) {
+    try {
+      URL.revokeObjectURL(state.groupAvatarDraft.previewUrl);
+    } catch {}
+  }
+  state.groupAvatarDraft = { blob: null, previewUrl: "", clearRequested: false };
+}
+
+function renderGroupAvatarEditor(existingGroup = null) {
+  const previewEl = document.getElementById("grpAvatarPreview");
+  const clearBtn = document.getElementById("btnClearGroupAvatar");
+  if (!previewEl) return;
+
+  const draft = state.groupAvatarDraft;
+  const selectedMembers = Array.from(
+    document.querySelectorAll('#grpMemberPicker input[name="grpMember"]:checked')
+  ).map((el) => el.value);
+  const fallbackMembers =
+    selectedMembers.length > 0
+      ? selectedMembers
+      : existingGroup?.memberPersonaIds || (state.personas || []).slice(0, 4).map((p) => p.id);
+
+  if (draft.previewUrl) {
+    previewEl.innerHTML = `<img src="${escapeHtml(draft.previewUrl)}" alt="群头像预览" />`;
+    if (clearBtn) clearBtn.hidden = false;
+    return;
+  }
+  if (!draft.clearRequested && existingGroup?.avatarSha256) {
+    const src = groupAvatarUrl(existingGroup.avatarSha256);
+    if (src) {
+      previewEl.innerHTML = `<img src="${escapeHtml(src)}" alt="当前群头像" />`;
+      if (clearBtn) clearBtn.hidden = false;
+      return;
+    }
+  }
+  previewEl.innerHTML = renderGroupCollageHtml(fallbackMembers);
+  if (clearBtn) clearBtn.hidden = true;
+}
+
+function openGroupModal(existingGroup = null) {
+  clearGroupAvatarDraft();
+  const isEdit = Boolean(existingGroup);
+  document.getElementById("grpEditId").value = isEdit ? existingGroup.id : "";
+  document.getElementById("groupModalTitle").textContent = isEdit ? "群聊设置" : "发起群聊";
+  document.getElementById("btnSaveGroup").textContent = isEdit ? "保存设置" : "创建群聊";
+  document.getElementById("grpName").value = isEdit ? existingGroup.name || "" : "";
+  document.getElementById("grpScenePrompt").value = isEdit ? existingGroup.scenePrompt || "" : "";
+  document.getElementById("grpMaxSpeakers").value = String(isEdit ? existingGroup.maxSpeakersPerTurn || 2 : 2);
+  document.getElementById("grpSyncToDm").checked = isEdit ? existingGroup.syncToDm !== false : true;
+  document.getElementById("grpPinned").checked = isEdit ? Boolean(existingGroup.pinned) : false;
+  document.getElementById("grpEditDangerActions").hidden = !isEdit;
+  document.getElementById("groupError").hidden = true;
+
+  const selected = new Set(
+    isEdit
+      ? existingGroup.memberPersonaIds || []
+      : (state.personas || []).slice(0, Math.min(3, (state.personas || []).length)).map((p) => p.id)
+  );
+  const picker = document.getElementById("grpMemberPicker");
+  const list = state.socialHub?.friends || state.personas || [];
+  picker.innerHTML = list
+    .map((p) => {
+      const checked = selected.has(p.id);
+      return `<label class="group-member-opt ${checked ? "is-checked" : ""}">
+        <input type="checkbox" name="grpMember" value="${escapeHtml(p.id)}" ${checked ? "checked" : ""} />
+        <span class="group-member-opt-name">${escapeHtml(p.displayName || p.name)}</span>
+      </label>`;
+    })
+    .join("");
+  renderGroupAvatarEditor(existingGroup);
+  openModal("groupModal");
+}
+
+function closeGroupModal() {
+  clearGroupAvatarDraft();
+  closeModal("groupModal");
+}
+
+// ---------------------------------------------------------------------------
+// Per-Persona Directed Relationship Graph Modal (Auto-Summarized + User Bond)
+// ---------------------------------------------------------------------------
+
+async function openSocialGraphModal(personaId) {
+  const targetPid = personaId || state.activePersonaId || state.personas[0]?.id || "";
+  if (!targetPid) {
+    showToast("暂无可用人设");
+    return;
+  }
+  state.socialGraphUi.personaId = targetPid;
+  const fold = document.getElementById("sgManualFold");
+  if (fold) fold.open = false;
+  openModal("socialGraphModal");
+  await loadSocialGraphForModal(targetPid);
+}
+
+function closeSocialGraphModal() {
+  closeModal("socialGraphModal");
+}
+
+async function loadSocialGraphForModal(personaId) {
+  state.socialGraphUi.personaId = personaId;
+  state.socialGraphUi.loading = true;
+  renderSocialGraphModal();
+  try {
+    const res = await api(`/api/social-links?personaId=${encodeURIComponent(personaId)}`);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.socialGraph) {
+      state.socialGraphUi.links = Array.isArray(data.socialGraph.links) ? data.socialGraph.links : [];
+      state.socialGraphUi.relationship = data.relationship || null;
+    } else {
+      state.socialGraphUi.links = [];
+      state.socialGraphUi.relationship = null;
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`读取关系网失败：${err.message || err}`);
+    state.socialGraphUi.links = [];
+    state.socialGraphUi.relationship = null;
+  } finally {
+    state.socialGraphUi.loading = false;
+    renderSocialGraphModal();
+    resetSocialGraphForm();
+  }
+}
+
+async function autoSummarizeSocialGraphForModal() {
+  const pid = state.socialGraphUi.personaId;
+  if (!pid || state.socialGraphUi.summarizing) return;
+  state.socialGraphUi.summarizing = true;
+  renderSocialGraphModal();
+  try {
+    const res = await api("/api/social-links/auto-summarize", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ personaId: pid })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      showToast(data.error || "自动总结关系失败");
+      return;
+    }
+    state.socialGraphUi.links = Array.isArray(data.socialGraph?.links) ? data.socialGraph.links : [];
+    if (data.relationship !== undefined) state.socialGraphUi.relationship = data.relationship;
+    if (state.vault && pid === state.activePersonaId && data.socialGraph) {
+      state.vault.socialGraph = data.socialGraph;
+    }
+    loadSocialHub({ silent: true }).catch(() => undefined);
+    if (data.analyzedGroups === 0) {
+      showToast("她还没有参与过有聊天记录的群聊，先拉群聊几句再总结吧~");
+    } else {
+      showToast(`已从 ${data.analyzedGroups} 个群聊自动总结 ${data.updatedCount || state.socialGraphUi.links.length} 条关系`);
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`总结失败：${err.message || err}`);
+  } finally {
+    state.socialGraphUi.summarizing = false;
+    renderSocialGraphModal();
+  }
+}
+
+function resetSocialGraphForm() {
+  const sel = document.getElementById("sgTargetPersona");
+  const rel = document.getElementById("sgRelationLabel");
+  const call = document.getElementById("sgCallsign");
+  const fam = document.getElementById("sgFamiliarity");
+  const famVal = document.getElementById("sgFamiliarityVal");
+  const att = document.getElementById("sgAttitude");
+  const err = document.getElementById("sgError");
+  if (rel) rel.value = "";
+  if (call) call.value = "";
+  if (fam) fam.value = "65";
+  if (famVal) famVal.textContent = "65";
+  if (att) att.value = "";
+  if (err) err.hidden = true;
+  if (sel && sel.options.length > 0) sel.selectedIndex = 0;
+}
+
+function renderSocialGraphModal() {
+  const tabsEl = document.getElementById("sgPersonaTabs");
+  const bondEl = document.getElementById("sgUserBondCard");
+  const listEl = document.getElementById("sgLinksList");
+  const targetSel = document.getElementById("sgTargetPersona");
+  const hintEl = document.getElementById("sgIsolationHint");
+  const autoBtn = document.getElementById("btnSgAutoSummarize");
+  const autoLabel = document.getElementById("btnSgAutoLabel");
+  const currentPid = state.socialGraphUi.personaId;
+  const allPersonas = state.socialHub?.friends || state.personas || [];
+  const currentName = personaDisplayName(currentPid);
+
+  if (autoBtn) autoBtn.disabled = state.socialGraphUi.summarizing || state.socialGraphUi.loading;
+  if (autoLabel) autoLabel.textContent = state.socialGraphUi.summarizing ? "总结中…" : "AI 从群聊总结";
+
+  if (hintEl) {
+    hintEl.textContent = `「${currentName}」的关系网会在群聊互动中自动总结演化（单人设严格隔离）。`;
+  }
+  if (tabsEl) {
+    tabsEl.innerHTML = allPersonas
+      .map(
+        (p) => `<button type="button" class="chip chip-xs ${p.id === currentPid ? "active" : ""}" data-sg-persona="${escapeHtml(p.id)}">${escapeHtml(p.displayName || p.name)}</button>`
+      )
+      .join("");
+  }
+
+  // Render User <-> Persona bond card at the top!
+  if (bondEl) {
+    const fallbackRel =
+      state.socialGraphUi.relationship ||
+      (currentPid === state.activePersonaId ? state.vault?.persona?.relationship : null) ||
+      allPersonas.find((p) => p.id === currentPid)?.relationship ||
+      null;
+    const relLabel = fallbackRel?.relationshipLabel || "专属伴侣";
+    const intimacy = Math.max(0, Math.min(100, Number(fallbackRel?.intimacy) || 0));
+    const mood = fallbackRel?.mood ? String(fallbackRel.mood).trim() : "";
+    const impression = fallbackRel?.impression ? String(fallbackRel.impression).trim() : "";
+    bondEl.innerHTML = `
+      <div class="sg-user-bond-head">
+        <span class="sg-user-bond-title">${svgIcon("heart")}<span>${escapeHtml(currentName)} → 你（用户羁绊）</span></span>
+        <span class="hub-badge is-bond">${escapeHtml(relLabel)} · ${intimacy}/100</span>
+      </div>
+      <div class="sg-user-bond-bar" aria-hidden="true"><div class="sg-user-bond-fill" style="width:${intimacy}%"></div></div>
+      ${mood ? `<div class="sg-link-callsign">此刻心境：${escapeHtml(mood)}</div>` : ""}
+      ${impression ? `<p class="sg-user-bond-impression">${escapeHtml(impression)}</p>` : `<p class="sg-user-bond-impression">你们之间的羁绊会在日常私聊与共同经历中自然生长。</p>`}
+    `;
+  }
+
+  const others = allPersonas.filter((p) => p.id !== currentPid);
+  if (targetSel) {
+    const prevVal = targetSel.value;
+    targetSel.innerHTML = others.length
+      ? others
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.displayName || p.name)}</option>`)
+          .join("")
+      : `<option value="">（还没有其他好友人设）</option>`;
+    if (prevVal && others.some((p) => p.id === prevVal)) targetSel.value = prevVal;
+    targetSel.disabled = others.length === 0;
+  }
+
+  if (!listEl) return;
+  if (state.socialGraphUi.loading) {
+    listEl.innerHTML = `<p class="form-hint">正在读取 ${escapeHtml(currentName)} 的关系网…</p>`;
+    return;
+  }
+  const links = state.socialGraphUi.links || [];
+  if (links.length === 0) {
+    listEl.innerHTML = `<p class="form-hint">「${escapeHtml(currentName)}」暂时还没有群聊总结出的人设关系。在群里多聊两句会自动生成，也可以点上方「AI 从群聊总结」立即提炼。</p>`;
+    return;
+  }
+  listEl.innerHTML = links
+    .map((l) => {
+      const targetName = personaDisplayName(l.targetPersonaId);
+      return `<div class="sg-link-card">
+        <div class="sg-link-head">
+          <div class="sg-link-title">
+            <strong>${escapeHtml(currentName)} → ${escapeHtml(targetName)}</strong>
+            <span class="hub-badge is-group">${escapeHtml(l.relationLabel)}</span>
+            <span class="hub-badge mono">熟悉 ${l.familiarity}/100</span>
+            ${l.callsign ? `<span class="sg-link-callsign">称呼「${escapeHtml(l.callsign)}」</span>` : ""}
+          </div>
+          <div class="sg-link-actions">
+            <button type="button" class="btn-ghost btn-xs" data-sg-edit="${escapeHtml(l.targetPersonaId)}">微调</button>
+            <button type="button" class="btn-ghost btn-xs danger-text" data-sg-del="${escapeHtml(l.targetPersonaId)}">移除</button>
+          </div>
+        </div>
+        ${l.attitude ? `<p class="sg-link-attitude">${escapeHtml(l.attitude)}</p>` : ""}
+      </div>`;
+    })
+    .join("");
+}
+
+async function saveSocialGraphLinks(nextLinks) {
+  const pid = state.socialGraphUi.personaId;
+  if (!pid || state.socialGraphUi.saving) return;
+  state.socialGraphUi.saving = true;
+  const btn = document.getElementById("btnSgSaveLink");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/social-links", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ personaId: pid, links: nextLinks })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.socialGraph) {
+      const errEl = document.getElementById("sgError");
+      if (errEl) {
+        errEl.textContent = data.error || "保存关系网失败";
+        errEl.hidden = false;
+      }
+      return;
+    }
+    state.socialGraphUi.links = data.socialGraph.links || [];
+    if (state.vault && pid === state.activePersonaId) {
+      state.vault.socialGraph = data.socialGraph;
+    }
+    renderSocialGraphModal();
+    resetSocialGraphForm();
+    loadSocialHub({ silent: true }).catch(() => undefined);
+    showToast("关系网已同步到云端");
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`保存失败：${err.message || err}`);
+  } finally {
+    state.socialGraphUi.saving = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Group Memory Distill Modal (Save shared group memories into chosen members)
+// ---------------------------------------------------------------------------
+
+async function openGroupMemoryModal() {
+  const g = state.activeGroup;
+  if (!g) return;
+  if ((g.messages || []).length === 0) {
+    showToast("先在群里聊几句，再提炼群聊回忆吧~");
+    return;
+  }
+  state.groupMemoryUi.groupId = g.id;
+  state.groupMemoryUi.selectedIds = new Set(g.memberPersonaIds || []);
+  const picker = document.getElementById("gmTargetPersonas");
+  if (picker) {
+    picker.innerHTML = (g.memberPersonaIds || [])
+      .map(
+        (pid) => `<label class="group-member-opt is-checked">
+          <input type="checkbox" name="gmTarget" value="${escapeHtml(pid)}" checked />
+          <span class="group-member-opt-name">${escapeHtml(personaDisplayName(pid))}</span>
+        </label>`
+      )
+      .join("");
+  }
+  document.getElementById("gmTitle").value = `群聊回顾 · ${g.name}`;
+  document.getElementById("gmMood").value = "热闹开心";
+  document.getElementById("gmTags").value = `群聊, ${g.name}`;
+  document.getElementById("gmContent").value = "正在用 AI 提炼本场群聊回忆…";
+  document.getElementById("gmError").hidden = true;
+  openModal("groupMemoryModal");
+  await draftGroupMemoryWithAi();
+}
+
+function closeGroupMemoryModal() {
+  closeModal("groupMemoryModal");
+}
+
+async function draftGroupMemoryWithAi() {
+  const gid = state.groupMemoryUi.groupId;
+  if (!gid || state.groupMemoryUi.drafting) return;
+  state.groupMemoryUi.drafting = true;
+  const btn = document.getElementById("btnGmRedraft");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/groups/${encodeURIComponent(gid)}/summarize-memory`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}"
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.draft) {
+      document.getElementById("gmTitle").value = data.draft.title || "";
+      document.getElementById("gmMood").value = data.draft.mood || "";
+      document.getElementById("gmTags").value = (data.draft.tags || []).join(", ");
+      document.getElementById("gmContent").value = data.draft.content || "";
+    }
+  } catch (err) {
+    if (!(err instanceof AuthRequiredError)) showToast(`提炼失败：${err.message || err}`);
+  } finally {
+    state.groupMemoryUi.drafting = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Social Hub, Group Chat, Relationship Graph & Long-Press Events
+// ---------------------------------------------------------------------------
+
+function setupSocialAndLongPressEvents() {
+  document.getElementById("btnBackToHub")?.addEventListener("click", enterSocialHub);
+  document.getElementById("btnOpenSocialGraph")?.addEventListener("click", () => openSocialGraphModal());
+  document.getElementById("btnOpenSocialGraphProfile")?.addEventListener("click", () => openSocialGraphModal());
+  document.getElementById("btnCreateGroupHub")?.addEventListener("click", () => openGroupModal(null));
+
+  document.getElementById("hubSearchInput")?.addEventListener("input", (e) => {
+    state.hubQuery = e.target.value;
+    renderSocialHub();
+  });
+
+  document.getElementById("hubFilterPills")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-hub-filter]");
+    if (!btn) return;
+    state.hubFilter = btn.dataset.hubFilter;
+    renderSocialHub();
+  });
+
+  document.getElementById("socialFriendStrip")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-open-social-graph]")) {
+      openSocialGraphModal();
+      return;
+    }
+    const dmBtn = e.target.closest("[data-open-dm]");
+    if (dmBtn) openFriendDm(dmBtn.dataset.openDm);
+  });
+
+  document.getElementById("socialHubList")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-trigger-create-group]")) {
+      openGroupModal(null);
+      return;
+    }
+    const grpBtn = e.target.closest("[data-open-group]");
+    if (grpBtn) {
+      openGroupRoom(grpBtn.dataset.openGroup);
+      return;
+    }
+    const dmBtn = e.target.closest("[data-open-dm]");
+    if (dmBtn) openFriendDm(dmBtn.dataset.openDm);
+  });
+
+  document.getElementById("dmGroupSyncBar")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-jump-group]");
+    if (btn) openGroupRoom(btn.dataset.jumpGroup);
+  });
+
+  document.getElementById("groupMentionStrip")?.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-mention-name]");
+    if (!pill) return;
+    const name = pill.dataset.mentionName;
+    const input = document.getElementById("chatInput");
+    if (!input || !name) return;
+    const prefix = input.value && !/\s$/.test(input.value) ? " " : "";
+    input.value = `${input.value}${prefix}@${name} `;
+    autoResizeChatInput();
+    input.focus();
+  });
+
+  document.getElementById("btnGroupContinue")?.addEventListener("click", () => {
+    sendGroupChatMessage({ continueOnly: true });
+  });
+  document.getElementById("btnGroupMemory")?.addEventListener("click", openGroupMemoryModal);
+  document.getElementById("btnGroupSettings")?.addEventListener("click", () => {
+    if (state.activeGroup) openGroupModal(state.activeGroup);
+  });
+  document.getElementById("btnClearQuote")?.addEventListener("click", clearQuotedMessage);
+
+  // --- Clean 3x2 Long-Press & Right-Click on Chat Bubbles -------------------
+  const chatFeed = document.getElementById("chatFeed");
+  if (chatFeed) {
+    let lpTimer = 0;
+    let lpPressTimer = 0;
+    let lpStartX = 0;
+    let lpStartY = 0;
+    let lpBubble = null;
+    let lpMsgId = "";
+
+    const clearLp = () => {
+      if (lpTimer) {
+        clearTimeout(lpTimer);
+        lpTimer = 0;
+      }
+      if (lpPressTimer) {
+        clearTimeout(lpPressTimer);
+        lpPressTimer = 0;
+      }
+      if (lpBubble) {
+        lpBubble.classList.remove("is-pressing");
+        lpBubble = null;
+      }
+      lpMsgId = "";
+    };
+
+    chatFeed.addEventListener("pointerdown", (e) => {
+      if (e.button && e.button !== 0) return;
+      if (e.target.closest("button, a, summary, input, textarea, [data-copy-code]")) return;
+      const bubble = e.target.closest(".msg-bubble[data-msg-bubble]");
+      if (!bubble) return;
+      const msgId = bubble.dataset.msgBubble;
+      if (!msgId) return;
+      clearLp();
+      lpBubble = bubble;
+      lpMsgId = msgId;
+      lpStartX = e.clientX;
+      lpStartY = e.clientY;
+      lpPressTimer = setTimeout(() => {
+        if (lpBubble) lpBubble.classList.add("is-pressing");
+      }, 70);
+      lpTimer = setTimeout(() => {
+        const targetBubble = lpBubble;
+        const targetId = lpMsgId;
+        clearLp();
+        if (targetBubble && targetId) {
+          suppressNextFeedClick = true;
+          try {
+            if (navigator.vibrate) navigator.vibrate(12);
+          } catch {}
+          openBubbleActionMenu(targetId, targetBubble);
+          setTimeout(() => {
+            suppressNextFeedClick = false;
+          }, 360);
+        }
+      }, 380);
+    });
+
+    chatFeed.addEventListener("pointermove", (e) => {
+      if (!lpTimer) return;
+      if (Math.hypot(e.clientX - lpStartX, e.clientY - lpStartY) > 10) {
+        clearLp();
+      }
+    });
+    chatFeed.addEventListener("pointerup", clearLp);
+    chatFeed.addEventListener("pointercancel", clearLp);
+    chatFeed.addEventListener("scroll", () => {
+      clearLp();
+      if (state.bubbleMenu) closeBubbleActionMenu();
+    });
+    chatFeed.addEventListener(
+      "click",
+      (e) => {
+        if (suppressNextFeedClick) {
+          e.preventDefault();
+          e.stopPropagation();
+          suppressNextFeedClick = false;
+        }
+      },
+      true
+    );
+    chatFeed.addEventListener("contextmenu", (e) => {
+      const bubble = e.target.closest(".msg-bubble[data-msg-bubble]");
+      if (!bubble) return;
+      e.preventDefault();
+      clearLp();
+      openBubbleActionMenu(bubble.dataset.msgBubble, bubble);
+    });
+  }
+
+  document.getElementById("bubbleMenuBackdrop")?.addEventListener("click", closeBubbleActionMenu);
+  document.getElementById("bubbleActionGrid")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-bubble-act]");
+    if (!btn) return;
+    handleBubbleAction(btn.dataset.bubbleAct);
+  });
+
+  // --- Group Modal ----------------------------------------------------------
+  document.getElementById("btnCloseGroupModal")?.addEventListener("click", closeGroupModal);
+  document.getElementById("btnCancelGroup")?.addEventListener("click", closeGroupModal);
+  document.getElementById("groupModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "groupModal") closeGroupModal();
+  });
+  document.getElementById("grpMemberPicker")?.addEventListener("change", (e) => {
+    const opt = e.target.closest(".group-member-opt");
+    if (opt) opt.classList.toggle("is-checked", Boolean(e.target.checked));
+    const editId = document.getElementById("grpEditId")?.value.trim();
+    renderGroupAvatarEditor(editId && state.activeGroup?.id === editId ? state.activeGroup : null);
+  });
+  document.getElementById("btnPickGroupAvatar")?.addEventListener("click", () => {
+    const picker = document.getElementById("grpAvatarInput");
+    if (picker) {
+      picker.value = "";
+      picker.click();
+    }
+  });
+  document.getElementById("grpAvatarInput")?.addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (!isImageFile(file)) {
+      showToast("请选择图片文件作为群头像");
+      return;
+    }
+    try {
+      const resized = await resizeImageBlob(file, 512, 0.86);
+      clearGroupAvatarDraft();
+      state.groupAvatarDraft = {
+        blob: resized,
+        previewUrl: URL.createObjectURL(resized),
+        clearRequested: false
+      };
+      const editId = document.getElementById("grpEditId")?.value.trim();
+      renderGroupAvatarEditor(editId && state.activeGroup?.id === editId ? state.activeGroup : null);
+    } catch (err) {
+      showToast(`处理头像失败：${err?.message || err}`);
+    } finally {
+      e.target.value = "";
+    }
+  });
+  document.getElementById("btnClearGroupAvatar")?.addEventListener("click", () => {
+    clearGroupAvatarDraft();
+    state.groupAvatarDraft.clearRequested = true;
+    const editId = document.getElementById("grpEditId")?.value.trim();
+    renderGroupAvatarEditor(editId && state.activeGroup?.id === editId ? state.activeGroup : null);
+  });
+  document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("groupError");
+    errEl.hidden = true;
+    const editId = document.getElementById("grpEditId").value.trim();
+    const memberPersonaIds = Array.from(
+      document.querySelectorAll('#grpMemberPicker input[name="grpMember"]:checked')
+    ).map((el) => el.value);
+    if (memberPersonaIds.length < 2) {
+      errEl.textContent = "至少需要选择 2 位群成员";
+      errEl.hidden = false;
+      return;
+    }
+    const payload = {
+      name: document.getElementById("grpName").value.trim(),
+      scenePrompt: document.getElementById("grpScenePrompt").value.trim(),
+      memberPersonaIds,
+      maxSpeakersPerTurn: Number(document.getElementById("grpMaxSpeakers").value) || 2,
+      syncToDm: document.getElementById("grpSyncToDm").checked,
+      pinned: document.getElementById("grpPinned").checked
+    };
+    const btn = document.getElementById("btnSaveGroup");
+    btn.disabled = true;
+    try {
+      const url = editId ? `/api/groups/${encodeURIComponent(editId)}` : "/api/groups";
+      const res = await api(url, {
+        method: editId ? "PUT" : "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.group) {
+        errEl.textContent = data.error || "保存群聊失败";
+        errEl.hidden = false;
+        return;
+      }
+      let finalGroup = data.group;
+      // Apply custom group avatar upload or reset if changed
+      if (state.groupAvatarDraft.blob) {
+        const fd = new FormData();
+        fd.append("file", state.groupAvatarDraft.blob, "group-avatar.jpg");
+        const avRes = await api(`/api/groups/${encodeURIComponent(finalGroup.id)}/avatar`, {
+          method: "POST",
+          body: fd
+        });
+        const avData = await avRes.json().catch(() => ({}));
+        if (avRes.ok && avData.group) finalGroup = avData.group;
+      } else if (state.groupAvatarDraft.clearRequested && editId) {
+        const avRes = await api(`/api/groups/${encodeURIComponent(finalGroup.id)}/avatar`, {
+          method: "DELETE"
+        });
+        const avData = await avRes.json().catch(() => ({}));
+        if (avRes.ok && avData.group) finalGroup = avData.group;
+      }
+      closeGroupModal();
+      await loadSocialHub({ silent: true });
+      state.activeGroupId = finalGroup.id;
+      state.activeGroup = finalGroup;
+      state.chatMode = "group";
+      storageSet("cs_last_room", `group:${finalGroup.id}`);
+      renderChatAll();
+      showToast(editId ? "已保存群聊设置" : `已创建群聊「${finalGroup.name}」`);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        errEl.textContent = `网络错误：${err.message || err}`;
+        errEl.hidden = false;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btnClearGroupMessages")?.addEventListener("click", async () => {
+    const editId = document.getElementById("grpEditId").value.trim();
+    if (!editId || !window.confirm("清空该群聊的全部消息与前情摘要？")) return;
+    try {
+      const res = await api(`/api/groups/${encodeURIComponent(editId)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ clearMessages: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.group) {
+        state.activeGroup = data.group;
+        closeGroupModal();
+        renderChatAll();
+        loadSocialHub({ silent: true }).catch(() => undefined);
+        showToast("已清空群聊记录");
+      }
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`清空失败：${err.message || err}`);
+    }
+  });
+  document.getElementById("btnDeleteGroup")?.addEventListener("click", async () => {
+    const editId = document.getElementById("grpEditId").value.trim();
+    if (!editId || !window.confirm("确认删除此群聊？不会影响任何成员的私有手记与资源库。")) return;
+    try {
+      const res = await api(`/api/groups/${encodeURIComponent(editId)}`, { method: "DELETE" });
+      if (res.ok) {
+        closeGroupModal();
+        state.activeGroupId = "";
+        state.activeGroup = null;
+        await loadSocialHub({ silent: true });
+        enterSocialHub();
+        showToast("已删除群聊");
+      }
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) showToast(`删除失败：${err.message || err}`);
+    }
+  });
+
+  // --- Per-Persona Social Relationship Graph Modal --------------------------
+  document.getElementById("btnCloseSocialGraph")?.addEventListener("click", closeSocialGraphModal);
+  document.getElementById("socialGraphModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "socialGraphModal") closeSocialGraphModal();
+  });
+  document.getElementById("btnSgAutoSummarize")?.addEventListener("click", autoSummarizeSocialGraphForModal);
+  document.getElementById("sgPersonaTabs")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sg-persona]");
+    if (!btn) return;
+    loadSocialGraphForModal(btn.dataset.sgPersona);
+  });
+  document.getElementById("sgFamiliarity")?.addEventListener("input", (e) => {
+    const out = document.getElementById("sgFamiliarityVal");
+    if (out) out.textContent = e.target.value;
+  });
+  document.getElementById("btnSgResetForm")?.addEventListener("click", resetSocialGraphForm);
+  document.getElementById("sgLinksList")?.addEventListener("click", (e) => {
+    const editBtn = e.target.closest("[data-sg-edit]");
+    if (editBtn) {
+      const link = (state.socialGraphUi.links || []).find(
+        (l) => l.targetPersonaId === editBtn.dataset.sgEdit
+      );
+      if (link) {
+        const fold = document.getElementById("sgManualFold");
+        if (fold) fold.open = true;
+        document.getElementById("sgTargetPersona").value = link.targetPersonaId;
+        document.getElementById("sgRelationLabel").value = link.relationLabel || "";
+        document.getElementById("sgCallsign").value = link.callsign || "";
+        document.getElementById("sgFamiliarity").value = String(link.familiarity ?? 65);
+        document.getElementById("sgFamiliarityVal").textContent = String(link.familiarity ?? 65);
+        document.getElementById("sgAttitude").value = link.attitude || "";
+      }
+      return;
+    }
+    const delBtn = e.target.closest("[data-sg-del]");
+    if (delBtn) {
+      const next = (state.socialGraphUi.links || []).filter(
+        (l) => l.targetPersonaId !== delBtn.dataset.sgDel
+      );
+      saveSocialGraphLinks(next);
+    }
+  });
+  document.getElementById("sgAddForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("sgError");
+    errEl.hidden = true;
+    const targetPersonaId = document.getElementById("sgTargetPersona").value;
+    const relationLabel = document.getElementById("sgRelationLabel").value.trim();
+    const callsign = document.getElementById("sgCallsign").value.trim();
+    const familiarity = Number(document.getElementById("sgFamiliarity").value) || 50;
+    const attitude = document.getElementById("sgAttitude").value.trim();
+    if (!targetPersonaId) {
+      errEl.textContent = "请先创建至少 2 位人设后再添加关系";
+      errEl.hidden = false;
+      return;
+    }
+    if (!relationLabel) {
+      errEl.textContent = "请填写关系标签";
+      errEl.hidden = false;
+      return;
+    }
+    const filtered = (state.socialGraphUi.links || []).filter(
+      (l) => l.targetPersonaId !== targetPersonaId
+    );
+    filtered.push({
+      targetPersonaId,
+      relationLabel,
+      ...(callsign ? { callsign } : {}),
+      familiarity,
+      ...(attitude ? { attitude } : {})
+    });
+    await saveSocialGraphLinks(filtered);
+  });
+
+  // --- Group Memory Distill Modal -------------------------------------------
+  document.getElementById("btnCloseGroupMemory")?.addEventListener("click", closeGroupMemoryModal);
+  document.getElementById("btnGmCancel")?.addEventListener("click", closeGroupMemoryModal);
+  document.getElementById("groupMemoryModal")?.addEventListener("click", (e) => {
+    if (e.target.id === "groupMemoryModal") closeGroupMemoryModal();
+  });
+  document.getElementById("btnGmRedraft")?.addEventListener("click", draftGroupMemoryWithAi);
+  document.getElementById("gmTargetPersonas")?.addEventListener("change", (e) => {
+    const opt = e.target.closest(".group-member-opt");
+    if (opt) opt.classList.toggle("is-checked", Boolean(e.target.checked));
+  });
+  document.getElementById("groupMemoryForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("gmError");
+    errEl.hidden = true;
+    const targetIds = Array.from(
+      document.querySelectorAll('#gmTargetPersonas input[name="gmTarget"]:checked')
+    ).map((el) => el.value);
+    if (targetIds.length === 0) {
+      errEl.textContent = "请至少选择 1 位成员存入回忆";
+      errEl.hidden = false;
+      return;
+    }
+    const title = document.getElementById("gmTitle").value.trim();
+    const content = document.getElementById("gmContent").value.trim();
+    const mood = document.getElementById("gmMood").value.trim();
+    const tags = splitTags(document.getElementById("gmTags").value);
+    if (!title || !content) {
+      errEl.textContent = "标题与正文不能为空";
+      errEl.hidden = false;
+      return;
+    }
+    const btn = document.getElementById("btnGmSubmit");
+    btn.disabled = true;
+    try {
+      let okCount = 0;
+      for (const pid of targetIds) {
+        const res = await api("/api/memories", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            personaId: pid,
+            layer: "journal",
+            title,
+            content,
+            mood,
+            tags,
+            importance: 4
+          })
+        });
+        if (res.ok) okCount += 1;
+      }
+      if (okCount === 0) {
+        errEl.textContent = "存入失败，请稍后重试";
+        errEl.hidden = false;
+        return;
+      }
+      closeGroupMemoryModal();
+      if (targetIds.includes(state.activePersonaId)) {
+        await refreshVault();
+      }
+      showToast(`已将群聊回忆分别存入 ${okCount} 位成员的手记`);
+    } catch (err) {
+      if (!(err instanceof AuthRequiredError)) {
+        errEl.textContent = `存入失败：${err.message || err}`;
+        errEl.hidden = false;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

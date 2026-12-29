@@ -30,6 +30,11 @@ export interface PersonaCard {
   avatarAssetId?: string;
   tags: string[];
   relationship?: PersonaRelationship;
+  memoryPolicy?: {
+    autoMemoryEnabled?: boolean;
+    sensitivity?: string;
+    notes?: string;
+  };
   version: number;
   updatedAt: string;
   updatedByDevice: string;
@@ -270,7 +275,7 @@ function extractObjectEtag(obj: R2Object | null | undefined): string | null {
  * Prevents concurrent writes (e.g. parallel event appends, index updates, or async
  * rolling-summary writebacks) from silently clobbering each other.
  */
-async function casWriteObject<T>(
+export async function casWriteObject<T>(
   bucket: R2Bucket,
   key: string,
   buildNext: (currentText: string | null) => { body: string; result: T } | null,
@@ -665,6 +670,7 @@ export interface SaveMemoryInput {
   tags?: unknown;
   mood?: string;
   importance?: number;
+  source?: "user" | "auto";
   linkedAssetIds?: unknown;
   /** Explicitly rejected: archiving must go through the desktop approval queue. */
   archived?: unknown;
@@ -751,7 +757,10 @@ export async function saveMemory(
     tags,
     linkedAssetIds,
     importance,
-    ...(existing?.source ? { source: existing.source } : { source: "user" as const }),
+    source:
+      input.source === "auto" || input.source === "user"
+        ? input.source
+        : existing?.source ?? ("user" as const),
     ...(moodValue ? { mood: moodValue.slice(0, 80) } : {}),
     createdAt: existing?.createdAt ?? nowIso,
     updatedAt: nowIso,
@@ -2626,6 +2635,155 @@ export async function saveGalleryConfig(
         personaId: input.personaId,
         categories: nextCategories,
         stickerMoods: nextMoods.length > 0 ? nextMoods : [...DEFAULT_STICKER_MOODS],
+        updatedAt: nowIso,
+        updatedByDevice: input.deviceId
+      };
+      return {
+        body: JSON.stringify(next, null, 2) + "\n",
+        result: next
+      };
+    },
+    { contentType: "application/json; charset=utf-8" }
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Per-Persona Directed Relationship Graph (personas/<personaId>/social-links.json)
+// Strictly isolated inside each persona's vault; directional subjective view.
+// ---------------------------------------------------------------------------
+
+export const MAX_PERSONA_SOCIAL_LINKS = 40;
+
+export interface PersonaSocialLink {
+  targetPersonaId: string;
+  relationLabel: string;
+  callsign?: string;
+  attitude: string;
+  familiarity: number; // 0-100
+  updatedAt: string;
+}
+
+export interface PersonaSocialGraph {
+  schemaVersion: 1;
+  personaId: string;
+  links: PersonaSocialLink[];
+  updatedAt: string;
+  updatedByDevice: string;
+}
+
+export interface SaveSocialGraphInput {
+  personaId: string;
+  deviceId: string;
+  links: unknown;
+}
+
+function socialGraphKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), "personas", personaId, "social-links.json");
+}
+
+function createDefaultSocialGraph(personaId: string): PersonaSocialGraph {
+  return {
+    schemaVersion: 1,
+    personaId,
+    links: [],
+    updatedAt: "",
+    updatedByDevice: ""
+  };
+}
+
+function normalizeSocialLinks(
+  ownerPersonaId: string,
+  raw: unknown,
+  nowIso: string
+): PersonaSocialLink[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PersonaSocialLink[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const targetPersonaId =
+      typeof item.targetPersonaId === "string" ? item.targetPersonaId.trim() : "";
+    if (!targetPersonaId || targetPersonaId === ownerPersonaId || !isValidId(targetPersonaId)) {
+      continue;
+    }
+    if (seen.has(targetPersonaId)) continue;
+    seen.add(targetPersonaId);
+    const relationLabel =
+      typeof item.relationLabel === "string" && item.relationLabel.trim()
+        ? item.relationLabel.trim().slice(0, 40)
+        : "认识的伙伴";
+    const callsign =
+      typeof item.callsign === "string" && item.callsign.trim()
+        ? item.callsign.trim().slice(0, 32)
+        : undefined;
+    const attitude =
+      typeof item.attitude === "string" ? item.attitude.trim().slice(0, 280) : "";
+    const rawFam = typeof item.familiarity === "number" ? item.familiarity : Number(item.familiarity);
+    const familiarity = Number.isFinite(rawFam)
+      ? Math.max(0, Math.min(100, Math.round(rawFam)))
+      : 50;
+    const updatedAt =
+      typeof item.updatedAt === "string" && item.updatedAt.trim() ? item.updatedAt.trim() : nowIso;
+    out.push({
+      targetPersonaId,
+      relationLabel,
+      ...(callsign ? { callsign } : {}),
+      attitude,
+      familiarity,
+      updatedAt
+    });
+    if (out.length >= MAX_PERSONA_SOCIAL_LINKS) break;
+  }
+  return out;
+}
+
+function normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGraph {
+  if (!isRecord(raw)) return createDefaultSocialGraph(personaId);
+  const nowIso = new Date().toISOString();
+  return {
+    schemaVersion: 1,
+    personaId,
+    links: normalizeSocialLinks(personaId, raw.links, nowIso),
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+    updatedByDevice: typeof raw.updatedByDevice === "string" ? raw.updatedByDevice : ""
+  };
+}
+
+export async function readSocialGraph(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<PersonaSocialGraph> {
+  if (!isValidId(personaId)) return createDefaultSocialGraph(personaId || "default");
+  const obj = await bucket.get(socialGraphKey(rawPrefix, personaId));
+  if (!obj) return createDefaultSocialGraph(personaId);
+  try {
+    return normalizeSocialGraph(personaId, await obj.json());
+  } catch {
+    return createDefaultSocialGraph(personaId);
+  }
+}
+
+export async function saveSocialGraph(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  input: SaveSocialGraphInput
+): Promise<PersonaSocialGraph> {
+  if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, input.personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const key = socialGraphKey(rawPrefix, input.personaId);
+  return casWriteObject(
+    bucket,
+    key,
+    () => {
+      const nowIso = new Date().toISOString();
+      const next: PersonaSocialGraph = {
+        schemaVersion: 1,
+        personaId: input.personaId,
+        links: normalizeSocialLinks(input.personaId, input.links, nowIso),
         updatedAt: nowIso,
         updatedByDevice: input.deviceId
       };

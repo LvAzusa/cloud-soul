@@ -652,6 +652,19 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, persona });
   }
 
+  const personaSocialMatch = pathname.match(/^\/api\/personas\/([^/]+)\/social-links$/);
+  if (personaSocialMatch) {
+    const id = requireValidPersonaId(decodePathSegment(personaSocialMatch[1], "personaId"));
+    if (method === "GET") {
+      return sendJson(res, 200, { ok: true, socialGraph: store.getSocialGraph(id) });
+    }
+    if (method === "PUT" || method === "POST") {
+      const body = await readJsonBody<{ links?: unknown }>(req);
+      const socialGraph = store.saveSocialGraph(id, body.links ?? []);
+      return sendJson(res, 200, { ok: true, socialGraph });
+    }
+  }
+
   const personaLocalMatch = pathname.match(/^\/api\/personas\/([^/]+)\/local-setting$/);
   if (method === "POST" && personaLocalMatch) {
     const id = requireValidPersonaId(decodePathSegment(personaLocalMatch[1], "personaId"));
