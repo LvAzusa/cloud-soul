@@ -79,6 +79,9 @@ const state = {
   personas: [],
   activePersonaId: storageGet("cs_active_persona") || "",
   vault: null,
+  vaultArchivedLoaded: false,
+  vaultLoadPromise: null,
+  bootHubPromise: null,
 
   // Journal
   memoryLayer: "all",
@@ -6164,6 +6167,9 @@ function switchTab(tabId) {
   if (tabId !== "chat") {
     closeSessionMenu();
     closeStickerTray();
+    if (state.activePersonaId && (!state.vault || state.vault.persona?.id !== state.activePersonaId)) {
+      ensureActiveVaultLoaded().catch(() => undefined);
+    }
   }
   requestAnimationFrame(() => {
     updateMemorySegmentIndicator();
@@ -6323,16 +6329,19 @@ function renderAll() {
 // Data loading / refresh
 // ---------------------------------------------------------------------------
 
-async function refreshVault() {
+async function refreshVault(opts = {}) {
   if (!state.activePersonaId) return;
+  const includeArchived =
+    opts.includeArchived === true || state.memoryShowArchived || state.galleryShowArchived;
   try {
     const res = await api(
-      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=1`
+      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=${includeArchived ? "1" : "0"}`
     );
     if (!res.ok) return;
     const data = await res.json();
     if (!data.vault) return;
     state.vault = data.vault;
+    state.vaultArchivedLoaded = includeArchived;
     maybeSeedEmptySessionWithHandoff();
     renderAll();
     if (state.lightboxAssetId && !document.getElementById("lightboxModal").hidden) {
@@ -6345,8 +6354,53 @@ async function refreshVault() {
   }
 }
 
+async function ensureActiveVaultLoaded(opts = {}) {
+  if (!state.activePersonaId) return false;
+  const needArchived =
+    opts.includeArchived === true || state.memoryShowArchived || state.galleryShowArchived;
+  if (
+    !opts.force &&
+    state.vault?.persona?.id === state.activePersonaId &&
+    (!needArchived || state.vaultArchivedLoaded)
+  ) {
+    return true;
+  }
+  if (state.vaultLoadPromise && !opts.force) return state.vaultLoadPromise;
+  const targetPersonaId = state.activePersonaId;
+  const task = (async () => {
+    const vaultRes = await api(
+      `/api/vault?personaId=${encodeURIComponent(targetPersonaId)}&includeArchived=${needArchived ? "1" : "0"}`
+    );
+    if (!vaultRes.ok) return false;
+    const vaultData = await vaultRes.json();
+    if (!vaultData.vault) return false;
+    if (state.activePersonaId !== targetPersonaId) return false;
+    state.vault = vaultData.vault;
+    state.vaultArchivedLoaded = needArchived;
+    if (state.sessionsPersonaId !== targetPersonaId) {
+      state.pendingAttachments = [];
+      loadSessions(targetPersonaId);
+      hideChatStatus();
+    }
+    maybeSeedEmptySessionWithHandoff();
+    renderAll();
+    syncSessionsFromCloud(targetPersonaId).catch(() => undefined);
+    ensureDailyStatus().catch(() => undefined);
+    return true;
+  })().finally(() => {
+    if (state.vaultLoadPromise === task) state.vaultLoadPromise = null;
+  });
+  state.vaultLoadPromise = task;
+  return task;
+}
+
 async function loadVaultData() {
   try {
+    const lastRoom = !state.bootedRoom ? (storageGet("cs_last_room") || "") : "";
+    const hubFirstBoot = !state.bootedRoom && (lastRoom === "hub" || lastRoom.startsWith("group:"));
+    if (hubFirstBoot) {
+      state.bootHubPromise = loadSocialHub({ silent: true });
+    }
     const listRes = await api("/api/personas");
     if (!listRes.ok) {
       document.getElementById("pageSubtitle").textContent = "R2 尚未连接";
@@ -6357,6 +6411,7 @@ async function loadVaultData() {
 
     if (state.personas.length === 0) {
       state.vault = null;
+      state.vaultArchivedLoaded = false;
       state.sessions = [];
       state.activePersonaId = "";
       renderAll();
@@ -6370,24 +6425,26 @@ async function loadVaultData() {
       state.activePersonaId = state.personas[0].id;
     }
     storageSet("cs_active_persona", state.activePersonaId);
-
-    const vaultRes = await api(
-      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=1`
-    );
-    if (!vaultRes.ok) return false;
-    const vaultData = await vaultRes.json();
-    if (!vaultData.vault) return false;
-    state.vault = vaultData.vault;
-
-    if (state.sessionsPersonaId !== state.activePersonaId || previousPersona !== state.activePersonaId) {
+    if (previousPersona !== state.activePersonaId) {
+      state.vault = null;
+      state.vaultArchivedLoaded = false;
       state.pendingAttachments = [];
       loadSessions(state.activePersonaId);
       hideChatStatus();
     }
-    maybeSeedEmptySessionWithHandoff();
-    renderAll();
-    syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
-    ensureDailyStatus().catch(() => undefined);
+
+    // First-screen optimization: when landing on Social Hub or Group Chat, skip eager full
+    // Vault hydration on cold boot and hydrate on demand when entering DM / Journal / Gallery.
+    if (hubFirstBoot) {
+      state.bootedRoom = true;
+      renderPersonaPermissions();
+      renderPersonaSelector();
+      await restoreInitialChatRoom();
+      return true;
+    }
+
+    const loaded = await ensureActiveVaultLoaded({ force: true });
+    if (!loaded) return false;
     if (!state.bootedRoom) {
       state.bootedRoom = true;
       restoreInitialChatRoom().catch(() => undefined);
@@ -7165,6 +7222,9 @@ function setupEvents() {
   document.getElementById("chkMemoryArchived").addEventListener("change", (e) => {
     state.memoryShowArchived = e.target.checked;
     renderMemories();
+    if (state.memoryShowArchived && !state.vaultArchivedLoaded) {
+      refreshVault({ includeArchived: true }).catch(() => undefined);
+    }
   });
 
   document.getElementById("memorySearch").addEventListener("input", (e) => {
@@ -7361,6 +7421,9 @@ function setupEvents() {
   document.getElementById("chkGalleryArchived").addEventListener("change", (e) => {
     state.galleryShowArchived = e.target.checked;
     renderGallery();
+    if (state.galleryShowArchived && !state.vaultArchivedLoaded) {
+      refreshVault({ includeArchived: true }).catch(() => undefined);
+    }
   });
   document.getElementById("galleryTagFilters").addEventListener("click", (e) => {
     const chip = e.target.closest("[data-gallery-tag]");
@@ -8690,7 +8753,8 @@ async function loadSocialHub(opts = {}) {
 
 async function restoreInitialChatRoom() {
   const lastRoom = storageGet("cs_last_room") || "";
-  const hubPromise = loadSocialHub({ silent: true });
+  const hubPromise = state.bootHubPromise || loadSocialHub({ silent: true });
+  state.bootHubPromise = null;
   if (lastRoom === "hub") {
     state.chatMode = "hub";
     renderChatAll();
@@ -8708,6 +8772,9 @@ async function restoreInitialChatRoom() {
   }
   state.chatMode = "dm";
   storageSet("cs_last_room", `dm:${state.activePersonaId}`);
+  if (!state.vault || state.vault.persona?.id !== state.activePersonaId) {
+    await ensureActiveVaultLoaded();
+  }
   renderChatAll();
   await hubPromise;
 }
@@ -8739,6 +8806,8 @@ async function openFriendDm(personaId) {
   state.chatMode = "dm";
   if (personaId && personaId !== state.activePersonaId) {
     await switchPersona(personaId);
+  } else if (!state.vault || state.vault.persona?.id !== state.activePersonaId) {
+    await ensureActiveVaultLoaded();
   }
   storageSet("cs_last_room", `dm:${state.activePersonaId}`);
   renderChatAll();

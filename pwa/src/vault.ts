@@ -5,6 +5,7 @@ import {
   PWA_APPROVAL_ACTIONS,
   PWA_APPROVAL_INDEX_KEY,
   PWA_APPROVAL_STATUSES,
+  PWA_PROJECTIONS_PREFIX,
   normalizePrefix,
   type PwaApprovalAction,
   type PwaApprovalIndex,
@@ -807,6 +808,7 @@ export async function saveMemory(
     op: "memory.upsert",
     payload: memory
   });
+  await invalidatePersonaOverview(bucket, rawPrefix, input.personaId);
 
   return { memory, eventKey, created: !existing };
 }
@@ -990,6 +992,7 @@ export async function uploadAsset(
     op: "asset.register",
     payload: record
   });
+  await invalidatePersonaOverview(bucket, rawPrefix, input.personaId);
 
   return { asset: record, deduped: false, created: true, blobReused: blobExists, eventKey };
 }
@@ -1067,6 +1070,7 @@ export async function updateAsset(
     if (patchCategory) asset.category = patchCategory;
     else delete asset.category;
   }
+  await invalidatePersonaOverview(bucket, rawPrefix, input.personaId);
   return { asset, eventKey };
 }
 
@@ -2334,7 +2338,7 @@ async function syncSessionIndexEntry(
   const sessionId = savedSession.id;
   const entry = buildSessionIndexEntry(savedSession);
   const idxKey = sessionIndexKey(rawPrefix, personaId);
-  const { activeCount, totalCount, evictedIds, autoArchivedIds } = await casWriteObject(
+  const { activeCount, totalCount, evictedIds, autoArchivedIds, latestActiveSession } = await casWriteObject(
     bucket,
     idxKey,
     (currentText) => {
@@ -2379,13 +2383,15 @@ async function syncSessionIndexEntry(
         updatedAt: new Date().toISOString(),
         sessions: nextList
       };
+      const latestActive = nextList.find((s) => !s.archived) ?? null;
       return {
         body: JSON.stringify(nextIndex, null, 2) + "\n",
         result: {
           activeCount: nextList.filter((s) => !s.archived).length,
           totalCount: nextList.length,
           evictedIds: evicted,
-          autoArchivedIds: autoArchived
+          autoArchivedIds: autoArchived,
+          latestActiveSession: latestActive
         }
       };
     },
@@ -2422,6 +2428,7 @@ async function syncSessionIndexEntry(
     );
   }
 
+  await patchPersonaOverviewSession(bucket, rawPrefix, personaId, latestActiveSession);
   return { session: savedSession, entry, activeCount, totalCount, evictedIds };
 }
 
@@ -2960,8 +2967,9 @@ export async function deleteSession(
 
   const idxKey = sessionIndexKey(rawPrefix, personaId);
   const idxHead = await bucket.head(idxKey);
+  let latestActive: PwaSessionIndexEntry | null = null;
   if (idxHead) {
-    await casWriteObject(
+    latestActive = await casWriteObject<PwaSessionIndexEntry | null>(
       bucket,
       idxKey,
       (currentText) => {
@@ -2973,11 +2981,15 @@ export async function deleteSession(
           updatedAt: new Date().toISOString(),
           sessions: filtered
         };
-        return { body: JSON.stringify(nextIndex, null, 2) + "\n", result: undefined };
+        return {
+          body: JSON.stringify(nextIndex, null, 2) + "\n",
+          result: filtered.find((s) => !s.archived) ?? null
+        };
       },
       { contentType: "application/json; charset=utf-8" }
     );
   }
+  await patchPersonaOverviewSession(bucket, rawPrefix, personaId, latestActive);
   return { deleted: existed };
 }
 
@@ -3139,6 +3151,7 @@ export async function saveOutfit(
   await bucket.put(outfitKey(rawPrefix, input.personaId), JSON.stringify(outfit, null, 2) + "\n", {
     httpMetadata: { contentType: "application/json; charset=utf-8" }
   });
+  await invalidatePersonaOverview(bucket, rawPrefix, input.personaId);
   return outfit;
 }
 
@@ -3151,6 +3164,7 @@ export async function clearOutfit(
   const key = outfitKey(rawPrefix, personaId);
   const existed = Boolean(await bucket.head(key));
   await bucket.delete(key);
+  await invalidatePersonaOverview(bucket, rawPrefix, personaId);
   return existed;
 }
 
@@ -3272,6 +3286,7 @@ export async function saveDailyStatus(
     JSON.stringify(normalized, null, 2) + "\n",
     { httpMetadata: { contentType: "application/json; charset=utf-8" } }
   );
+  await patchPersonaOverviewDailyStatus(bucket, rawPrefix, status.personaId, normalized);
   return normalized;
 }
 
@@ -3674,5 +3689,121 @@ export async function saveSocialGraph(
     const next = { ...current, revision: current.revision + 1, links: [...edges.values()], updatedAt, updatedByDevice: input.deviceId };
     return { kind: "write", body: JSON.stringify(next), result: next };
   }, { contentType: "application/json", maxRetries: 24 });
-  return { ...graph, links: graph.links.filter(l => !l.deleted) };
+  const activeLinks = graph.links.filter(l => !l.deleted);
+  await patchPersonaOverviewSocialCount(bucket, rawPrefix, input.personaId, activeLinks.length, graph.revision);
+  return { ...graph, links: activeLinks };
+}
+
+// ---------------------------------------------------------------------------
+// Low-level overview projection invalidation & incremental patch helpers
+// ---------------------------------------------------------------------------
+
+export function personaOverviewKey(rawPrefix: string | undefined, personaId: string): string {
+  return joinKey(normalizePrefix(rawPrefix), PWA_PROJECTIONS_PREFIX, personaId, "overview.json");
+}
+
+export async function invalidatePersonaOverview(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string
+): Promise<void> {
+  if (!isValidId(personaId)) return;
+  try {
+    await bucket.delete(personaOverviewKey(rawPrefix, personaId));
+  } catch {
+    // Best-effort projection invalidation; truth source already succeeded.
+  }
+}
+
+async function patchExistingOverview(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  mutate: (current: Record<string, unknown>) => Record<string, unknown> | null
+): Promise<void> {
+  if (!isValidId(personaId)) return;
+  const key = personaOverviewKey(rawPrefix, personaId);
+  try {
+    await casWriteObject<void>(
+      bucket,
+      key,
+      (currentText) => {
+        if (!currentText) return { kind: "noop", result: undefined };
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(currentText);
+        } catch {
+          return { kind: "noop", result: undefined };
+        }
+        if (!isRecord(parsed) || parsed.schemaVersion !== 1 || parsed.personaId !== personaId) {
+          return { kind: "noop", result: undefined };
+        }
+        const next = mutate(parsed);
+        if (!next) return { kind: "noop", result: undefined };
+        return {
+          kind: "write",
+          body: JSON.stringify(next, null, 2) + "\n",
+          result: undefined
+        };
+      },
+      { contentType: "application/json; charset=utf-8", maxRetries: 4 }
+    );
+  } catch {
+    await bucket.delete(key).catch(() => undefined);
+  }
+}
+
+export async function patchPersonaOverviewSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  latest: PwaSessionIndexEntry | null
+): Promise<void> {
+  await patchExistingOverview(bucket, rawPrefix, personaId, (current) => {
+    const next: Record<string, unknown> = {
+      ...current,
+      generatedAt: new Date().toISOString()
+    };
+    if (latest) {
+      next.latestSessionId = latest.id;
+      next.latestSessionTitle = latest.title;
+      next.latestSessionAt = latest.updatedAt;
+      next.latestSessionPreview = latest.lastPreview || latest.title;
+    } else {
+      delete next.latestSessionId;
+      delete next.latestSessionTitle;
+      delete next.latestSessionAt;
+      delete next.latestSessionPreview;
+    }
+    return next;
+  });
+}
+
+export async function patchPersonaOverviewDailyStatus(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  dailyStatus: PersonaDailyStatus
+): Promise<void> {
+  await patchExistingOverview(bucket, rawPrefix, personaId, (current) => ({
+    ...current,
+    generatedAt: new Date().toISOString(),
+    dailyStatusDate: dailyStatus.date,
+    dailyStatusSlots: dailyStatus.slots
+  }));
+}
+
+export async function patchPersonaOverviewSocialCount(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  socialLinksCount: number,
+  socialRevision: number
+): Promise<void> {
+  await patchExistingOverview(bucket, rawPrefix, personaId, (current) => ({
+    ...current,
+    generatedAt: new Date().toISOString(),
+    socialLinksCount,
+    socialRevision
+  }));
 }

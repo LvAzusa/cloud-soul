@@ -1,4 +1,9 @@
 import { loadPwaRuntimeConfig } from "./pwa-config.js";
+import {
+  PWA_PERSONA_DIRECTORY_KEY,
+  invalidateDesktopPersonaOverview,
+  syncDesktopPersonaDirectory
+} from "./projections.js";
 import { isDeepStrictEqual } from "node:util";
 import { resolveAutoMemoryPermission } from "../types.js";
 import { ObjectStoragePreconditionError } from "./object-storage.js";
@@ -111,13 +116,37 @@ export class CloudSyncEngine {
           ? cfg.allowAutoMemoryCard : runtime.config.features?.allowAutoMemoryCard !== false;
         if (allowed !== cfg.allowAutoMemoryCard) this.store.updateConfig({ allowAutoMemoryCard: allowed });
       }
-      await this.syncPersonas(remoteProfiles, state, report);
-      await this.syncEvents(cfg.deviceId, remoteEvents, state, report);
+      const dirtyPersonaIds = new Set<string>();
+      const personasChanged = await this.syncPersonas(remoteProfiles, state, report, dirtyPersonaIds);
+      await this.syncEvents(cfg.deviceId, remoteEvents, state, report, dirtyPersonaIds);
       await this.syncHandoffs(remoteHandoffs, state);
       await this.syncGalleryConfigs(remoteGalleryConfigs, state);
-      await this.syncSocialGraphs(remoteSocialGraphs, state);
+      await this.syncSocialGraphs(remoteSocialGraphs, state, dirtyPersonaIds);
       await this.uploadPendingBlobs(remoteBlobKeys, report);
       await this.syncThumbs(remoteThumbKeys, report);
+
+      // Phase 1D: maintain lightweight R2 projections when PWA is enabled or projections
+      // already exist in R2 (zero extra R2 calls on idle sync or desktop-only vaults).
+      const pwaConfigured = Boolean(cfg.pwaConfigKey?.trim() || cfg.pwaUrl?.trim());
+      const hasProjectionChanges = personasChanged || dirtyPersonaIds.size > 0;
+      if (hasProjectionChanges || (pwaConfigured && !state.personaDirectorySynced)) {
+        try {
+          let shouldMaintain = pwaConfigured || state.personaDirectorySynced === true;
+          if (!shouldMaintain) {
+            const head = await this.storage.headObject(PWA_PERSONA_DIRECTORY_KEY);
+            shouldMaintain = head.exists;
+          }
+          if (shouldMaintain) {
+            await syncDesktopPersonaDirectory(this.storage, this.store);
+            state.personaDirectorySynced = true;
+            for (const pid of dirtyPersonaIds) {
+              await invalidateDesktopPersonaOverview(this.storage, pid);
+            }
+          }
+        } catch {
+          // Projection maintenance is strictly best-effort and never blocks truth-source sync.
+        }
+      }
 
       state.lastSyncAt = report.syncedAt;
       state.lastError = null;
@@ -228,8 +257,10 @@ export class CloudSyncEngine {
   private async syncPersonas(
     remoteProfileObjs: RemoteObjectSummary[],
     state: SyncState,
-    report: SyncReport
-  ): Promise<void> {
+    report: SyncReport,
+    dirtyPersonaIds?: Set<string>
+  ): Promise<boolean> {
+    let changed = false;
     const remoteEtags = state.remotePersonaEtags ?? {};
     const digests = state.syncedPersonaDigests ??= {};
     const digest = (card: PersonaCard) => sha256Buffer(Buffer.from(JSON.stringify(card)));
@@ -257,6 +288,8 @@ export class CloudSyncEngine {
         state.remotePersonaVersions[id] = local.version;
         remoteEtags[id] = res.etag;
         report.pushedPersonas += 1;
+        dirtyPersonaIds?.add(id);
+        changed = true;
         continue;
       }
 
@@ -281,6 +314,8 @@ export class CloudSyncEngine {
         state.remotePersonaVersions[id] = remote.version;
         remoteEtags[id] = actualRemoteEtag;
         report.pulledPersonas += 1;
+        dirtyPersonaIds?.add(id);
+        changed = true;
         continue;
       }
 
@@ -294,6 +329,8 @@ export class CloudSyncEngine {
         state.remotePersonaVersions[id] = remote.version;
         remoteEtags[id] = actualRemoteEtag;
         report.pulledPersonas += 1;
+        dirtyPersonaIds?.add(id);
+        changed = true;
         continue;
       }
 
@@ -329,6 +366,8 @@ export class CloudSyncEngine {
       state.remotePersonaVersions[id] = next.version;
       remoteEtags[id] = res.etag;
       report.pushedPersonas += 1;
+      dirtyPersonaIds?.add(id);
+      changed = true;
     }
 
     state.remotePersonaEtags = remoteEtags;
@@ -340,6 +379,7 @@ export class CloudSyncEngine {
         this.store.updateConfig({ activePersonaId: firstActive.id });
       }
     }
+    return changed;
   }
 
   private async pushPersona(card: PersonaCard, etag?: string): Promise<{ etag: string }> {
@@ -370,7 +410,8 @@ export class CloudSyncEngine {
     myDeviceId: string,
     remoteEventObjs: RemoteObjectSummary[],
     state: SyncState,
-    report: SyncReport
+    report: SyncReport,
+    dirtyPersonaIds?: Set<string>
   ): Promise<void> {
     const localFiles = this.store.listLocalEventFiles().filter((f) => f.deviceId === myDeviceId);
     for (const file of localFiles) {
@@ -381,6 +422,7 @@ export class CloudSyncEngine {
         state.uploadedEventBytes[file.relKey] = buf.byteLength;
         state.remoteEventEtags[file.relKey] = res.etag;
         report.pushedEventFiles += 1;
+        dirtyPersonaIds?.add(file.personaId);
       }
     }
 
@@ -409,6 +451,7 @@ export class CloudSyncEngine {
       fs.writeFileSync(localPath, data.body);
       state.remoteEventEtags[obj.key] = data.etag || obj.etag;
       report.pulledEventFiles += 1;
+      dirtyPersonaIds?.add(personaId);
       pulledAny = true;
     }
 
@@ -550,7 +593,8 @@ export class CloudSyncEngine {
 
   private async syncSocialGraphs(
     remoteGraphObjs: RemoteObjectSummary[],
-    state: SyncState
+    state: SyncState,
+    dirtyPersonaIds?: Set<string>
   ): Promise<void> {
     const graphEtags = state.remoteSocialGraphEtags ?? {};
     const remoteMeta = new Map<string, RemoteObjectSummary>();
@@ -566,9 +610,19 @@ export class CloudSyncEngine {
 
     for (const personaId of personaIds) {
       const key = `personas/${personaId}/social-links.json`;
-      if (!this.store.hasLocalSocialGraph(personaId) && !remoteMeta.has(personaId)) continue;
+      const remoteObj = remoteMeta.get(personaId);
+      if (!this.store.hasLocalSocialGraph(personaId) && !remoteObj) continue;
       const bases = state.socialGraphBases ??= {};
       const conflicts = state.socialConflicts ??= [];
+      if (
+        remoteObj &&
+        graphEtags[personaId] &&
+        graphEtags[personaId] === remoteObj.etag &&
+        Object.hasOwn(bases, personaId) &&
+        isDeepStrictEqual(this.store.getSocialGraph(personaId, true).links, bases[personaId])
+      ) {
+        continue;
+      }
       for (let attempt = 0; ; attempt++) {
         const local = this.store.getSocialGraph(personaId, true);
         const data = await this.storage.getObject(key);
@@ -634,7 +688,11 @@ export class CloudSyncEngine {
           if (attempt < 4) continue;
           throw new ObjectStoragePreconditionError(key);
         }
-        if (!isDeepStrictEqual(local, merged)) this.store.writeRemoteSocialGraphRaw(merged);
+        if (!isDeepStrictEqual(local, merged)) {
+          this.store.writeRemoteSocialGraphRaw(merged);
+          dirtyPersonaIds?.add(personaId);
+        }
+        if (push) dirtyPersonaIds?.add(personaId);
         break;
       }
     }

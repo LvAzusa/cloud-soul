@@ -9,6 +9,12 @@ import { ObjectStoragePreconditionError, type ObjectWriteConditions } from "../s
 import { resolveAutoMemoryPermission, VaultStore } from "../storage/vault-store.js";
 import type { ObjectStorageAdapter, RemoteObjectData, RemoteObjectSummary } from "../sync/object-storage.js";
 import { createDefaultPwaRuntimeConfig, savePwaRuntimeConfig } from "../sync/pwa-config.js";
+import {
+  PWA_PERSONA_DIRECTORY_KEY,
+  inspectDesktopProjections,
+  pwaPersonaOverviewKey,
+  rebuildAllDesktopProjections
+} from "../sync/projections.js";
 import { CloudSyncEngine } from "../sync/sync-engine.js";
 import { sha256Buffer } from "../utils/id.js";
 
@@ -858,5 +864,95 @@ test("T07 T09 two devices merge edges, persist manual differences and reject off
   } finally {
     a.close(); b.close();
     for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1D desktop sync maintains persona directory, invalidates dirty overviews, keeps idle sync zero-IO, and rebuilds without mutating truth sources", async () => {
+  const dir = makeTempDir("cloud-soul-p1d-");
+  const cloud = new InMemoryObjectStorage();
+  const store = new VaultStore(dir);
+  try {
+    store.updateConfig({ pwaUrl: "https://pwa.example.test" });
+    store.savePersona({
+      id: "luna",
+      name: "Luna",
+      displayName: "白洲月",
+      description: "温柔猫娘搭档",
+      anchorSummary: "SECRET_ANCHOR_LUNA",
+      systemPrompt: "SECRET_PROMPT_LUNA",
+      tags: ["伴侣"]
+    });
+    store.savePersona({
+      id: "miao",
+      name: "Miao",
+      displayName: "白栖澪",
+      description: "冷静技术顾问",
+      anchorSummary: "SECRET_ANCHOR_MIAO",
+      systemPrompt: "SECRET_PROMPT_MIAO",
+      tags: ["顾问"]
+    });
+    store.upsertMemory({
+      personaId: "luna",
+      layer: "journal",
+      title: "初见",
+      content: "记忆正文"
+    });
+    store.saveSocialGraph("luna", [
+      { targetPersonaId: "miao", relationLabel: "搭档", attitude: "默契十足", familiarity: 82 }
+    ]);
+
+    const engine = new CloudSyncEngine(store, cloud);
+    await engine.syncAll();
+
+    // 1. Directory projection written with ZERO sensitive fields
+    const dirObj = await cloud.getObject(PWA_PERSONA_DIRECTORY_KEY);
+    assert.ok(dirObj, "pwa/index/personas.json created when PWA is configured");
+    const dirText = dirObj.body.toString("utf8");
+    assert.equal(dirText.includes("SECRET_PROMPT_"), false);
+    assert.equal(dirText.includes("SECRET_ANCHOR_"), false);
+    const parsedDir = JSON.parse(dirText);
+    assert.deepEqual(parsedDir.personas.map((p: { id: string }) => p.id).sort(), ["luna", "miao"]);
+
+    // 2. Rebuild projections without mutating any truth-source object
+    const profileBefore = await cloud.headObject("personas/luna/profile.json");
+    const socialBefore = await cloud.headObject("personas/luna/social-links.json");
+    const rebuilt = await rebuildAllDesktopProjections(cloud, store);
+    assert.equal(rebuilt.overviews.length, 2);
+    assert.equal((await cloud.headObject("personas/luna/profile.json")).etag, profileBefore.etag);
+    assert.equal((await cloud.headObject("personas/luna/social-links.json")).etag, socialBefore.etag);
+
+    const inspectReady = await inspectDesktopProjections(cloud, store);
+    assert.equal(inspectReady.directory.fresh, true);
+    assert.ok(inspectReady.overviews.every((o) => o.exists && o.fresh && !o.corrupt));
+
+    // 3. Idle sync performs 0 extra HEAD/GET/PUT/DELETE calls
+    cloud.resetCounts();
+    await engine.syncAll();
+    assert.equal(cloud.counts.list, 1);
+    assert.equal(cloud.counts.head, 0);
+    assert.equal(cloud.counts.get, 0);
+    assert.equal(cloud.counts.put, 0);
+    assert.equal(cloud.counts.delete, 0);
+
+    // 4. Memory mutation on luna invalidates ONLY luna's overview on next sync
+    store.upsertMemory({
+      personaId: "luna",
+      layer: "journal",
+      title: "第二条手记",
+      content: "触发失效"
+    });
+    await engine.syncAll();
+    assert.equal((await cloud.headObject(pwaPersonaOverviewKey("luna"))).exists, false);
+    assert.equal((await cloud.headObject(pwaPersonaOverviewKey("miao"))).exists, true);
+
+    // 5. Soft-deleting miao drops her from directory and deletes her overview on sync
+    store.deletePersona("miao");
+    await engine.syncAll();
+    const afterDelDir = JSON.parse((await cloud.getObject(PWA_PERSONA_DIRECTORY_KEY))!.body.toString("utf8"));
+    assert.deepEqual(afterDelDir.personas.map((p: { id: string }) => p.id), ["luna"]);
+    assert.equal((await cloud.headObject(pwaPersonaOverviewKey("miao"))).exists, false);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -256,6 +256,7 @@ export interface SyncState {
   lastSyncAt: string | null;
   lastError: string | null;
   vaultManifestSynced?: boolean;
+  personaDirectorySynced?: boolean;
   remoteEventEtags: Record<string, string>;
   remotePersonaEtags?: Record<string, string>;
   syncedPersonaDigests?: Record<string, string>;

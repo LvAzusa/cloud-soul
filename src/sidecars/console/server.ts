@@ -9,6 +9,7 @@ import { decodePairingCode } from "../../storage/config.js";
 import { isValidPersonaId } from "../../storage/paths.js";
 import { VaultStore } from "../../storage/vault-store.js";
 import { ObjectStoragePreconditionError, S3ObjectStorage } from "../../sync/object-storage.js";
+import { inspectDesktopProjections, rebuildAllDesktopProjections } from "../../sync/projections.js";
 import {
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
@@ -1564,6 +1565,37 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     };
     await savePwaRuntimeConfig(storage, masterKey, updated, { ifMatch: loaded.etag });
     return sendJson(res, 200, { ok: true, config: redactPwaRuntimeConfig(updated) });
+  }
+
+  if (method === "GET" && pathname === "/api/pwa/projections") {
+    const cfg = store.getConfig();
+    if (!cfg.s3) {
+      return sendJson(res, 200, {
+        ok: true,
+        storageReady: false,
+        directory: null,
+        overviews: []
+      });
+    }
+    const report = await inspectDesktopProjections(getSharedS3Storage(cfg.s3), store);
+    return sendJson(res, 200, { ok: true, storageReady: true, ...report });
+  }
+
+  if (method === "POST" && pathname === "/api/pwa/projections/rebuild") {
+    const { storage } = requirePwaStorage();
+    const rebuilt = await rebuildAllDesktopProjections(storage, store);
+    const syncState = store.getSyncState();
+    syncState.personaDirectorySynced = true;
+    store.saveSyncState(syncState);
+    const inspection = await inspectDesktopProjections(storage, store);
+    return sendJson(res, 200, {
+      ok: true,
+      storageReady: true,
+      rebuiltPersonas: rebuilt.directory.personas.length,
+      rebuiltOverviews: rebuilt.overviews.length,
+      deletedOverviews: rebuilt.deletedOverviews.length,
+      ...inspection
+    });
   }
 
   if (method === "GET" && pathname === "/api/pwa/approvals") {

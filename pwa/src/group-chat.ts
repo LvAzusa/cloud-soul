@@ -49,13 +49,17 @@ import {
   type PwaGroupSession
 } from "./groups.ts";
 import {
+  readPersonaDirectory,
+  type PersonaDirectoryEntry
+} from "./projections.ts";
+import {
   createUlid,
-  listPersonas,
   loadPersonaCard,
   readSocialGraph,
   saveSocialGraph,
   type HydratedVault,
   type MemoryItem,
+  type PersonaCard,
   type PersonaDailyStatus,
   type PersonaOutfit,
   type PersonaSocialGraph,
@@ -64,12 +68,75 @@ import {
   type PwaSessionStickerRef
 } from "./vault.ts";
 
+/**
+ * Lightweight Stage-1 group member descriptor for speaker scheduling & roster context.
+ * Strictly excludes `systemPrompt`, `anchorSummary`, and any private memory content.
+ */
+export interface GroupMemberDescriptor {
+  personaId: string;
+  name: string;
+  displayName: string;
+  aliases: string[];
+  publicDescription?: string;
+}
+
 export interface GroupMemberContext {
   personaId: string;
   vault: HydratedVault;
   socialGraph: PersonaSocialGraph;
   outfit?: PersonaOutfit | null;
   dailyStatus?: PersonaDailyStatus | null;
+}
+
+export type GroupMemberInput = GroupMemberContext | GroupMemberDescriptor;
+
+function isGroupMemberContext(member: GroupMemberInput): member is GroupMemberContext {
+  return "vault" in member && Boolean(member.vault?.persona);
+}
+
+/**
+ * Build a safe public descriptor from a directory entry, persona card, or hydrated context.
+ * NEVER falls back to `systemPrompt` or `anchorSummary`.
+ */
+export function toGroupMemberDescriptor(
+  input: GroupMemberInput | PersonaDirectoryEntry | PersonaCard
+): GroupMemberDescriptor {
+  if ("aliases" in input && "personaId" in input && !("vault" in input)) {
+    const displayName = (input.displayName || input.name || input.personaId).trim();
+    const name = (input.name || displayName).trim();
+    const aliases = Array.from(
+      new Set([displayName, name, input.personaId, ...(input.aliases || [])].map((s) => (s || "").trim()).filter(Boolean))
+    );
+    const publicDescription = (input.publicDescription || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    return {
+      personaId: input.personaId,
+      name,
+      displayName,
+      aliases,
+      ...(publicDescription ? { publicDescription } : {})
+    };
+  }
+
+  const card: PersonaDirectoryEntry | PersonaCard =
+    "vault" in input && Boolean((input as GroupMemberContext).vault?.persona)
+      ? (input as GroupMemberContext).vault.persona
+      : (input as PersonaDirectoryEntry | PersonaCard);
+  const displayName = (card.displayName || card.name || card.id).trim();
+  const name = (card.name || displayName).trim();
+  const aliases = Array.from(new Set([displayName, name, card.id].map((s) => (s || "").trim()).filter(Boolean)));
+  const rawDesc = (card.description || "").replace(/\s+/g, " ").trim();
+  const tagFallback =
+    !rawDesc && Array.isArray(card.tags) && card.tags.length > 0
+      ? `标签：${card.tags.filter((t: string) => typeof t === "string" && t.trim()).slice(0, 5).join("、")}`
+      : "";
+  const publicDescription = (rawDesc || tagFallback).slice(0, 120);
+  return {
+    personaId: card.id,
+    name,
+    displayName,
+    aliases,
+    ...(publicDescription ? { publicDescription } : {})
+  };
 }
 
 export interface GroupChatRequestBody {
@@ -176,34 +243,28 @@ function pickLightEndpoint(config: PwaRuntimeConfig, purpose: BackgroundPurpose)
 
 export function extractMentionedMemberIds(
   text: string,
-  members: GroupMemberContext[]
+  members: GroupMemberInput[]
 ): string[] {
   const raw = String(text || "");
   if (!raw.includes("@")) return [];
   const matches: Array<{ index: number; id: string }> = [];
   const lower = raw.toLowerCase();
   for (const m of members) {
-    const aliases = [
-      m.vault.persona.displayName,
-      m.vault.persona.name,
-      m.personaId
-    ]
-      .map((s) => (s || "").trim())
-      .filter(Boolean);
+    const desc = toGroupMemberDescriptor(m);
     let bestIdx = -1;
-    for (const alias of aliases) {
+    for (const alias of desc.aliases) {
       const needle = `@${alias.toLowerCase()}`;
       const pos = lower.indexOf(needle);
       if (pos >= 0 && (bestIdx < 0 || pos < bestIdx)) bestIdx = pos;
     }
-    if (bestIdx >= 0) matches.push({ index: bestIdx, id: m.personaId });
+    if (bestIdx >= 0) matches.push({ index: bestIdx, id: desc.personaId });
   }
   matches.sort((a, b) => a.index - b.index);
   return matches.map((m) => m.id);
 }
 
 function fallbackPickSpeakers(
-  members: GroupMemberContext[],
+  members: GroupMemberInput[],
   history: PwaGroupMessage[],
   maxSpeakers: number,
   continueOnly: boolean
@@ -225,14 +286,15 @@ function fallbackPickSpeakers(
 }
 
 /**
- * Lightweight Group Turn Director:
- * - Explicit `@mentions` or `targetSpeakerId` bypass LLM scheduling cleanly.
- * - Otherwise asks the summary/flash model to pick 1..maxSpeakersPerTurn best-fitting speakers.
+ * Lightweight Group Turn Director (Stage 1):
+ * - Explicit `@mentions` or `targetSpeakerId` bypass LLM scheduling cleanly (bounded to <= 3).
+ * - Otherwise asks an authorized background model using ONLY public member descriptors
+ *   (NEVER `systemPrompt` or `anchorSummary`).
  */
 export async function pickGroupSpeakers(
   config: PwaRuntimeConfig,
   group: PwaGroupSession,
-  members: GroupMemberContext[],
+  members: GroupMemberInput[],
   history: PwaGroupMessage[],
   options: {
     userContent?: string;
@@ -242,31 +304,29 @@ export async function pickGroupSpeakers(
   },
   fetchImpl: typeof fetch = globalThis.fetch
 ): Promise<string[]> {
-  const validIds = new Set(members.map((m) => m.personaId));
+  const descriptors = members.map(toGroupMemberDescriptor);
+  const validIds = new Set(descriptors.map((m) => m.personaId));
   if (options.targetSpeakerId && validIds.has(options.targetSpeakerId)) {
     return [options.targetSpeakerId];
   }
   const maxSpeakers = Math.max(1, Math.min(3, group.maxSpeakersPerTurn || 2));
 
   if (!options.continueOnly && options.userContent) {
-    const mentioned = extractMentionedMemberIds(options.userContent, members);
+    const mentioned = extractMentionedMemberIds(options.userContent, descriptors);
     if (mentioned.length > 0) {
-      return mentioned.slice(0, Math.max(maxSpeakers, mentioned.length));
+      // Bound explicit @mentions to the hard 1..3 speaker budget.
+      return mentioned.slice(0, Math.min(3, Math.max(maxSpeakers, mentioned.length)));
     }
   }
 
   const lightEp = pickLightEndpoint(config, "group_director");
-  if (!lightEp || members.length <= 1) {
-    return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+  if (!lightEp || descriptors.length <= 1) {
+    return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
   }
 
-  const rosterLines = members.map((m) => {
-    const p = m.vault.persona;
-    const desc = (p.anchorSummary || p.description || p.systemPrompt || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 90);
-    return `- id="${p.id}" 名字="${p.displayName || p.name}"：${desc}`;
+  const rosterLines = descriptors.map((d) => {
+    const desc = d.publicDescription || "群聊成员";
+    return `- id="${d.personaId}" 名字="${d.displayName}"：${desc}`;
   });
 
   const recentLines = history.slice(-6).map((m) => {
@@ -327,7 +387,7 @@ export async function pickGroupSpeakers(
       signal: controller.signal
     });
     if (!resp.ok) {
-      return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+      return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
     }
     const payload = (await resp.json()) as unknown;
     const rawText = extractMessageContent(payload).trim();
@@ -352,29 +412,28 @@ export async function pickGroupSpeakers(
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onAbort);
   }
-  return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
+  return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
 }
 
 /**
  * Strictly isolated per-speaker group system prompt:
  * injects ONLY this speaker's own vault + ONLY the directional social links pointing to
- * other members currently present in the group.
+ * other members currently present in the group. Other members only require lightweight descriptors.
  */
 export function buildGroupMemberSystemPrompt(
   speaker: GroupMemberContext,
   group: PwaGroupSession,
-  allMembers: GroupMemberContext[],
+  allMembers: GroupMemberInput[],
   config: PwaRuntimeConfig,
   requestEnabled?: boolean
 ): string {
   const { persona } = speaker.vault;
   const selfName = persona.displayName || persona.name;
   const coreMemories = speaker.vault.memories.filter((m) => !m.archived && m.layer === "core");
-  const otherMembers = allMembers.filter((m) => m.personaId !== speaker.personaId);
+  const allDescriptors = allMembers.map(toGroupMemberDescriptor);
+  const otherMembers = allDescriptors.filter((m) => m.personaId !== speaker.personaId);
   const otherIds = new Set(otherMembers.map((m) => m.personaId));
-  const otherNameMap = new Map(
-    otherMembers.map((m) => [m.personaId, m.vault.persona.displayName || m.vault.persona.name])
-  );
+  const otherNameMap = new Map(otherMembers.map((m) => [m.personaId, m.displayName]));
 
   const sections: string[] = [];
   sections.push((persona.systemPrompt || "").trim());
@@ -432,11 +491,10 @@ export function buildGroupMemberSystemPrompt(
     );
   }
 
-  const rosterText = allMembers
+  const rosterText = allDescriptors
     .map((m) => {
-      const p = m.vault.persona;
       const tag = m.personaId === speaker.personaId ? "（你自己）" : "";
-      return `${p.displayName || p.name}${tag}`;
+      return `${m.displayName}${tag}`;
     })
     .join("、");
 
@@ -537,10 +595,12 @@ export interface CompletedGroupTurn {
 export async function streamGroupChat(
   config: PwaRuntimeConfig,
   group: PwaGroupSession,
-  members: GroupMemberContext[],
+  members: GroupMemberInput[],
   body: GroupChatRequestBody,
   options?: {
     signal?: AbortSignal;
+    /** Stage-2 lazy hydration: invoked ONLY for members actually selected to speak. */
+    hydrateMember?: (personaId: string) => Promise<GroupMemberContext | null>;
     onAutoSaveMemory?: (personaId: string, proposal: MemoryProposal) => Promise<MemoryItem | null>;
     onCompleted?: (turn: CompletedGroupTurn) => void | Promise<void>;
     fetchImpl?: typeof fetch;
@@ -564,7 +624,11 @@ export async function streamGroupChat(
     return jsonError(400, "消息不能为空", "EMPTY_MESSAGE");
   }
 
-  const memberMap = new Map(members.map((m) => [m.personaId, m]));
+  const descriptors = members.map(toGroupMemberDescriptor);
+  const preHydratedMap = new Map<string, GroupMemberContext>();
+  for (const m of members) {
+    if (isGroupMemberContext(m)) preHydratedMap.set(m.personaId, m);
+  }
   const workingHistory: RuntimeGroupMessage[] = [...group.messages];
   const createdMessages: PwaGroupMessage[] = [];
 
@@ -610,10 +674,11 @@ export async function streamGroupChat(
         ? `[用户发送了 ${incomingImages.length} 张图片]`
         : "");
 
-  const speakerIds = await pickGroupSpeakers(
+  // Stage 1: select speakers using ONLY lightweight public descriptors (0 vault replays).
+  const candidateSpeakerIds = await pickGroupSpeakers(
     config,
     group,
-    members,
+    descriptors,
     group.messages,
     {
       userContent: directorHint,
@@ -623,8 +688,26 @@ export async function streamGroupChat(
     },
     fetchImpl
   );
-  if (speakerIds.length === 0) {
+  if (candidateSpeakerIds.length === 0) {
     return jsonError(400, "无法调度群聊发言成员", "NO_SPEAKERS");
+  }
+
+  // Stage 2: hydrate full Vault + socialGraph + outfit + dailyStatus ONLY for actual speakers.
+  const memberMap = new Map<string, GroupMemberContext>();
+  const hydratedResults = await Promise.all(
+    candidateSpeakerIds.map(async (pid) => {
+      const pre = preHydratedMap.get(pid);
+      if (pre) return pre;
+      if (options?.hydrateMember) return options.hydrateMember(pid);
+      return null;
+    })
+  );
+  for (const hydrated of hydratedResults) {
+    if (hydrated) memberMap.set(hydrated.personaId, hydrated);
+  }
+  const speakerIds = candidateSpeakerIds.filter((pid) => memberMap.has(pid));
+  if (speakerIds.length === 0) {
+    return jsonError(400, "群聊中没有可用的人设成员", "NO_MEMBERS");
   }
 
   const encoder = new TextEncoder();
@@ -681,7 +764,7 @@ export async function streamGroupChat(
           const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(
             member.vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
           ).effectiveEnabled;
-          const systemPrompt = buildGroupMemberSystemPrompt(member, group, members, config, body.autoMemoryEnabled);
+          const systemPrompt = buildGroupMemberSystemPrompt(member, group, descriptors, config, body.autoMemoryEnabled);
           const upstreamMessages = buildGroupUpstreamMessages(
             systemPrompt,
             pid,
@@ -1263,12 +1346,12 @@ export async function summarizeSocialLinksForPersona(
   updatedCount: number;
   analyzedGroups: number;
 }> {
-  const [groupIndex, allPersonas, personaCard] = await Promise.all([
+  const [groupIndex, directory, personaCard] = await Promise.all([
     listGroups(bucket, rawPrefix),
-    listPersonas(bucket, rawPrefix),
+    readPersonaDirectory(bucket, rawPrefix),
     loadPersonaCard(bucket, rawPrefix, personaId)
   ]);
-  const nameMap = new Map(allPersonas.map((p) => [p.id, p.displayName || p.name]));
+  const nameMap = new Map(directory.personas.map((p) => [p.id, p.displayName || p.name]));
   const matchingGroups = groupIndex.groups
     .filter((g) => g.memberPersonaIds.includes(personaId) && g.messageCount >= 2)
     .slice(0, 4);

@@ -15,6 +15,8 @@ export type { BackgroundModelPolicy, BackgroundPurpose } from "../../src/types.t
 export const PWA_CONFIG_REL_KEY = "pwa/runtime-config.enc.json";
 export const PWA_APPROVALS_PREFIX = "pwa/approvals/";
 export const PWA_APPROVAL_INDEX_KEY = "pwa/approvals/index.json";
+export const PWA_PERSONA_DIRECTORY_KEY = "pwa/index/personas.json";
+export const PWA_PROJECTIONS_PREFIX = "pwa/projections";
 export const RUNTIME_CONFIG_CACHE_TTL_MS = 30_000;
 
 const PWA_CONFIG_KDF_PREFIX = "cloud-soul-pwa-config-v1:";

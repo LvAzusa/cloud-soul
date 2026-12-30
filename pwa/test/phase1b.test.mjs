@@ -35,8 +35,21 @@ import {
 import {
   evolveGroupSocialGraphs, summarizeSocialLinksForPersona, applySocialProposals,
   extractMentionedMemberIds,
-  streamGroupChat
+  pickGroupSpeakers,
+  streamGroupChat,
+  toGroupMemberDescriptor
 } from "../src/group-chat.ts";
+import {
+  personaDirectoryKey,
+  readPersonaDirectory,
+  readPersonaOverview,
+  rebuildPersonaOverview
+} from "../src/projections.ts";
+import {
+  formatDateAtOffset,
+  personaOverviewKey,
+  saveDailyStatus
+} from "../src/vault.ts";
 import {
   loadRecentGroupDigestsForPersona, createGroup, updateGroup, loadGroupSession, deleteGroup,
   appendGroupMessages, applyGroupRollingSummary, markGroupSocialAnalyzed, planGroupAnalysis
@@ -4535,4 +4548,323 @@ test("T14 T15 Phase 1C versioned session mutations: proactive merge, no resurrec
   });
   const sessionAfterTestPush = await loadSession(bucket, "cloud-soul", "luna", "sess-1");
   assert.equal(sessionAfterTestPush.messages.length, countBeforeTestPush, "test push must not pollute formal session");
+});
+
+test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, and recovers cleanly from stale/corrupt projections", async () => {
+  clearRuntimeConfigCache();
+  resetLlmRouterState();
+  const bucket = new FakeBucket();
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true }
+  });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+  const today = formatDateAtOffset(Date.now(), 480);
+
+  // Seed 8 active personas x 12 monthly event shards each + 1 soft-deleted persona
+  for (let i = 1; i <= 8; i += 1) {
+    const pid = `p${i}`;
+    seedPersona(bucket, {
+      ...makeVault().persona,
+      id: pid,
+      name: `Member${i}`,
+      displayName: `成员${i}`,
+      description: `公开简介 ${pid}`,
+      systemPrompt: `SECRET_PROMPT_${pid}_DO_NOT_LEAK`,
+      anchorSummary: `SECRET_ANCHOR_${pid}_DO_NOT_LEAK`,
+      version: 1,
+      updatedAt: `2026-12-30T0${i}:00:00.000Z`
+    });
+    for (let m = 1; m <= 12; m += 1) {
+      const mm = String(m).padStart(2, "0");
+      const ev = {
+        id: `01ARZ3NDEKTSV4RRFFQ69G5F${String(i).padStart(1, "0")}${mm}`,
+        ts: `2026-${mm}-01T00:00:00.000Z`,
+        deviceId: "desktop-a",
+        personaId: pid,
+        op: "memory.upsert",
+        payload: {
+          id: `mem-${pid}-${mm}`,
+          personaId: pid,
+          layer: "journal",
+          title: `手记 ${pid}-${mm}`,
+          content: `PRIVATE_MEMORY_BODY_${pid}_${mm}`,
+          tags: ["日常"],
+          linkedAssetIds: [],
+          importance: 3,
+          createdAt: `2026-${mm}-01T00:00:00.000Z`,
+          updatedAt: `2026-${mm}-01T00:00:00.000Z`,
+          deviceId: "desktop-a",
+          archived: false
+        }
+      };
+      bucket.seed(`cloud-soul/personas/${pid}/events/desktop-a/2026-${mm}.jsonl`, JSON.stringify(ev) + "\n");
+    }
+    await saveSession(bucket, "cloud-soul", pid, `sess-${pid}`, {
+      title: `会话 ${pid}`,
+      createdAt: 1000 + i,
+      updatedAt: 2000 + i,
+      messages: [{ id: `m-${pid}-1`, role: "user", content: `你好 ${pid}`, ts: 2000 + i }]
+    });
+    await saveDailyStatus(bucket, "cloud-soul", {
+      schemaVersion: 1,
+      personaId: pid,
+      date: today,
+      timezoneOffsetMinutes: 480,
+      slots: {
+        morning: `${pid}上午喝茶`,
+        afternoon: `${pid}午后看书`,
+        evening: `${pid}夜晚听雨`,
+        night: `${pid}深夜赏星`
+      },
+      generatedAt: "2026-12-30T01:00:00.000Z",
+      source: "fallback"
+    });
+  }
+  seedPersona(bucket, {
+    ...makeVault().persona,
+    id: "p9",
+    name: "Deleted",
+    displayName: "已删除成员",
+    deleted: true
+  });
+
+  // Cold build populates pwa/index/personas.json + 8 overviews
+  const coldHub = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(coldHub.res.status, 200, coldHub.text);
+  assert.equal(coldHub.body.friends.length, 8);
+  assert.equal(coldHub.body.friends.some((f) => f.id === "p9"), false, "soft-deleted persona excluded");
+
+  const dirRaw = bucket.text(personaDirectoryKey("cloud-soul"));
+  assert.ok(dirRaw && !dirRaw.includes("SECRET_PROMPT_") && !dirRaw.includes("SECRET_ANCHOR_"));
+  const ov1Raw = bucket.text(personaOverviewKey("cloud-soul", "p1"));
+  assert.ok(ov1Raw && !ov1Raw.includes("SECRET_PROMPT_") && !ov1Raw.includes("PRIVATE_MEMORY_BODY_"));
+
+  // Instrument R2 operations on hot path
+  const getKeys = [];
+  const listPrefixes = [];
+  const origGet = bucket.get.bind(bucket);
+  const origList = bucket.list.bind(bucket);
+  bucket.get = async (key) => {
+    getKeys.push(key);
+    return origGet(key);
+  };
+  bucket.list = async (opts) => {
+    listPrefixes.push(opts?.prefix || "");
+    return origList(opts);
+  };
+
+  // Hot /api/social-hub: <= 18 GETs (10 actual!), 0 LISTs, 0 events/ reads
+  const hotHub = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(hotHub.res.status, 200, hotHub.text);
+  assert.equal(hotHub.body.friends.length, 8);
+  assert.equal(listPrefixes.length, 0, `hot hub must perform 0 LISTs, got ${listPrefixes.join(",")}`);
+  assert.equal(
+    getKeys.filter((k) => k.includes("/events/")).length,
+    0,
+    "hot hub must perform 0 event shard reads"
+  );
+  assert.ok(getKeys.length <= 18, `hot hub expected <= 18 GETs, got ${getKeys.length}`);
+  const f1 = hotHub.body.friends.find((f) => f.id === "p1");
+  assert.equal(f1.lastPreview, "你好 p1");
+  assert.ok(f1.dailyStatusText && f1.dailyStatusText.startsWith("p1"));
+
+  // Hot /api/personas: <= 2 GETs, 0 LISTs
+  getKeys.length = 0;
+  listPrefixes.length = 0;
+  const hotPersonas = await callWorker(env, "/api/personas");
+  assert.equal(hotPersonas.res.status, 200, hotPersonas.text);
+  assert.equal(hotPersonas.body.personas.length, 8);
+  assert.equal(listPrefixes.length, 0);
+  assert.ok(getKeys.length <= 2, `hot /api/personas expected <= 2 GETs, got ${getKeys.length}`);
+
+  // Incremental session patch keeps overview hot (0 event reads) while updating preview
+  await saveSession(bucket, "cloud-soul", "p1", "sess-p1", {
+    title: "会话 p1",
+    createdAt: 1001,
+    updatedAt: 99999,
+    messages: [{ id: "m-p1-2", role: "user", content: "最新会话预览", ts: 99999 }]
+  });
+  getKeys.length = 0;
+  listPrefixes.length = 0;
+  const patchedHub = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(patchedHub.body.friends.find((f) => f.id === "p1").lastPreview, "最新会话预览");
+  assert.equal(getKeys.filter((k) => k.includes("/events/")).length, 0);
+
+  // Content mutation (saveMemory) invalidates p1 overview -> rebuilds ONLY p1 on next hub load
+  await saveMemory(bucket, "cloud-soul", {
+    personaId: "p1",
+    deviceId: "mobile-pwa",
+    layer: "journal",
+    title: "新记忆",
+    content: "触发投影失效"
+  });
+  assert.equal(bucket.objects.has(personaOverviewKey("cloud-soul", "p1")), false);
+  const afterMemHub = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(afterMemHub.res.status, 200);
+  const rebuiltP1 = JSON.parse(bucket.text(personaOverviewKey("cloud-soul", "p1")));
+  assert.equal(rebuiltP1.activeMemoryCount, 13);
+
+  // Corrupt directory & corrupt overview transparently recover from truth sources
+  bucket.seed(personaDirectoryKey("cloud-soul"), "{corrupt-dir");
+  bucket.seed(personaOverviewKey("cloud-soul", "p1"), "{corrupt-overview");
+  const recoveredHub = await callWorker(env, "/api/social-hub?tzOffset=480");
+  assert.equal(recoveredHub.res.status, 200);
+  assert.equal(recoveredHub.body.friends.length, 8);
+  assert.equal(JSON.parse(bucket.text(personaOverviewKey("cloud-soul", "p1"))).personaId, "p1");
+
+  // Stale profileVersion forces overview rebuild
+  seedPersona(bucket, {
+    ...makeVault().persona,
+    id: "p2",
+    name: "Member2",
+    displayName: "成员2升级",
+    description: "公开简介 p2",
+    version: 2,
+    updatedAt: "2026-12-30T12:00:00.000Z"
+  });
+  const staleCheck = await readPersonaOverview(bucket, "cloud-soul", { id: "p2", version: 2 });
+  assert.equal(staleCheck.profileVersion, 2);
+});
+
+test("Phase 1D: 8-person Group Chat uses two-stage loading (only speakers hydrated) and never leaks systemPrompt to director", async () => {
+  clearRuntimeConfigCache();
+  resetLlmRouterState();
+  const bucket = new FakeBucket();
+  const config = makeConfig({
+    auth: { enabled: false, authVersion: 1 },
+    features: { allowAutoMemoryCard: true, allowImageUpload: true, allowHandoffWrite: true },
+    backgroundPolicy: {
+      enabled: true,
+      maxDailyCalls: 20,
+      allowGroupContext: true,
+      allowJournalContext: false,
+      allowedEndpointIds: { group_director: ["primary"] }
+    }
+  });
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const env = makeWorkerEnv(bucket);
+
+  const memberIds = [];
+  for (let i = 1; i <= 8; i += 1) {
+    const pid = `p${i}`;
+    memberIds.push(pid);
+    seedPersona(bucket, {
+      ...makeVault().persona,
+      id: pid,
+      name: `Member${i}`,
+      displayName: `成员${i}`,
+      description: `公开角色定位 ${pid}`,
+      systemPrompt: `TOP_SECRET_SYS_PROMPT_${pid}`,
+      anchorSummary: `TOP_SECRET_ANCHOR_${pid}`,
+      version: 1,
+      updatedAt: `2026-12-30T0${i}:00:00.000Z`
+    });
+    for (let m = 1; m <= 12; m += 1) {
+      const mm = String(m).padStart(2, "0");
+      bucket.seed(
+        `cloud-soul/personas/${pid}/events/desktop-a/2026-${mm}.jsonl`,
+        JSON.stringify({
+          id: `01ARZ3NDEKTSV4RRFFQ69G5E${i}${mm}`,
+          ts: `2026-${mm}-01T00:00:00.000Z`,
+          deviceId: "desktop-a",
+          personaId: pid,
+          op: "memory.upsert",
+          payload: {
+            id: `mem-${pid}-${mm}`,
+            personaId: pid,
+            layer: "core",
+            title: `核心 ${pid}-${mm}`,
+            content: `CORE_SECRET_${pid}_${mm}`,
+            tags: [],
+            linkedAssetIds: [],
+            importance: 5,
+            createdAt: `2026-${mm}-01T00:00:00.000Z`,
+            updatedAt: `2026-${mm}-01T00:00:00.000Z`,
+            deviceId: "desktop-a",
+            archived: false
+          }
+        }) + "\n"
+      );
+    }
+  }
+
+  // Warm directory projection & create 8-member group (default privacy: allowSocialEvolution=false)
+  await readPersonaDirectory(bucket, "cloud-soul");
+  const grpRes = await callWorker(
+    env,
+    "/api/groups",
+    jsonInit("POST", {
+      name: "八人星云客厅",
+      memberPersonaIds: memberIds,
+      maxSpeakersPerTurn: 2
+    })
+  );
+  assert.equal(grpRes.res.status, 201, grpRes.text);
+  const groupId = grpRes.body.group.id;
+
+  // Instrument bucket to record which personas had /events/ listed or read
+  const touchedEventPersonas = new Set();
+  const origGet = bucket.get.bind(bucket);
+  const origList = bucket.list.bind(bucket);
+  bucket.get = async (key) => {
+    const m = String(key).match(/\/personas\/([^/]+)\/events\//);
+    if (m) touchedEventPersonas.add(m[1]);
+    return origGet(key);
+  };
+  bucket.list = async (opts) => {
+    const m = String(opts?.prefix || "").match(/\/personas\/([^/]+)\/events\//);
+    if (m) touchedEventPersonas.add(m[1]);
+    return origList(opts);
+  };
+
+  // Case A: Director selects 1 speaker ("p3") -> ONLY p3's vault/events are read; director never sees systemPrompt/anchorSummary
+  await withMockFetch((_url, init) => {
+    const parsed = JSON.parse(init.body);
+    if (parsed.stream === false) {
+      const directorPayload = JSON.stringify(parsed.messages);
+      assert.equal(directorPayload.includes("TOP_SECRET_SYS_PROMPT_"), false, "director must NEVER receive systemPrompt");
+      assert.equal(directorPayload.includes("TOP_SECRET_ANCHOR_"), false, "director must NEVER receive anchorSummary");
+      assert.ok(directorPayload.includes("公开角色定位 p3"), "director receives public description");
+      return Response.json({ choices: [{ message: { content: '{"speakers":["p3"]}' } }] });
+    }
+    return sseResponse(["我是成员3，收到！"]);
+  }, async () => {
+    const res = await callWorker(env, `/api/groups/${groupId}/chat`, jsonInit("POST", {
+      content: "今天大家想喝什么茶？"
+    }));
+    assert.equal(res.res.status, 200);
+    assert.ok(res.text.includes("我是成员3，收到！"));
+  });
+  assert.deepEqual([...touchedEventPersonas], ["p3"], "single-speaker turn must hydrate ONLY p3");
+
+  // Case B: Explicit @mentions for 2 members (@成员1 @成员5) -> ONLY p1 and p5 are hydrated
+  touchedEventPersonas.clear();
+  await withMockFetch(() => sseResponse(["回应点名！"]), async () => {
+    const res = await callWorker(env, `/api/groups/${groupId}/chat`, jsonInit("POST", {
+      content: "@成员1 @成员5 你们俩聊聊~"
+    }));
+    assert.equal(res.res.status, 200);
+    assert.ok(res.text.includes("回应点名！"));
+  });
+  assert.deepEqual([...touchedEventPersonas].sort(), ["p1", "p5"], "two-speaker turn must hydrate ONLY p1 and p5");
+
+  // Case C: Excessive explicit @mentions (5 members) are capped at hard budget of 3 speakers
+  const groupSession = await loadGroupSession(bucket, "cloud-soul", groupId);
+  const descriptors = memberIds.map((pid, idx) =>
+    toGroupMemberDescriptor({
+      id: pid,
+      name: `Member${idx + 1}`,
+      displayName: `成员${idx + 1}`,
+      description: `公开 ${pid}`,
+      tags: [],
+      version: 1,
+      updatedAt: ""
+    })
+  );
+  const capped = await pickGroupSpeakers(config, groupSession, descriptors, [], {
+    userContent: "@成员1 @成员2 @成员3 @成员4 @成员5 全都来"
+  });
+  assert.deepEqual(capped, ["p1", "p2", "p3"], "explicit @mentions must respect 3-speaker hard budget");
 });

@@ -7258,6 +7258,79 @@ async function resolvePwaApprovalFromUi(requestId, decision) {
   }
 }
 
+function renderPwaProjections(report) {
+  const badge = $("pwaProjectionSummary");
+  const list = $("pwaProjectionList");
+  const feedback = $("pwaProjectionFeedback");
+  if (!badge || !list || !feedback) return;
+  if (!report || !report.storageReady) {
+    badge.className = "badge";
+    badge.textContent = "未配置云存储";
+    feedback.textContent = "先在「云同步」配置 S3/R2 后，即可查看或重建轻量投影。";
+    list.innerHTML = "";
+    return;
+  }
+  const dir = report.directory || { exists: false, corrupt: false, fresh: false, count: 0, expectedCount: 0 };
+  const overviews = Array.isArray(report.overviews) ? report.overviews : [];
+  const freshCount = overviews.filter((item) => item.fresh).length;
+  const staleCount = overviews.length - freshCount;
+  const allReady = dir.fresh && staleCount === 0 && !dir.corrupt;
+  badge.className = allReady ? "badge ok" : "badge topic";
+  badge.textContent = allReady
+    ? `全部就绪 · ${freshCount}/${overviews.length}`
+    : `待更新 · ${freshCount}/${overviews.length}`;
+  const dirStatus = dir.corrupt
+    ? "目录投影损坏"
+    : !dir.exists
+      ? "尚未生成目录投影"
+      : dir.fresh
+        ? `目录已同步（${dir.count} 位人设）`
+        : `目录版本待刷新（云端 ${dir.count} / 本机 ${dir.expectedCount}）`;
+  feedback.textContent = `${dirStatus}${dir.generatedAt ? ` · 更新于 ${formatLocalDateTime(dir.generatedAt)}` : ""}`;
+  if (!overviews.length) {
+    list.innerHTML = `<div class="muted">暂无活跃人设需要投影。</div>`;
+    return;
+  }
+  list.innerHTML = overviews
+    .map((item) => {
+      const statusText = item.corrupt
+        ? "异常待重建"
+        : !item.exists
+          ? "未生成"
+          : item.fresh
+            ? `已就绪 · v${item.profileVersion}`
+            : `已过期 · 云端 v${item.profileVersion ?? "?"} / 本机 v${item.expectedProfileVersion}`;
+      const cls = item.fresh ? "badge ok" : item.corrupt ? "badge danger" : "badge topic";
+      const stats = item.exists && !item.corrupt
+        ? `记忆 ${item.activeMemoryCount ?? 0} · 资源 ${item.activeAssetCount ?? 0} · 关系 ${item.socialLinksCount ?? 0}`
+        : "首次访问或点击重建后自动生成";
+      return `
+        <div class="row between" style="padding:8px 10px;border:1px solid var(--border);border-radius:10px;">
+          <div>
+            <strong>${esc(item.displayName || item.personaId)}</strong>
+            <div class="muted" style="font-size:12px;">${esc(stats)}</div>
+          </div>
+          <span class="${cls}">${esc(statusText)}</span>
+        </div>`;
+    })
+    .join("");
+}
+
+async function loadPwaProjections() {
+  const data = await api("/api/pwa/projections");
+  state.pwaProjections = data;
+  renderPwaProjections(data);
+  return data;
+}
+
+async function rebuildPwaProjections() {
+  const data = await api("/api/pwa/projections/rebuild", { method: "POST", body: "{}" });
+  state.pwaProjections = data;
+  renderPwaProjections(data);
+  toast(`已重建目录与 ${data.rebuiltOverviews ?? 0} 份人设概览投影`, "ok");
+  return data;
+}
+
 async function initializePwa() {
   let configError = null;
   try {
@@ -7266,6 +7339,7 @@ async function initializePwa() {
     configError = err;
   }
   await loadPwaApprovals({ silent: true }).catch(() => {});
+  await loadPwaProjections().catch(() => {});
   if (configError) throw configError;
 }
 
@@ -7283,6 +7357,26 @@ $("btnRefreshPwa").addEventListener("click", async () => {
 $("btnRefreshPwaApprovals").addEventListener("click", async () => {
   await withPwaButtonBusy($("btnRefreshPwaApprovals"), "刷新中…", async () => {
     await loadPwaApprovals({ silent: false });
+  });
+});
+
+$("btnRefreshPwaProjections")?.addEventListener("click", async () => {
+  await withPwaButtonBusy($("btnRefreshPwaProjections"), "检查中…", async () => {
+    try {
+      await loadPwaProjections();
+    } catch (err) {
+      toast("检查投影状态失败：" + err.message, "err");
+    }
+  });
+});
+
+$("btnRebuildPwaProjections")?.addEventListener("click", async () => {
+  await withPwaButtonBusy($("btnRebuildPwaProjections"), "重建中…", async () => {
+    try {
+      await rebuildPwaProjections();
+    } catch (err) {
+      toast("重建轻量投影失败：" + err.message, "err");
+    }
   });
 });
 

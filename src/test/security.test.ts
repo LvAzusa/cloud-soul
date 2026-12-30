@@ -861,7 +861,7 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v36";'));
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v37";'));
   assert.equal(sw.includes("cloud-soul-shell-v32"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
@@ -1159,4 +1159,42 @@ test("T13 Phase 1C Console approval card renders full persona field diff and syn
   assert.match(recoveryHtml, /继续完成同步/);
   assert.match(recoveryHtml, /R2 timeout/);
   assert.doesNotMatch(recoveryHtml, /\p{Extended_Pictographic}/u);
+});
+
+test("Phase 1D Console projections UI & PWA lazy-boot checks contain zero emojis and lazy archived loading", () => {
+  const desktop = fs.readFileSync("sidecars/console/app.js", "utf8");
+  const start = desktop.indexOf("function renderPwaProjections(");
+  const end = desktop.indexOf("\nasync function loadPwaProjections(", start);
+  assert.ok(start >= 0 && end > start);
+
+  const nodes: Record<string, Record<string, string>> = {};
+  const ctx = vm.createContext({
+    $: (id: string) => (nodes[id] ??= { className: "", textContent: "", innerHTML: "" }),
+    formatLocalDateTime: (v: string) => v || "",
+    esc: String
+  });
+  const renderProj = vm.runInContext(desktop.slice(start, end) + "\nrenderPwaProjections", ctx);
+  renderProj({
+    storageReady: true,
+    directory: { exists: true, corrupt: false, fresh: true, count: 2, expectedCount: 2, generatedAt: "2026-12-30T12:00:00Z" },
+    overviews: [
+      { personaId: "luna", displayName: "白洲月", expectedProfileVersion: 3, exists: true, corrupt: false, fresh: true, profileVersion: 3, activeMemoryCount: 12, activeAssetCount: 8, socialLinksCount: 2 },
+      { personaId: "miao", displayName: "白栖澪", expectedProfileVersion: 2, exists: true, corrupt: false, fresh: false, profileVersion: 1, activeMemoryCount: 4, activeAssetCount: 2, socialLinksCount: 1 }
+    ]
+  });
+  assert.match(nodes.pwaProjectionSummary.textContent, /待更新 · 1\/2/);
+  assert.match(nodes.pwaProjectionList.innerHTML, /白洲月/);
+  assert.match(nodes.pwaProjectionList.innerHTML, /已过期/);
+  for (const text of [nodes.pwaProjectionSummary.textContent, nodes.pwaProjectionFeedback.textContent, nodes.pwaProjectionList.innerHTML]) {
+    assert.doesNotMatch(text, /\p{Extended_Pictographic}/u);
+  }
+
+  // Verify PWA app.js lazy-loads archived vault items & supports Hub-first cold boot
+  const pwaApp = fs.readFileSync("pwa/public/app.js", "utf8");
+  assert.doesNotMatch(pwaApp, /\/api\/vault\?[^"`\n]*includeArchived=1/, "PWA must not hardcode eager /api/vault includeArchived=1");
+  assert.ok(pwaApp.includes("includeArchived=${includeArchived ? \"1\" : \"0\"}"));
+  assert.ok(pwaApp.includes("includeArchived=${needArchived ? \"1\" : \"0\"}"));
+  assert.ok(pwaApp.includes("if (hubFirstBoot)"));
+  assert.ok(pwaApp.includes("if (state.memoryShowArchived && !state.vaultArchivedLoaded)"));
+  assert.ok(pwaApp.includes("if (state.galleryShowArchived && !state.vaultArchivedLoaded)"));
 });

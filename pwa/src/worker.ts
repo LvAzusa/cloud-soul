@@ -62,9 +62,15 @@ import {
   streamGroupChat,
   summarizeGroupToMemoryDraft,
   summarizeSocialLinksForPersona,
+  toGroupMemberDescriptor,
   type GroupChatRequestBody,
   type GroupMemberContext
 } from "./group-chat.ts";
+import {
+  readPersonaDirectory,
+  rebuildAllProjections,
+  resolveDirectoryEntriesForIds
+} from "./projections.ts";
 import {
   PushError,
   broadcastWebPush,
@@ -258,13 +264,13 @@ async function resolvePersonaId(
     }
     return { id: candidate };
   }
-  const personas = await listPersonas(bucket, prefix);
-  if (personas.length === 0) {
+  const directory = await readPersonaDirectory(bucket, prefix);
+  if (directory.personas.length === 0) {
     return {
       response: json({ ok: false, error: "R2 金库中尚未找到人设卡" }, 404)
     };
   }
-  return { id: personas[0].id };
+  return { id: directory.personas[0].id };
 }
 
 /**
@@ -527,26 +533,50 @@ async function handleRequest(
           return json({ ok: true });
         }
 
-        // GET /api/personas
+        // GET /api/personas — directory projection accelerated (1-2 GETs when warm, 0 LISTs)
         if (pathname === "/api/personas" && request.method === "GET") {
-          const personas = await listPersonas(bucket, prefix);
-          const { config } = await loadRuntimeConfig(env);
-          const summaries = personas.map((p) => ({
-            permission: resolveAutoMemoryPermission(p, config.features.allowAutoMemoryCard),
+          const [directory, resolved] = await Promise.all([
+            readPersonaDirectory(bucket, prefix),
+            loadRuntimeConfig(env)
+          ]);
+          const { config } = resolved;
+          const summaries = directory.personas.map((p) => ({
+            permission: resolveAutoMemoryPermission(
+              {
+                autoMemory: p.autoMemory ? { enabled: p.autoMemory.enabled, sensitivity: p.autoMemory.sensitivity ?? "balanced" } : undefined,
+                memoryPolicy:
+                  p.legacyAutoMemoryEnabled !== undefined
+                    ? { autoMemoryEnabled: p.legacyAutoMemoryEnabled }
+                    : undefined
+              },
+              config.features.allowAutoMemoryCard
+            ),
             relationshipPolicy: p.relationshipPolicy,
             autoMemory: p.autoMemory ? { enabled: p.autoMemory.enabled } : undefined,
-            legacyEnabled: p.memoryPolicy?.autoMemoryEnabled,
+            legacyEnabled: p.legacyAutoMemoryEnabled,
             id: p.id,
             name: p.name,
             displayName: p.displayName,
             description: p.description,
             avatarAssetId: p.avatarAssetId,
+            ...(p.avatarSha256 ? { avatarSha256: p.avatarSha256 } : {}),
             relationship: p.relationship,
             tags: p.tags,
             version: p.version,
             updatedAt: p.updatedAt
           }));
           return json({ ok: true, personas: summaries });
+        }
+
+        // POST /api/projections/rebuild — controlled rebuild of directory & overview projections
+        if (pathname === "/api/projections/rebuild" && request.method === "POST") {
+          const rebuilt = await rebuildAllProjections(bucket, prefix);
+          return json({
+            ok: true,
+            personaCount: rebuilt.directory.personas.length,
+            overviewCount: rebuilt.overviews.length,
+            generatedAt: rebuilt.directory.generatedAt
+          });
         }
 
         // GET /api/vault?personaId=<id>&includeArchived=0|1
@@ -557,11 +587,11 @@ async function handleRequest(
           }
           let targetId = requestedId;
           if (!targetId) {
-            const personas = await listPersonas(bucket, prefix);
-            if (personas.length === 0) {
+            const directory = await readPersonaDirectory(bucket, prefix);
+            if (directory.personas.length === 0) {
               return json({ ok: true, personas: [], vault: null });
             }
-            targetId = personas[0].id;
+            targetId = directory.personas[0].id;
           }
 
           const includeArchivedParam = url.searchParams.get("includeArchived");
@@ -785,7 +815,7 @@ async function handleRequest(
           }
         }
 
-        // POST /api/groups/:id/chat — multi-persona group chat SSE stream
+        // POST /api/groups/:id/chat — two-stage multi-persona group chat SSE stream
         const groupChatMatch = pathname.match(/^\/api\/groups\/([^/]+)\/chat$/);
         if (groupChatMatch && request.method === "POST") {
           const groupId = decodePathSegment(groupChatMatch[1]);
@@ -800,35 +830,42 @@ async function handleRequest(
           ]);
           if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
 
-          const memberContextsRaw = await Promise.all(
-            group.memberPersonaIds.map(async (pid): Promise<GroupMemberContext | null> => {
-              const [mv, socialGraph, outfit, dailyStatus] = await Promise.all([
-                loadPersonaVault(bucket, prefix, pid),
-                readSocialGraph(bucket, prefix, pid),
-                readOutfit(bucket, prefix, pid),
-                readDailyStatus(bucket, prefix, pid)
-              ]);
-              if (!mv) return null;
-              const validDaily =
-                dailyStatus &&
-                dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
-                  ? dailyStatus
-                  : null;
-              return {
-                personaId: pid,
-                vault: mv,
-                socialGraph,
-                outfit,
-                dailyStatus: validDaily
-              };
-            })
-          );
-          const members = memberContextsRaw.filter((x): x is GroupMemberContext => x !== null);
+          // Stage 1: resolve ONLY lightweight public member descriptors (0 Vault/event reads).
+          const memberEntries = await resolveDirectoryEntriesForIds(bucket, prefix, group.memberPersonaIds);
+          const memberDescriptors = memberEntries.map(toGroupMemberDescriptor);
+          const hydratedMap = new Map<string, GroupMemberContext>();
+          const hydrateMember = async (pid: string): Promise<GroupMemberContext | null> => {
+            const cached = hydratedMap.get(pid);
+            if (cached) return cached;
+            const [mv, socialGraph, outfit, dailyStatus] = await Promise.all([
+              loadPersonaVault(bucket, prefix, pid),
+              readSocialGraph(bucket, prefix, pid),
+              readOutfit(bucket, prefix, pid),
+              readDailyStatus(bucket, prefix, pid)
+            ]);
+            if (!mv) return null;
+            const validDaily =
+              dailyStatus &&
+              dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
+                ? dailyStatus
+                : null;
+            const hydrated: GroupMemberContext = {
+              personaId: pid,
+              vault: mv,
+              socialGraph,
+              outfit,
+              dailyStatus: validDaily
+            };
+            hydratedMap.set(pid, hydrated);
+            return hydrated;
+          };
+
           const groupChatBody = body as GroupChatRequestBody;
-          return streamGroupChat(resolved.config, group, members, groupChatBody, {
+          return streamGroupChat(resolved.config, group, memberDescriptors, groupChatBody, {
             signal: request.signal,
+            hydrateMember,
             onAutoSaveMemory: async (speakerPid, proposal) => {
-              const speaker = members.find((m) => m.personaId === speakerPid);
+              const speaker = hydratedMap.get(speakerPid);
               const globalEnabled = (await loadRuntimeConfig(env, { forceRefresh: true })).config.features.allowAutoMemoryCard;
               const latest = await loadGroupSession(bucket, prefix, group.id);
               if (!latest || latest.historyEpoch !== group.historyEpoch || latest.privacy.allowPrivateAutoMemory !== true ||
@@ -854,10 +891,7 @@ async function handleRequest(
             onCompleted: async (turn) => {
               const saved = await appendGroupMessages(bucket, prefix, group.id, turn.newMessages, group.historyEpoch);
               if (saved.historyEpoch !== group.historyEpoch) return;
-              const hasMissingLink = members.some(m => members.some(other =>
-                other.personaId !== m.personaId && !m.socialGraph.links.some(l => l.targetPersonaId === other.personaId)
-              ));
-              const { summary: chunk, social: pending } = planGroupAnalysis(saved, hasMissingLink);
+              const { summary: chunk } = planGroupAnalysis(saved, false);
               if (chunk.length) {
                 const task = (async () => {
                   const summary = await generateGroupRollingSummary(resolved.config, saved, chunk);
@@ -876,19 +910,36 @@ async function handleRequest(
               }
 
               // Automatically summarize & evolve participating members' directed social graphs
-              if (members.length >= 2 && pending.length >= 2) {
+              // ONLY when explicitly consented by group privacy AND delta >= 2 messages.
+              if (
+                saved.privacy.allowSocialEvolution === true &&
+                memberDescriptors.length >= 2 &&
+                saved.messageSeq - saved.lastSocialAnalyzedSeq >= 2
+              ) {
                 const socialTask = (async () => {
                   try {
+                    const socialMembers = await Promise.all(
+                      memberDescriptors.map(async (d) => ({
+                        personaId: d.personaId,
+                        displayName: d.displayName,
+                        socialGraph: await readSocialGraph(bucket, prefix, d.personaId, true)
+                      }))
+                    );
+                    const hasMissingLink = socialMembers.some((m) =>
+                      socialMembers.some(
+                        (other) =>
+                          other.personaId !== m.personaId &&
+                          !m.socialGraph.links.some((l) => !l.deleted && l.targetPersonaId === other.personaId)
+                      )
+                    );
+                    const { social: pending } = planGroupAnalysis(saved, hasMissingLink);
+                    if (pending.length < 2) return;
                     const evo = await evolveGroupSocialGraphs(
                       resolved.config,
                       bucket,
                       prefix,
                       { ...saved, messages: pending },
-                      members.map((m) => ({
-                        personaId: m.personaId,
-                        displayName: m.vault.persona.displayName || m.vault.persona.name,
-                        socialGraph: m.socialGraph
-                      })),
+                      socialMembers,
                       { deviceId }
                     );
                     if (evo.analyzed) {
@@ -1215,14 +1266,14 @@ async function handleRequest(
             typeof chatBody.sessionId === "string" && isValidId(chatBody.sessionId.trim())
               ? chatBody.sessionId.trim()
               : "";
-          const [vault, existingSession, outfit, dailyStatus, socialGraph, recentGroupDigests, allPersonas, resolved] = await Promise.all([
+          const [vault, existingSession, outfit, dailyStatus, socialGraph, recentGroupDigests, directory, resolved] = await Promise.all([
             loadPersonaVault(bucket, prefix, persona.id),
             sessionId ? loadSession(bucket, prefix, persona.id, sessionId) : Promise.resolve(null),
             readOutfit(bucket, prefix, persona.id),
             readDailyStatus(bucket, prefix, persona.id),
             readSocialGraph(bucket, prefix, persona.id),
             loadRecentGroupDigestsForPersona(bucket, prefix, persona.id),
-            listPersonas(bucket, prefix),
+            readPersonaDirectory(bucket, prefix),
             loadRuntimeConfig(env, { forceRefresh: true })
           ]);
           if (!vault) {
@@ -1233,7 +1284,7 @@ async function handleRequest(
             dailyStatus.date === formatDateAtOffset(Date.now(), dailyStatus.timezoneOffsetMinutes)
               ? dailyStatus
               : null;
-          const personaNameMap = new Map(allPersonas.map((p) => [p.id, p.displayName || p.name]));
+          const personaNameMap = new Map(directory.personas.map((p) => [p.id, p.displayName || p.name]));
           return streamCompatibleChat(resolved.config, vault, { ...chatBody, personaId: persona.id }, {
             signal: request.signal,
             session: existingSession,

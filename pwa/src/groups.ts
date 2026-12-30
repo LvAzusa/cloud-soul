@@ -8,6 +8,7 @@
  */
 
 import { normalizePrefix } from "./config.ts";
+import { readPersonaDirectory, readPersonaOverview } from "./projections.ts";
 import {
   DAILY_SLOT_LABELS,
   VaultError,
@@ -17,11 +18,6 @@ import {
   isValidId,
   joinKey,
   listPersonas,
-  listSessions,
-  loadPersonaVault,
-  readDailyStatus,
-  readOutfit,
-  readSocialGraph,
   resolveDailySlotKey,
   type PersonaCard,
   type PwaSessionImageRef,
@@ -990,70 +986,55 @@ export async function loadRecentGroupDigestsForPersona(
 
 /**
  * Single-call Social Hub overview for Proposal A (Nebula Message Stream):
- * loads all personas + latest private preview + today's cached daily status + all groups.
+ * reads lightweight directory (`pwa/index/personas.json`) + group index +
+ * per-persona overview projections (`pwa/projections/{pid}/overview.json`).
+ * Hot path performs `2 + N` R2 GETs, 0 LISTs, and 0 event-shard reads.
  */
 export async function loadSocialHubOverview(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   tzOffsetMinutes = 480
 ): Promise<SocialHubOverview> {
-  const [personas, groupIndex] = await Promise.all([
-    listPersonas(bucket, rawPrefix),
+  const [directory, groupIndex] = await Promise.all([
+    readPersonaDirectory(bucket, rawPrefix),
     listGroups(bucket, rawPrefix)
   ]);
   const nowMs = Date.now();
   const today = formatDateAtOffset(nowMs, tzOffsetMinutes);
   const currentSlot = resolveDailySlotKey(nowMs, tzOffsetMinutes);
 
-  const friends: SocialHubFriendItem[] = await Promise.all(
-    personas.map(async (p) => {
-      const [sessionsIdx, daily, social, outfit, pVault] = await Promise.all([
-        listSessions(bucket, rawPrefix, p.id, { includeArchived: false }).catch(() => ({
-          personaId: p.id,
-          updatedAt: 0,
-          sessions: []
-        })),
-        readDailyStatus(bucket, rawPrefix, p.id).catch(() => null),
-        readSocialGraph(bucket, rawPrefix, p.id).catch(() => ({ links: [] })),
-        readOutfit(bucket, rawPrefix, p.id).catch(() => null),
-        loadPersonaVault(bucket, rawPrefix, p.id).catch(() => null)
-      ]);
-      const latest = sessionsIdx.sessions[0];
-      const validDaily = daily && daily.date === today ? daily : null;
-      const dailyStatusText = validDaily ? validDaily.slots[currentSlot] : undefined;
-      const assets = pVault?.assets || [];
-      const isSticker = (a: { category?: string; tags?: string[] }) =>
-        a.category === "stickers" ||
-        (Array.isArray(a.tags) && a.tags.some((t) => /^(?:sticker|表情包|贴纸)$/i.test(t)));
-      const avatarAsset =
-        (outfit?.outfitAssetId ? assets.find((a) => a.id === outfit.outfitAssetId && !a.archived) : null) ||
-        (p.avatarAssetId ? assets.find((a) => a.id === p.avatarAssetId && !a.archived) : null) ||
-        assets.find((a) => !a.archived && (a.mimeType || "").startsWith("image/") && !isSticker(a)) ||
-        assets.find((a) => !a.archived && (a.mimeType || "").startsWith("image/")) ||
-        null;
+  const friendsRaw = await Promise.all(
+    directory.personas.map(async (p): Promise<SocialHubFriendItem | null> => {
+      const overview = await readPersonaOverview(bucket, rawPrefix, p).catch(() => null);
+      if (!overview) return null;
+      const dailyStatusText =
+        overview.dailyStatusDate === today ? overview.dailyStatusSlots?.[currentSlot] : undefined;
+      const avatarSha256 = overview.avatarSha256 || p.avatarSha256;
+      const avatarAssetId = overview.avatarAssetId || p.avatarAssetId;
       return {
         id: p.id,
         name: p.name,
         displayName: p.displayName || p.name,
         description: p.description || "",
-        ...(p.avatarAssetId ? { avatarAssetId: p.avatarAssetId } : {}),
-        ...(avatarAsset?.sha256 ? { avatarSha256: avatarAsset.sha256 } : {}),
+        ...(avatarAssetId ? { avatarAssetId } : {}),
+        ...(avatarSha256 ? { avatarSha256 } : {}),
         ...(p.relationship ? { relationship: p.relationship } : {}),
         tags: p.tags || [],
         ...(dailyStatusText ? { dailyStatusText, dailyStatusSlotLabel: DAILY_SLOT_LABELS[currentSlot] } : {}),
-        ...(latest
+        ...(overview.latestSessionId
           ? {
-              lastSessionId: latest.id,
-              lastSessionTitle: latest.title,
-              lastPreview: latest.lastPreview || latest.title
+              lastSessionId: overview.latestSessionId,
+              lastSessionTitle: overview.latestSessionTitle || "新对话",
+              lastPreview: overview.latestSessionPreview || overview.latestSessionTitle || ""
             }
           : {}),
-        lastUpdatedAt: latest?.updatedAt || Date.parse(p.updatedAt || "") || 0,
-        socialLinksCount: Array.isArray(social.links) ? social.links.length : 0
+        lastUpdatedAt: overview.latestSessionAt || Date.parse(p.updatedAt || "") || 0,
+        socialLinksCount: overview.socialLinksCount
       };
     })
   );
 
+  const friends = friendsRaw.filter((item): item is SocialHubFriendItem => item !== null);
   friends.sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt);
   return {
     friends,
