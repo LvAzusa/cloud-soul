@@ -565,56 +565,79 @@ export class CloudSyncEngine {
     ]);
 
     for (const personaId of personaIds) {
-      const hasLocal = this.store.hasLocalSocialGraph(personaId);
-      const local = hasLocal ? this.store.getSocialGraph(personaId) : null;
-      const remoteObj = remoteMeta.get(personaId);
-
-      if (local && !remoteObj) {
-        const res = await this.storage.putObject(
-          `personas/${personaId}/social-links.json`,
-          JSON.stringify(local, null, 2) + "\n",
-          "application/json"
-        );
-        graphEtags[personaId] = res.etag;
-        continue;
-      }
-      if (!remoteObj) continue;
-
-      if (
-        graphEtags[personaId] &&
-        graphEtags[personaId] === remoteObj.etag &&
-        (!local || (state.lastSyncAt && local.updatedAt <= state.lastSyncAt))
-      ) {
-        continue;
-      }
-
-      const data = await this.storage.getObject(remoteObj.key);
-      if (!data) continue;
-      let remote: PersonaSocialGraph | null = null;
-      try {
-        remote = JSON.parse(data.body.toString("utf8")) as PersonaSocialGraph;
-      } catch {
-        continue;
-      }
-      if (!remote || remote.personaId !== personaId || !isValidPersonaId(remote.personaId)) {
-        continue;
-      }
-      const remoteUpdated = typeof remote.updatedAt === "string" ? remote.updatedAt : "";
-      if (local && local.updatedAt > remoteUpdated) {
-        const res = await this.storage.putObject(
-          `personas/${personaId}/social-links.json`,
-          JSON.stringify(local, null, 2) + "\n",
-          "application/json"
-        );
-        graphEtags[personaId] = res.etag;
-      } else if (!local || remoteUpdated > local.updatedAt) {
-        this.store.writeRemoteSocialGraphRaw(remote);
-        graphEtags[personaId] = data.etag || remoteObj.etag;
-      } else {
-        graphEtags[personaId] = data.etag || remoteObj.etag;
+      const key = `personas/${personaId}/social-links.json`;
+      if (!this.store.hasLocalSocialGraph(personaId) && !remoteMeta.has(personaId)) continue;
+      const bases = state.socialGraphBases ??= {};
+      const conflicts = state.socialConflicts ??= [];
+      for (let attempt = 0; ; attempt++) {
+        const local = this.store.getSocialGraph(personaId, true);
+        const data = await this.storage.getObject(key);
+        let raw: any = null;
+        if (data) {
+          try {
+            raw = JSON.parse(data.body.toString("utf8"));
+          } catch {
+            throw new Error(`无法安全合并关系图 ${personaId}`);
+          }
+        }
+        const remote = this.store.normalizeSocialGraph(personaId, raw);
+        if (data && (!data.etag || raw?.personaId !== personaId || !Array.isArray(raw.links) || remote.links.length !== raw.links.length)) {
+          throw new Error(`无法安全合并关系图 ${personaId}`);
+        }
+        const base = new Map((Object.hasOwn(bases, personaId) ? bases[personaId] : []).map(l => [l.targetPersonaId, l]));
+        const left = new Map(local.links.map(l => [l.targetPersonaId, l]));
+        const right = new Map(remote.links.map(l => [l.targetPersonaId, l]));
+        const pending: typeof conflicts = [];
+        const links: PersonaSocialGraph["links"] = [];
+        for (const target of new Set([...right.keys(), ...left.keys(), ...base.keys()])) {
+          const a = left.get(target), b = right.get(target), prior = base.get(target);
+          // Absence in a legacy snapshot is not a deletion.
+          if (prior?.deleted && (!a || a.revision <= prior.revision) && (!b || b.revision <= prior.revision)) {
+            links.push(prior);
+          } else if (!a || !b) {
+            links.push((a ?? b ?? prior)!);
+          } else if (isDeepStrictEqual(a, b) || isDeepStrictEqual(a, prior)) {
+            links.push(b);
+          } else if (isDeepStrictEqual(b, prior)) {
+            links.push(a);
+          } else {
+            const manualConflict = a.source === "manual" && b.source === "manual";
+            if (manualConflict) pending.push({ personaId, local: a, remote: b, base: prior });
+            if (!!a.deleted !== !!b.deleted) links.push(a.deleted ? a : b);
+            else if (manualConflict) links.push(b);
+            else if (a.locked !== b.locked) links.push(a.locked ? a : b);
+            else if (a.source !== b.source) links.push(a.source === "group-ai" || b.source === "manual" ? b : a);
+            else links.push(a.revision > b.revision ? a : b);
+          }
+        }
+        const push = !data || raw.schemaVersion !== 2 || !isDeepStrictEqual(links, remote.links);
+        const merged: PersonaSocialGraph = push ? {
+          ...remote, links, revision: Math.max(remote.revision, local.revision) + 1,
+          updatedAt: new Date().toISOString(), updatedByDevice: this.store.getConfig().deviceId
+        } : remote;
+        if (!isDeepStrictEqual(local, this.store.getSocialGraph(personaId, true))) {
+          if (attempt < 4) continue;
+          throw new ObjectStoragePreconditionError(key);
+        }
+        try {
+          const result = push ? await this.storage.putObject(key, JSON.stringify(merged, null, 2), "application/json",
+            data ? { ifMatch: data.etag } : { ifNoneMatch: "*" }) : data!;
+          graphEtags[personaId] = result.etag;
+        } catch (err) {
+          if (err instanceof ObjectStoragePreconditionError && attempt < 4) continue;
+          throw err;
+        }
+        conflicts.push(...pending);
+        if (conflicts.length > 30) conflicts.splice(0, conflicts.length - 30);
+        bases[personaId] = links;
+        if (!isDeepStrictEqual(local, this.store.getSocialGraph(personaId, true))) {
+          if (attempt < 4) continue;
+          throw new ObjectStoragePreconditionError(key);
+        }
+        if (!isDeepStrictEqual(local, merged)) this.store.writeRemoteSocialGraphRaw(merged);
+        break;
       }
     }
-
     state.remoteSocialGraphEtags = graphEtags;
   }
 

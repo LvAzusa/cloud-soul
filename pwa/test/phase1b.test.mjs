@@ -7,7 +7,7 @@
 import test from "node:test";
 import { buildPushPayload } from "../../src/types.ts";
 import { backgroundEndpoints, reserveBackgroundCall } from "../src/background-policy.ts";
-import { resolveAutoMemoryPermission } from "../src/vault.ts";
+import { resolveAutoMemoryPermission, casWriteObject, saveSocialGraph, readSocialGraph } from "../src/vault.ts";
 import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
 import { generateProactivePushMessage } from "../src/chat.ts";
 import assert from "node:assert/strict";
@@ -23,12 +23,13 @@ import {
   summarizeVoiceCapabilities
 } from "../src/config.ts";
 import {
-  evolveGroupSocialGraphs,
+  evolveGroupSocialGraphs, summarizeSocialLinksForPersona, applySocialProposals,
   extractMentionedMemberIds,
   streamGroupChat
 } from "../src/group-chat.ts";
 import {
-  loadRecentGroupDigestsForPersona
+  loadRecentGroupDigestsForPersona, createGroup, updateGroup, loadGroupSession, deleteGroup,
+  appendGroupMessages, applyGroupRollingSummary, markGroupSocialAnalyzed, planGroupAnalysis
 } from "../src/groups.ts";
 import {
   buildLocalDirectedSpeech,
@@ -3768,7 +3769,7 @@ test("Auto-summarized Social Graph + User Bond, Auto-Saved Memories (DM & Group)
       name: "猫猫和小龙",
       memberPersonaIds: ["luna", "miao"],
       maxSpeakersPerTurn: 2,
-      syncToDm: true
+      privacy: { allowPrivateAutoMemory: true, allowSocialEvolution: true, allowDmDigest: true }
     })
   );
   assert.equal(grpCreate.res.status, 201);
@@ -4143,4 +4144,164 @@ test("T01 Worker rechecks persona grant after the streaming response has started
     assert.doesNotMatch(chat.text, /memory_auto_saved/);
     assert.equal([...bucket.objects.keys()].some((k) => k.includes("/events/")), false);
   });
+});
+
+async function groupFixture() {
+  clearRuntimeConfigCache();
+  const bucket = new FakeBucket();
+  const config = makeConfig({ auth: { enabled: false, authVersion: 1 } });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  for (const id of ["luna", "miao"]) seedPersona(bucket, { ...makeVault().persona, id, name: id });
+  const group = await createGroup(bucket, "cloud-soul", { memberPersonaIds: ["luna", "miao"] });
+  return { bucket, config, group, args: [bucket, "cloud-soul", group.id],
+    key: `cloud-soul/pwa/groups/${group.id}/session.json` };
+}
+const groupMsg = i => ({ role: "user", id: "msg-" + i, content: "text " + i, ts: i, seq: 9999 });
+
+test("CAS discriminants and legacy callback; migration uses original ETag and only maps DM privacy", async () => {
+  const { bucket, key, group, args } = await groupFixture();
+  assert.deepEqual(group.privacy, { allowDmDigest: false, allowSocialEvolution: false,
+    allowPrivateAutoMemory: false, allowProactiveReference: false });
+  const cas = cb => casWriteObject(bucket, "cas", cb, { contentType: "text/plain" });
+  assert.equal(await cas(() => ({ body: "legacy", result: 1 })), 1);
+  assert.equal(await cas(() => ({ kind: "write", body: "new", result: 2 })), 2);
+  const version = bucket.versionSeq;
+  assert.equal(await cas(() => ({ kind: "noop", result: 3 })), 3);
+  await assert.rejects(cas(() => ({ kind: "conflict", reason: "stale" })), e => e.status === 409 && e.message === "stale");
+  assert.equal(bucket.versionSeq, version);
+  const old = { id: group.id, syncToDm: true, messages: [groupMsg(1), groupMsg(2)],
+    rollingSummary: "old", summarizedCount: 99, summarizedUpToMessageId: "msg-1" };
+  bucket.seed(key, JSON.stringify(old));
+  const migrated = await loadGroupSession(...args);
+  assert.equal(migrated.summarizedThroughSeq, 1);
+  assert.deepEqual(migrated.privacy, { ...group.privacy, allowDmDigest: true });
+  assert.deepEqual(migrated.messages.map(m => m.seq), [1, 2]);
+  assert.equal(JSON.parse(bucket.text(key)).schemaVersion, 2);
+  const original = JSON.stringify({ ...old, summarizedUpToMessageId: "missing" });
+  bucket.seed(key, original);
+  const etag = (await bucket.head(key)).etag;
+  bucket.put = async (_, __, opts) => { assert.equal(opts.onlyIf.etagMatches, etag); return null; };
+  assert.equal((await loadGroupSession(...args)).summaryNeedsRebuild, true);
+  assert.equal(bucket.text(key), original);
+});
+
+test("T05 dual cursors advance through 1000 messages, record missing ranges and deduplicate concurrent retries", async () => {
+  const { args, group, bucket } = await groupFixture();
+  await updateGroup(...args, { privacy: { allowSocialEvolution: true } });
+  let last = 0, summary = 0, social = 0;
+  for (const count of [401, 800, 1000]) {
+    const saved = await appendGroupMessages(...args, Array.from({ length: count - last }, (_, i) => groupMsg(last + i + 1)));
+    assert.equal(saved.messageSeq, count);
+    assert.equal(saved.messages.length, 400);
+    assert.equal(saved.messages[0].seq, count - 399);
+    if (count === 401) {
+      assert.deepEqual(saved.gaps.summary, [{ from: 1, through: 1 }]);
+      assert.deepEqual(saved.gaps.social, saved.gaps.summary);
+    }
+    const plan = planGroupAnalysis(saved);
+    assert.equal(plan.summary[0].seq, saved.summarizedThroughSeq + 1);
+    assert.equal(plan.social[0].seq, saved.lastSocialAnalyzedSeq + 1);
+    await applyGroupRollingSummary(bucket, "cloud-soul", { groupId: group.id, historyEpoch: saved.historyEpoch,
+      rollingSummary: "ok", summarizedThroughSeq: plan.summary.at(-1).seq, summarizedUpToMessageId: plan.summary.at(-1).id });
+    await markGroupSocialAnalyzed(...args, plan.social.at(-1).seq, saved.historyEpoch);
+    const after = await loadGroupSession(...args);
+    assert.equal(after.summarizedThroughSeq, plan.summary.at(-1).seq);
+    assert.equal(after.lastSocialAnalyzedSeq, plan.social.at(-1).seq);
+    assert.ok(after.summarizedThroughSeq > summary && after.lastSocialAnalyzedSeq > social);
+    summary = after.summarizedThroughSeq;
+    social = after.lastSocialAnalyzedSeq;
+    last = count;
+  }
+  await Promise.all(Array.from({ length: 20 }, (_, i) => appendGroupMessages(...args, [groupMsg(i + 1001)])));
+  const result = await appendGroupMessages(...args, [groupMsg(1), groupMsg(1001)]);
+  assert.equal(result.messageSeq, 1020);
+  assert.equal(new Set(result.messages.map(m => m.seq)).size, 400);
+  assert.deepEqual(result.messages.slice(-20).map(m => m.seq), Array.from({ length: 20 }, (_, i) => i + 1001));
+});
+
+test("T06 settings and append race, epoch invalidation, no resurrection on stale tasks", async () => {
+  const { args, group, bucket, key } = await groupFixture();
+  await Promise.all([updateGroup(...args, { name: "new", privacy: { allowSocialEvolution: true } }),
+    appendGroupMessages(...args, [1,2,3,4].map(groupMsg))]);
+  const saved = await loadGroupSession(...args);
+  assert.equal(saved.name, "new");
+  assert.equal(saved.messageSeq, 4);
+  const stale = async () => {
+    const version = bucket.versionSeq;
+    assert.equal(await applyGroupRollingSummary(bucket, "cloud-soul", { groupId: group.id, historyEpoch: 0,
+      rollingSummary: "stale", summarizedThroughSeq: 3 }), null);
+    await markGroupSocialAnalyzed(...args, 4, 0);
+    assert.equal(bucket.versionSeq, version);
+  };
+  let epoch = 0;
+  for (const patch of [{ messages: [1,3,4].map(groupMsg) }, { messages: [groupMsg(1)] }, { clearMessages: true }]) {
+    const next = await updateGroup(...args, patch);
+    assert.equal(next.historyEpoch, ++epoch);
+    assert.equal(next.messageSeq, 4);
+    await stale();
+  }
+  assert.equal((await appendGroupMessages(...args, [groupMsg(5)])).messages[0].seq, 5);
+  await deleteGroup(...args);
+  await stale();
+  assert.equal(await bucket.head(key), null);
+});
+
+test("T07 T08 T09 graph CAS, server authority, lock, deletion, corrupt JSON", async () => {
+  const { bucket } = await groupFixture();
+  const mutate = (op, targetPersonaId, baseRevision, mutationId, ai = false) =>
+    saveSocialGraph(bucket, "cloud-soul", { personaId: "luna", deviceId: "dev", mutations: [{
+      op, targetPersonaId, baseRevision, mutationId, link: { familiarity: 70, locked: false, source: "manual" }
+    }] }, ai ? async () => true : undefined);
+  const read = () => readSocialGraph(bucket, "cloud-soul", "luna", true);
+  await Promise.all(Array.from({ length: 20 }, (_, i) => mutate("upsert", "p" + i, 0, "m" + i)));
+  const initial = await read();
+  assert.equal(initial.links.length, 20);
+  assert.ok(initial.links.every(l => l.locked && l.source === "manual"));
+  await mutate("upsert", "p0", 0, "m0");
+  await mutate("upsert", "p0", 1, "ai", true);
+  assert.deepEqual(await read(), initial);
+  await assert.rejects(mutate("upsert", "p0", 0, "other"), e => e.status === 409 && e.conflict.current.revision === 1);
+  await mutate("unlock", "p0", 1, "unlock");
+  await mutate("upsert", "p0", 2, "ai", true);
+  assert.equal((await read()).links.find(l => l.targetPersonaId === "p0").source, "group-ai");
+  await mutate("lock", "p0", 2, "manual");
+  await mutate("delete", "p0", 4, "del");
+  await mutate("upsert", "p0", 5, "revive", true);
+  await assert.rejects(mutate("upsert", "p0", 1, "old"), e => e.status === 409);
+  assert.equal((await read()).links.find(l => l.targetPersonaId === "p0").deleted, true);
+  assert.equal((await readSocialGraph(bucket, "cloud-soul", "luna")).links.length, 19);
+  const key = "cloud-soul/personas/luna/social-links.json";
+  bucket.seed(key, "{broken");
+  await assert.rejects(mutate("upsert", "p0", 5, "retry"));
+  assert.equal(bucket.text(key), "{broken");
+});
+
+test("T08 manual AI returns proposals only, respects locks, failed calls and stale history", async () => {
+  const { bucket, args, config } = await groupFixture();
+  const saved = await appendGroupMessages(...args, [groupMsg(1), groupMsg(2)]);
+  assert.deepEqual(planGroupAnalysis(saved, true).social, []);
+  assert.deepEqual(await loadRecentGroupDigestsForPersona(bucket, "cloud-soul", "luna"), []);
+  const read = () => readSocialGraph(bucket, "cloud-soul", "luna");
+  const manual = op => saveSocialGraph(bucket, "cloud-soul", { personaId: "luna", deviceId: "dev",
+    mutations: [{ op, mutationId: op, targetPersonaId: "miao", baseRevision: op === "unlock" ? 1 : 0, link: { familiarity: 39 } }] });
+  const preview = fetch => summarizeSocialLinksForPersona(config, bucket, "cloud-soul", "luna", "dev", fetch);
+  const model = async () => Response.json({ choices: [{ message: { content: JSON.stringify({ updates: [{
+    fromPersonaId: "luna", targetPersonaId: "miao", relationLabel: "test", familiarity: 87, source: "manual"
+  }] }) } }] });
+  const locked = await manual("upsert");
+  assert.deepEqual((await preview(model)).proposals, []);
+  assert.deepEqual(await read(), locked);
+  const unlocked = await manual("unlock");
+  assert.deepEqual((await preview(async () => { throw Error("offline"); })).proposals, []);
+  const { proposals } = await preview(model);
+  assert.equal(proposals.length, 1);
+  assert.deepEqual(await read(), unlocked);
+  const apply = list => applySocialProposals(bucket, "cloud-soul", "luna", "dev", list);
+  const result = await apply(proposals);
+  assert.equal(result.links[0].source, "group-ai");
+  assert.equal(result.links[0].familiarity, 87);
+  const stale = await preview(model);
+  await updateGroup(...args, { clearMessages: true });
+  assert.deepEqual(await apply(stale.proposals), result);
 });

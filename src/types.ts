@@ -186,7 +186,23 @@ export interface SessionHandoff {
   updatedAt: string;
 }
 
-export interface PersonaSocialLink {
+export type PersonaSocialLink = PersonaSocialLinkV2;
+export type PersonaSocialGraph = PersonaSocialGraphV2;
+export interface SocialMutation {
+  op: "upsert" | "delete" | "lock" | "unlock";
+  mutationId: string;
+  targetPersonaId: string;
+  baseRevision: number;
+  link?: Partial<PersonaSocialLink>;
+}
+
+export interface PersonaSocialLinkV2 {
+  locked: boolean;
+  source: "manual" | "group-ai" | "import";
+  revision: number;
+  updatedByDevice: string;
+  deleted?: boolean;
+  lastMutationId?: string;
   targetPersonaId: string;
   relationLabel: string;
   callsign?: string;
@@ -195,8 +211,9 @@ export interface PersonaSocialLink {
   updatedAt: string;
 }
 
-export interface PersonaSocialGraph {
-  schemaVersion: 1;
+export interface PersonaSocialGraphV2 {
+  schemaVersion: 2;
+  revision: number;
   personaId: string;
   links: PersonaSocialLink[];
   updatedAt: string;
@@ -212,6 +229,8 @@ export interface SyncState {
   syncedPersonaDigests?: Record<string, string>;
   remoteHandoffEtags?: Record<string, string>;
   remoteGalleryConfigEtags?: Record<string, string>;
+  socialGraphBases?: Record<string, PersonaSocialLink[]>;
+  socialConflicts?: Array<{ personaId: string; local: PersonaSocialLink; remote: PersonaSocialLink; base?: PersonaSocialLink }>;
   remoteSocialGraphEtags?: Record<string, string>;
   remotePersonaVersions: Record<string, number>;
   uploadedEventBytes: Record<string, number>;

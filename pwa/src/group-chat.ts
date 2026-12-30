@@ -59,7 +59,7 @@ import {
   type PersonaDailyStatus,
   type PersonaOutfit,
   type PersonaSocialGraph,
-  type PersonaSocialLink,
+
   type PwaSessionImageRef,
   type PwaSessionStickerRef
 } from "./vault.ts";
@@ -73,6 +73,7 @@ export interface GroupMemberContext {
 }
 
 export interface GroupChatRequestBody {
+  messageId?: string;
   autoMemoryEnabled?: boolean;
   content?: string;
   images?: IncomingChatImage[];
@@ -412,7 +413,7 @@ export function buildGroupMemberSystemPrompt(
   }
 
   const expression = resolveExpressionConfig(config);
-  const autoMemory = resolveAutoMemoryPermission(persona, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled;
+  const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(persona, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled;
   sections.push(buildExpressionStyleSection(expression, autoMemory, persona.autoMemory));
 
   const stickerList = extractStickerCatalog(speaker.vault.assets);
@@ -577,7 +578,7 @@ export async function streamGroupChat(
       ...(!img.assetId && !img.sha256 ? { omitted: true } : {})
     }));
     const userMsg: PwaGroupMessage = {
-      id: `gu-${createUlid(now).toLowerCase()}`,
+      id: typeof body.messageId === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(body.messageId) ? body.messageId : `gu-${createUlid(now).toLowerCase()}`,
       role: "user",
       content: userContent,
       ts: now,
@@ -677,7 +678,7 @@ export async function streamGroupChat(
             total: speakerIds.length
           });
 
-          const autoMemory = resolveAutoMemoryPermission(
+          const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(
             member.vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
           ).effectiveEnabled;
           const systemPrompt = buildGroupMemberSystemPrompt(member, group, members, config, body.autoMemoryEnabled);
@@ -1048,36 +1049,11 @@ export interface AutoSocialLinkUpdate {
   familiarity: number;
 }
 
-function mergeSocialLinkUpdates(
-  existingLinks: PersonaSocialLink[],
-  fromPersonaId: string,
-  updates: AutoSocialLinkUpdate[],
-  nowIso: string
-): PersonaSocialLink[] {
-  const map = new Map<string, PersonaSocialLink>();
-  for (const l of existingLinks) {
-    if (l.targetPersonaId && l.targetPersonaId !== fromPersonaId) {
-      map.set(l.targetPersonaId, l);
-    }
-  }
-  for (const u of updates) {
-    if (u.fromPersonaId !== fromPersonaId) continue;
-    if (!u.targetPersonaId || u.targetPersonaId === fromPersonaId) continue;
-    const prev = map.get(u.targetPersonaId);
-    map.set(u.targetPersonaId, {
-      targetPersonaId: u.targetPersonaId,
-      relationLabel: (u.relationLabel || prev?.relationLabel || "群聊伙伴").trim().slice(0, 40),
-      ...(u.callsign?.trim()
-        ? { callsign: u.callsign.trim().slice(0, 32) }
-        : prev?.callsign
-          ? { callsign: prev.callsign }
-          : {}),
-      attitude: (u.attitude?.trim() || prev?.attitude || "").slice(0, 280),
-      familiarity: Math.max(0, Math.min(100, Math.round(Number(u.familiarity ?? prev?.familiarity ?? 55)))),
-      updatedAt: nowIso
-    });
-  }
-  return Array.from(map.values());
+export interface SocialProposal extends AutoSocialLinkUpdate {
+  baseRevision: number;
+  mutationId: string;
+  groupId: string;
+  historyEpoch: number;
 }
 
 function parseAutoSocialUpdates(
@@ -1139,7 +1115,8 @@ export async function evolveGroupSocialGraphs(
     focusPersonaId?: string;
     fetchImpl?: typeof fetch;
   }
-): Promise<{ updatedPersonas: string[]; updates: AutoSocialLinkUpdate[] }> {
+): Promise<{ updatedPersonas: string[]; updates: SocialProposal[]; analyzed?: boolean }> {
+  if (!options?.focusPersonaId && group.privacy?.allowSocialEvolution !== true) return { updatedPersonas: [], updates: [] };
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
   const deviceId = options?.deviceId || "mobile-pwa";
   if (members.length < 2 || group.messages.length < 2) {
@@ -1148,7 +1125,7 @@ export async function evolveGroupSocialGraphs(
   const ep = pickLightEndpoint(config, "social_evolution");
   if (!ep) return { updatedPersonas: [], updates: [] };
   const validIds = new Set(members.map((m) => m.personaId));
-  const recent = group.messages.slice(-16);
+  const recent = options?.focusPersonaId ? group.messages.slice(-16) : group.messages.slice(0, 16);
   const transcript = recent
     .map((m) => {
       const who =
@@ -1162,7 +1139,7 @@ export async function evolveGroupSocialGraphs(
   const memberIntro = members
     .map((m) => {
       const curLinks = (m.socialGraph.links || [])
-        .filter((l) => validIds.has(l.targetPersonaId))
+        .filter((l) => !l.deleted && !l.locked && validIds.has(l.targetPersonaId))
         .map(
           (l) =>
             `${l.targetPersonaId}(${l.relationLabel},称呼:${l.callsign || "无"},熟悉:${l.familiarity},${l.attitude || ""})`
@@ -1177,6 +1154,7 @@ export async function evolveGroupSocialGraphs(
     : "为在场互动过的成员更新彼此之间的有向主观关系（A 对 B 与 B 对 A 可以有不同称呼与态度）。";
 
   let updates: AutoSocialLinkUpdate[] = [];
+  let analyzed = false;
   if (ep) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 14_000);
@@ -1213,60 +1191,58 @@ export async function evolveGroupSocialGraphs(
       });
       if (resp.ok) {
         const data = (await resp.json()) as unknown;
-        updates = parseAutoSocialUpdates(extractMessageContent(data), validIds);
+        const content = extractMessageContent(data);
+        updates = parseAutoSocialUpdates(content, validIds);
+        analyzed = updates.length > 0 || Array.isArray(JSON.parse(content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1)).updates);
       }
     } catch (err) {
       if (err instanceof BackgroundPolicyError) return { updatedPersonas: [], updates: [] };
-      // Fall through to heuristic fallback when focusPersonaId requested
+      return { updatedPersonas: [], updates: [] };
     } finally {
       clearTimeout(timer);
     }
   }
 
-  // Deterministic fallback when explicitly requested (manual click) and LLM unavailable
-  if (updates.length === 0 && options?.focusPersonaId && validIds.has(options.focusPersonaId)) {
-    for (const other of members) {
-      if (other.personaId === options.focusPersonaId) continue;
-      const existing = members
-        .find((m) => m.personaId === options.focusPersonaId)
-        ?.socialGraph.links.find((l) => l.targetPersonaId === other.personaId);
-      updates.push({
-        fromPersonaId: options.focusPersonaId,
-        targetPersonaId: other.personaId,
-        relationLabel: existing?.relationLabel || "群聊伙伴",
-        ...(existing?.callsign ? { callsign: existing.callsign } : {}),
-        attitude: existing?.attitude || `在群聊「${group.name}」里有过轻松互动`,
-        familiarity: Math.min(100, (existing?.familiarity ?? 48) + 4)
-      });
-    }
-  }
-
-  if (updates.length === 0) {
-    return { updatedPersonas: [], updates: [] };
-  }
-
-  const nowIso = new Date().toISOString();
-  const byFrom = new Map<string, AutoSocialLinkUpdate[]>();
-  for (const u of updates) {
-    if (options?.focusPersonaId && u.fromPersonaId !== options.focusPersonaId) continue;
-    const list = byFrom.get(u.fromPersonaId) || [];
-    list.push(u);
-    byFrom.set(u.fromPersonaId, list);
-  }
-
+  const proposals: SocialProposal[] = [];
   const updatedPersonas: string[] = [];
-  for (const [fromId, list] of byFrom.entries()) {
-    const member = members.find((m) => m.personaId === fromId);
-    if (!member) continue;
-    const merged = mergeSocialLinkUpdates(member.socialGraph.links || [], fromId, list, nowIso);
-    await saveSocialGraph(bucket, rawPrefix, {
-      personaId: fromId,
-      deviceId,
-      links: merged
-    });
-    updatedPersonas.push(fromId);
+  for (const member of members) {
+    const from = member.personaId;
+    if (options?.focusPersonaId && from !== options.focusPersonaId) continue;
+    const batch: SocialProposal[] = [];
+    for (const u of updates) {
+      if (u.fromPersonaId !== from || batch.some(p => p.targetPersonaId === u.targetPersonaId)) continue;
+      const prev = member.socialGraph.links.find(l => l.targetPersonaId === u.targetPersonaId);
+      if (prev?.locked || prev?.deleted) continue;
+      batch.push({ ...u, baseRevision: prev?.revision ?? 0, mutationId: createUlid(),
+        groupId: group.id, historyEpoch: group.historyEpoch });
+    }
+    proposals.push(...batch);
+    if (!batch.length || options?.focusPersonaId) continue;
+    const result = await applySocialProposals(bucket, rawPrefix, from, deviceId, batch, true);
+    if (result.links.some(l => batch.some(p => p.mutationId === l.lastMutationId))) updatedPersonas.push(from);
   }
-  return { updatedPersonas, updates };
+  return { updatedPersonas, updates: proposals, analyzed };
+}
+
+export async function applySocialProposals(
+  bucket: R2Bucket, rawPrefix: string | undefined, personaId: string, deviceId: string,
+  proposals: SocialProposal[], automatic = false
+) {
+  return saveSocialGraph(bucket, rawPrefix, {
+    personaId, deviceId, mutations: proposals.map(p => ({
+      op: "upsert", mutationId: p.mutationId, baseRevision: p.baseRevision,
+      targetPersonaId: p.targetPersonaId, link: p
+    }))
+  }, async () => {
+    const ids = [...new Set(proposals.map(p => p.groupId))];
+    const groups = await Promise.all(ids.map(id => loadGroupSession(bucket, rawPrefix, id)));
+    return proposals.every(p => {
+      const current = groups.find(g => g?.id === p.groupId);
+      return current?.historyEpoch === p.historyEpoch && !!current && p.fromPersonaId === personaId &&
+        current.memberPersonaIds.includes(personaId) && current.memberPersonaIds.includes(p.targetPersonaId) &&
+        (!automatic || current.privacy.allowSocialEvolution === true);
+    });
+  });
 }
 
 /**
@@ -1283,6 +1259,7 @@ export async function summarizeSocialLinksForPersona(
 ): Promise<{
   socialGraph: PersonaSocialGraph;
   relationship: HydratedVault["persona"]["relationship"] | null;
+  proposals: SocialProposal[];
   updatedCount: number;
   analyzedGroups: number;
 }> {
@@ -1296,17 +1273,17 @@ export async function summarizeSocialLinksForPersona(
     .filter((g) => g.memberPersonaIds.includes(personaId) && g.messageCount >= 2)
     .slice(0, 4);
 
-  let updatedCount = 0;
+  const proposals: SocialProposal[] = [];
   let analyzedGroups = 0;
   for (const gMeta of matchingGroups) {
     const session = await loadGroupSession(bucket, rawPrefix, gMeta.id);
-    if (!session || session.messages.length < 2) continue;
+    if (!session || !session.memberPersonaIds.includes(personaId) || session.messages.length < 2) continue;
     analyzedGroups += 1;
     const members = await Promise.all(
       session.memberPersonaIds.map(async (pid) => ({
         personaId: pid,
         displayName: nameMap.get(pid) || pid,
-        socialGraph: await readSocialGraph(bucket, rawPrefix, pid)
+        socialGraph: await readSocialGraph(bucket, rawPrefix, pid, true)
       }))
     );
     const res = await evolveGroupSocialGraphs(config, bucket, rawPrefix, session, members, {
@@ -1314,14 +1291,14 @@ export async function summarizeSocialLinksForPersona(
       focusPersonaId: personaId,
       fetchImpl
     });
-    updatedCount += res.updates.filter((u) => u.fromPersonaId === personaId).length;
+    for (const p of res.updates) if (!proposals.some(x => x.targetPersonaId === p.targetPersonaId)) proposals.push(p);
   }
 
   const socialGraph = await readSocialGraph(bucket, rawPrefix, personaId);
   return {
     socialGraph,
     relationship: personaCard?.relationship ?? null,
-    updatedCount,
+    proposals, updatedCount: 0,
     analyzedGroups
   };
 }

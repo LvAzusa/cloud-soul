@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, PersonaAutoMemoryConfig, S3Config, SyncReport, ThemeSettings } from "../../types.js";
+import type { SocialMutation, ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, PersonaAutoMemoryConfig, S3Config, SyncReport, ThemeSettings } from "../../types.js";
 import { decodePairingCode } from "../../storage/config.js";
 import { isValidPersonaId } from "../../storage/paths.js";
 import { VaultStore } from "../../storage/vault-store.js";
@@ -684,15 +684,108 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return sendJson(res, 200, { ok: true, persona });
   }
 
+  if (pathname === "/api/group-privacy") {
+    const { storage } = requirePwaStorage();
+    const indexKey = "pwa/groups/index.json";
+    const readIndex = async () => {
+      const obj = await storage.getObject(indexKey);
+      const index = obj ? JSON.parse(obj.body.toString("utf8")) : { schemaVersion: 1, groups: [] };
+      if (!Array.isArray(index.groups) || (obj && !obj.etag)) throw new Error("群索引无效");
+      return { index, etag: obj?.etag };
+    };
+    const { index } = await readIndex();
+    if (method === "GET") {
+      const groups = index.groups.map((g: { id: string; name: string; privacy?: unknown; syncToDm?: boolean }) =>
+        ({ id: g.id, name: g.name, privacy: g.privacy ?? { allowDmDigest: g.syncToDm === true } }));
+      return sendJson(res, 200, { ok: true, groups });
+    }
+    if (method === "POST" || method === "PUT") {
+      const body = await readJsonBody<{ id?: string; name?: string; memberPersonaIds?: string[]; privacy?: Record<string, boolean> }>(req);
+      const creating = method === "POST";
+      const id = creating ? "grp-" + crypto.randomUUID() : requireValidPersonaId(body.id ?? "");
+      const key = `pwa/groups/${id}/session.json`;
+      const now = Date.now();
+      const privacy = {
+        allowDmDigest: body.privacy?.allowDmDigest === true,
+        allowPrivateAutoMemory: body.privacy?.allowPrivateAutoMemory === true,
+        allowSocialEvolution: body.privacy?.allowSocialEvolution === true,
+        allowProactiveReference: body.privacy?.allowProactiveReference === true
+      };
+      let entry;
+      if (creating) {
+        const members = [...new Set(body.memberPersonaIds ?? [])];
+        const name = body.name?.trim().slice(0, 60);
+        if (index.groups.length >= 24 || !name || members.length < 2 || members.length > 8 ||
+            members.some(pid => !isValidPersonaId(pid) || !store.listPersonas(false).some(p => p.id === pid))) {
+          return sendError(res, 400, "请填写群名，选择 2 至 8 位成员，并确认群数未达 24 个");
+        }
+        const profiles = await Promise.all(members.map(pid => storage.headObject(`personas/${pid}/profile.json`)));
+        if (profiles.some(p => !p.exists)) return sendError(res, 400, "请先同步成员人设");
+        entry = { id, name, description: "", scenePrompt: "", memberPersonaIds: members,
+          maxSpeakersPerTurn: 2, privacy, pinned: false, messageCount: 0, lastPreview: "",
+          createdAt: now, updatedAt: now, revision: 1 };
+        await storage.putObject(key, JSON.stringify({ ...entry, schemaVersion: 2, historyEpoch: 0,
+          messageSeq: 0, lastSocialAnalyzedSeq: 0, summarizedThroughSeq: 0, messages: [] }),
+          "application/json", { ifNoneMatch: "*" });
+      } else {
+        const obj = await storage.getObject(key);
+        const old = index.groups.find((g: { id: string }) => g.id === id);
+        if (!obj?.etag || !old) return sendError(res, 404, "未找到该群");
+        const session = JSON.parse(obj.body.toString("utf8"));
+        if (session.id !== id || !Array.isArray(session.messages)) throw new Error("群记录损坏");
+        entry = { ...old, privacy, revision: (Number(session.revision) || 0) + 1, updatedAt: now };
+        delete entry.syncToDm;
+        await storage.putObject(key, JSON.stringify({ ...session, privacy, syncToDm: undefined,
+          revision: entry.revision, updatedAt: now }), "application/json", { ifMatch: obj.etag });
+      }
+      for (let attempt = 0; ; attempt++) {
+        const { index: latest, etag } = await readIndex();
+        if (!(await storage.headObject(key)).exists) return sendError(res, 404, "该群已删除");
+        const pos = latest.groups.findIndex((g: { id: string }) => g.id === id);
+        if (pos >= 0 && latest.groups[pos].revision >= entry.revision) break;
+        if (pos < 0) latest.groups.unshift(entry);
+        else latest.groups[pos] = { ...latest.groups[pos], privacy, syncToDm: undefined, revision: entry.revision, updatedAt: now };
+        try {
+          await storage.putObject(indexKey, JSON.stringify({ ...latest, updatedAt: Date.now() }), "application/json",
+            etag ? { ifMatch: etag } : { ifNoneMatch: "*" });
+          break;
+        } catch (err) {
+          if (!(err instanceof ObjectStoragePreconditionError) || attempt >= 4) throw err;
+        }
+      }
+      return sendJson(res, 200, { ok: true, group: entry });
+    }
+  }
+
   const personaSocialMatch = pathname.match(/^\/api\/personas\/([^/]+)\/social-links$/);
   if (personaSocialMatch) {
     const id = requireValidPersonaId(decodePathSegment(personaSocialMatch[1], "personaId"));
     if (method === "GET") {
-      return sendJson(res, 200, { ok: true, socialGraph: store.getSocialGraph(id) });
+      return sendJson(res, 200, { ok: true, socialGraph: store.getSocialGraph(id),
+        deletedRevisions: Object.fromEntries(store.getSocialGraph(id, true).links.filter(l => l.deleted).map(l => [l.targetPersonaId, l.revision])),
+        conflicts: store.getSyncState().socialConflicts?.filter(c => c.personaId === id) ?? [] });
     }
     if (method === "PUT" || method === "POST") {
-      const body = await readJsonBody<{ links?: unknown }>(req);
-      const socialGraph = store.saveSocialGraph(id, body.links ?? []);
+      const body = await readJsonBody<{ links?: unknown; mutations?: SocialMutation[]; mutation?: SocialMutation }>(req);
+      const mutations = body.mutations ?? (body.mutation ? [body.mutation] : undefined);
+      const socialGraph = mutations ? store.mutateSocialGraph(id, mutations) : store.saveSocialGraph(id, body.links ?? []);
+      const resolvedTargets = new Set(
+        mutations
+          ? mutations.map((m) => m.targetPersonaId)
+          : socialGraph.links.map((l) => l.targetPersonaId)
+      );
+      if (resolvedTargets.size > 0) {
+        const syncState = store.getSyncState();
+        if (syncState.socialConflicts?.length) {
+          const nextConflicts = syncState.socialConflicts.filter(
+            (c) => !(c.personaId === id && resolvedTargets.has(c.local.targetPersonaId))
+          );
+          if (nextConflicts.length !== syncState.socialConflicts.length) {
+            syncState.socialConflicts = nextConflicts;
+            store.saveSyncState(syncState);
+          }
+        }
+      }
       return sendJson(res, 200, { ok: true, socialGraph });
     }
   }
@@ -2292,6 +2385,7 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname.startsWith("/api/")) {
     handleApi(req, res, url).catch((err) => {
+      if (err?.conflict) return sendJson(res, 409, { ok: false, error: err.message, conflict: err.conflict });
       if (err instanceof ObjectStoragePreconditionError) {
         return sendError(res, 409, "云端数据已被其他设备修改，请刷新后重试。");
       }

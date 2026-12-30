@@ -1591,10 +1591,10 @@
             </label>
             <div class="form-field group-toggles-field">
               <span>记忆与置顶</span>
-              <label class="check-inline">
-                <input id="grpSyncToDm" type="checkbox" checked />
-                <span>私聊记得最近群聊</span>
-              </label>
+              <label class="check-inline"><input data-group-privacy="allowDmDigest" type="checkbox" /><span>私聊引用群摘要</span></label>
+              <label class="check-inline"><input data-group-privacy="allowPrivateAutoMemory" type="checkbox" /><span>自动保存私人手记</span></label>
+              <label class="check-inline"><input data-group-privacy="allowSocialEvolution" type="checkbox" /><span>自动演进成员关系</span></label>
+              <label class="check-inline"><input data-group-privacy="allowProactiveReference" type="checkbox" /><span>主动问候引用群聊</span></label>
               <label class="check-inline">
                 <input id="grpPinned" type="checkbox" />
                 <span>置顶此群聊</span>
@@ -1637,13 +1637,14 @@
               <span id="btnSgAutoLabel">AI 从群聊总结</span>
             </button>
           </div>
-          <p class="form-hint" id="sgIsolationHint">严格按单人设隔离：群聊互动后会自动总结更新，也可随时点击右上角立即总结。</p>
+          <p class="form-hint" id="sgIsolationHint">手动保存默认锁定，AI 建议需确认后应用。</p>
 
           <section class="sg-user-bond-card" id="sgUserBondCard" aria-label="与你的羁绊"></section>
 
           <div class="sg-section-head">
-            <span>与其他人设的关系（群聊自动总结）</span>
+            <span>与其他人设的关系</span>
           </div>
+          <div class="sg-links-list" id="sgPreview" hidden></div>
           <div class="sg-links-list" id="sgLinksList"></div>
 
           <details class="sg-manual-fold" id="sgManualFold">

@@ -139,6 +139,7 @@ export interface HydratedVault {
 export class VaultError extends Error {
   readonly status: number;
   readonly code?: string;
+  conflict?: unknown;
 
   constructor(message: string, status = 400, code?: string) {
     super(message);
@@ -280,21 +281,30 @@ function extractObjectEtag(obj: R2Object | null | undefined): string | null {
  * Prevents concurrent writes (e.g. parallel event appends, index updates, or async
  * rolling-summary writebacks) from silently clobbering each other.
  */
+export type CasDecision<T> =
+  | { kind?: "write"; body: string; result: T }
+  | { kind: "noop"; result: T }
+  | { kind: "conflict"; reason: string }
+  | null;
+
 export async function casWriteObject<T>(
   bucket: R2Bucket,
   key: string,
-  buildNext: (currentText: string | null) => { body: string; result: T } | null,
+  buildNext: (currentText: string | null) => CasDecision<T> | Promise<CasDecision<T>>,
   options: { contentType: string; maxRetries?: number }
 ): Promise<T> {
   const maxRetries = options.maxRetries ?? 6;
   for (let attempt = 0; attempt < maxRetries; attempt += 1) {
     const existing = await bucket.get(key);
     const currentText = existing ? await existing.text() : null;
-    const built = buildNext(currentText);
+    const built = await buildNext(currentText);
+    if (built?.kind === "noop") return built.result;
+    if (built?.kind === "conflict") throw new VaultError(built.reason, 409, "WRITE_CONFLICT");
     if (!built) {
       throw new VaultError("云端状态已变更，请重试", 409, "WRITE_CONFLICT");
     }
     const etag = extractObjectEtag(existing);
+    if (existing && !etag) throw new VaultError("缺少对象版本", 409);
     const onlyIf: R2Conditional = etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" };
     const written = await bucket.put(key, built.body, {
       httpMetadata: { contentType: options.contentType },
@@ -2673,7 +2683,23 @@ export async function saveGalleryConfig(
 
 export const MAX_PERSONA_SOCIAL_LINKS = 40;
 
-export interface PersonaSocialLink {
+export type PersonaSocialLink = PersonaSocialLinkV2;
+export type PersonaSocialGraph = PersonaSocialGraphV2;
+export interface SocialMutation {
+  op: "upsert" | "delete" | "lock" | "unlock";
+  mutationId: string;
+  targetPersonaId: string;
+  baseRevision: number;
+  link?: Partial<PersonaSocialLink>;
+}
+
+export interface PersonaSocialLinkV2 {
+  locked: boolean;
+  source: "manual" | "group-ai" | "import";
+  revision: number;
+  updatedByDevice: string;
+  deleted?: boolean;
+  lastMutationId?: string;
   targetPersonaId: string;
   relationLabel: string;
   callsign?: string;
@@ -2682,8 +2708,9 @@ export interface PersonaSocialLink {
   updatedAt: string;
 }
 
-export interface PersonaSocialGraph {
-  schemaVersion: 1;
+export interface PersonaSocialGraphV2 {
+  schemaVersion: 2;
+  revision: number;
   personaId: string;
   links: PersonaSocialLink[];
   updatedAt: string;
@@ -2693,7 +2720,8 @@ export interface PersonaSocialGraph {
 export interface SaveSocialGraphInput {
   personaId: string;
   deviceId: string;
-  links: unknown;
+  links?: unknown;
+  mutations?: SocialMutation[];
 }
 
 function socialGraphKey(rawPrefix: string | undefined, personaId: string): string {
@@ -2702,7 +2730,7 @@ function socialGraphKey(rawPrefix: string | undefined, personaId: string): strin
 
 function createDefaultSocialGraph(personaId: string): PersonaSocialGraph {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2, revision: 0,
     personaId,
     links: [],
     updatedAt: "",
@@ -2749,18 +2777,23 @@ function normalizeSocialLinks(
       ...(callsign ? { callsign } : {}),
       attitude,
       familiarity,
+      locked: typeof item.locked === "boolean" ? item.locked : item.source !== "group-ai",
+      source: item.source === "manual" || item.source === "group-ai" ? item.source : "import",
+      revision: Number.isSafeInteger(item.revision) ? Number(item.revision) : 0,
+      updatedByDevice: typeof item.updatedByDevice === "string" ? item.updatedByDevice : "",
+      ...(item.deleted === true ? { deleted: true } : {}),
+      ...(typeof item.lastMutationId === "string" ? { lastMutationId: item.lastMutationId } : {}),
       updatedAt
     });
-    if (out.length >= MAX_PERSONA_SOCIAL_LINKS) break;
   }
   return out;
 }
 
 function normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGraph {
   if (!isRecord(raw)) return createDefaultSocialGraph(personaId);
-  const nowIso = new Date().toISOString();
+  const nowIso = typeof raw.updatedAt === "string" ? raw.updatedAt : "";
   return {
-    schemaVersion: 1,
+    schemaVersion: 2, revision: Number(raw.revision) || 0,
     personaId,
     links: normalizeSocialLinks(personaId, raw.links, nowIso),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
@@ -2771,13 +2804,16 @@ function normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGra
 export async function readSocialGraph(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
-  personaId: string
+  personaId: string,
+  includeDeleted = false
 ): Promise<PersonaSocialGraph> {
   if (!isValidId(personaId)) return createDefaultSocialGraph(personaId || "default");
   const obj = await bucket.get(socialGraphKey(rawPrefix, personaId));
   if (!obj) return createDefaultSocialGraph(personaId);
   try {
-    return normalizeSocialGraph(personaId, await obj.json());
+    const graph = normalizeSocialGraph(personaId, await obj.json());
+    if (!includeDeleted) graph.links = graph.links.filter(l => !l.deleted);
+    return graph;
   } catch {
     return createDefaultSocialGraph(personaId);
   }
@@ -2786,7 +2822,8 @@ export async function readSocialGraph(
 export async function saveSocialGraph(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
-  input: SaveSocialGraphInput
+  input: SaveSocialGraphInput,
+  aiGuard?: () => Promise<boolean>
 ): Promise<PersonaSocialGraph> {
   if (!isValidId(input.personaId)) throw new VaultError("无效的人设 ID", 400);
   if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
@@ -2794,23 +2831,52 @@ export async function saveSocialGraph(
   if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
 
   const key = socialGraphKey(rawPrefix, input.personaId);
-  return casWriteObject(
-    bucket,
-    key,
-    () => {
-      const nowIso = new Date().toISOString();
-      const next: PersonaSocialGraph = {
-        schemaVersion: 1,
-        personaId: input.personaId,
-        links: normalizeSocialLinks(input.personaId, input.links, nowIso),
-        updatedAt: nowIso,
-        updatedByDevice: input.deviceId
-      };
-      return {
-        body: JSON.stringify(next, null, 2) + "\n",
-        result: next
-      };
-    },
-    { contentType: "application/json; charset=utf-8" }
-  );
+  const mutations = input.mutations ?? normalizeSocialLinks(input.personaId, input.links, "").map(link => ({
+    op: "upsert" as const, targetPersonaId: link.targetPersonaId, link,
+    mutationId: createUlid(), baseRevision: link.revision
+  }));
+  if (!Array.isArray(mutations) || !mutations.length || mutations.length > MAX_PERSONA_SOCIAL_LINKS) {
+    throw new VaultError("请提交逐边变更", 400);
+  }
+  const graph = await casWriteObject<PersonaSocialGraph>(bucket, key, async text => {
+    let raw: unknown;
+    try { raw = text === null ? createDefaultSocialGraph(input.personaId) : JSON.parse(text); }
+    catch { throw new VaultError("关系图损坏，已停止写入", 500); }
+    const current = normalizeSocialGraph(input.personaId, raw);
+    if (!isRecord(raw) || raw.personaId !== input.personaId || !Array.isArray(raw.links) || current.links.length !== raw.links.length) {
+      throw new VaultError("关系图格式异常，已停止写入", 500);
+    }
+    const edges = new Map(current.links.map(l => [l.targetPersonaId, l]));
+    const updatedAt = new Date().toISOString();
+    let changed = false;
+    for (const m of mutations) {
+      if (!m || typeof m.targetPersonaId !== "string" || !isValidId(m.targetPersonaId) || m.targetPersonaId === input.personaId ||
+          typeof m.mutationId !== "string" || !m.mutationId.trim() || m.mutationId.length > 160 ||
+          !Number.isSafeInteger(m.baseRevision) || m.baseRevision < 0 || !["upsert","delete","lock","unlock"].includes(m.op)) {
+        throw new VaultError("关系变更参数无效", 400);
+      }
+      const prev = edges.get(m.targetPersonaId);
+      if (prev?.lastMutationId === m.mutationId) continue;
+      const revision = prev?.revision ?? 0;
+      if (aiGuard && (prev?.locked || prev?.deleted || m.op !== "upsert" || revision !== m.baseRevision)) continue;
+      if ((revision !== m.baseRevision && !(prev?.source === "group-ai" && !prev.locked && revision > m.baseRevision)) ||
+          ((m.op === "lock" || m.op === "unlock") && (!prev || prev.deleted))) {
+        const err = new VaultError("关系版本冲突，请刷新后核对", 409, "SOCIAL_CONFLICT");
+        err.conflict = { current: prev, requested: m };
+        throw err;
+      }
+      const [edge] = normalizeSocialLinks(input.personaId, [{
+        ...prev, ...(m.op === "upsert" ? m.link : {}), targetPersonaId: m.targetPersonaId,
+        locked: !aiGuard && m.op !== "unlock", deleted: m.op === "delete",
+        source: aiGuard ? "group-ai" : "manual", revision: revision + 1,
+        updatedAt, updatedByDevice: input.deviceId, lastMutationId: m.mutationId
+      }], updatedAt);
+      edges.set(m.targetPersonaId, edge);
+      changed = true;
+    }
+    if (!changed || (aiGuard && !await aiGuard())) return { kind: "noop", result: current };
+    const next = { ...current, revision: current.revision + 1, links: [...edges.values()], updatedAt, updatedByDevice: input.deviceId };
+    return { kind: "write", body: JSON.stringify(next), result: next };
+  }, { contentType: "application/json", maxRetries: 24 });
+  return { ...graph, links: graph.links.filter(l => !l.deleted) };
 }

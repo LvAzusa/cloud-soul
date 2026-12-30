@@ -55,8 +55,10 @@ class InMemoryObjectStorage implements ObjectStorageAdapter {
     return { body: Buffer.from(hit.body), etag: hit.etag, contentType: hit.contentType };
   }
 
+  readonly graphConditions: Array<ObjectWriteConditions | undefined> = [];
   readonly profileConditions: Array<ObjectWriteConditions | undefined> = [];
   async putObject(relKey: string, body: Buffer | string, contentType?: string, conditions?: ObjectWriteConditions) {
+    if (relKey.endsWith("/social-links.json")) this.graphConditions.push(conditions);
     if (relKey.endsWith("/profile.json")) this.profileConditions.push(conditions);
     if ((conditions?.ifMatch && conditions.ifMatch !== this.objects.get(relKey)?.etag) ||
         (conditions?.ifNoneMatch === "*" && this.objects.has(relKey))) {
@@ -793,5 +795,68 @@ test("MCP persona_save cannot implicitly grant automatic memory or enable it whi
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T07 T09 two devices merge edges, persist manual differences and reject offline resurrection", async () => {
+  const dirs = [makeTempDir("social-a-"), makeTempDir("social-b-")];
+  const [a, b] = dirs.map(dir => new VaultStore(dir));
+  const cloud = new InMemoryObjectStorage();
+  const syncA = new CloudSyncEngine(a, cloud);
+  const syncB = new CloudSyncEngine(b, cloud);
+  const read = (s: VaultStore) => s.getSocialGraph("luna", true).links;
+  const change = (s: VaultStore, id: string, relationLabel: string, op: "upsert" | "delete" | "unlock" | "lock" = "upsert") =>
+    s.mutateSocialGraph("luna", [{ op, targetPersonaId: id, mutationId: crypto.randomUUID(),
+      baseRevision: read(s).find(l => l.targetPersonaId === id)?.revision ?? 0, link: { relationLabel } }]);
+  try {
+    a.savePersona({ id: "luna", name: "Luna", systemPrompt: "sys" });
+    change(a, "first", "one");
+    await syncA.syncAll();
+    await syncB.syncAll();
+    assert.equal(read(b)[0].locked, true);
+    change(a, "second", "two");
+    change(b, "third", "three");
+    await syncA.syncAll();
+    await syncB.syncAll();
+    await syncA.syncAll();
+    assert.deepEqual(read(a), read(b));
+    assert.equal(read(a).length, 3);
+    assert.equal(cloud.graphConditions[0]?.ifNoneMatch, "*");
+    assert.ok(cloud.graphConditions.slice(1).every(c => c?.ifMatch));
+    change(a, "first", "cloud");
+    change(b, "first", "local");
+    await syncA.syncAll();
+    await syncB.syncAll();
+    const conflict = b.getSyncState().socialConflicts?.[0];
+    assert.equal(conflict?.base?.relationLabel, "one");
+    assert.equal(conflict?.local.relationLabel, "local");
+    assert.equal(conflict?.remote.relationLabel, "cloud");
+    change(a, "first", "", "delete");
+    change(b, "first", "offline");
+    await syncA.syncAll();
+    await syncB.syncAll();
+    assert.equal(b.getSocialGraph("luna").links.length, 2);
+    assert.deepEqual(read(b).find(l => l.targetPersonaId === "first"), read(a).find(l => l.targetPersonaId === "first"));
+    assert.equal(read(b).find(l => l.targetPersonaId === "first")?.deleted, true);
+    change(b, "second", "", "unlock");
+    await syncB.syncAll();
+    await syncA.syncAll();
+    assert.equal(read(a).find(l => l.targetPersonaId === "second")?.locked, false);
+    change(b, "second", "", "lock");
+    const remote = a.getSocialGraph("luna", true);
+    const ai = remote.links.find(l => l.targetPersonaId === "second")!;
+    Object.assign(ai, { source: "group-ai", relationLabel: "AI", revision: ai.revision + 1 });
+    a.writeRemoteSocialGraphRaw(remote);
+    await syncA.syncAll();
+    await syncB.syncAll();
+    assert.equal(read(b).find(l => l.targetPersonaId === "second")?.relationLabel, "two");
+    assert.equal(read(b).find(l => l.targetPersonaId === "second")?.locked, true);
+    const key = "personas/luna/social-links.json";
+    await cloud.putObject(key, "{bad");
+    await assert.rejects(syncB.syncAll());
+    assert.equal((await cloud.getObject(key))?.body.toString(), "{bad");
+  } finally {
+    a.close(); b.close();
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
 });

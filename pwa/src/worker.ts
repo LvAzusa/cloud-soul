@@ -50,13 +50,14 @@ import {
   loadGroupSession,
   loadRecentGroupDigestsForPersona,
   loadSocialHubOverview,
-  markGroupSocialAnalyzed,
+  markGroupSocialAnalyzed, planGroupAnalysis,
   readGroupAvatar,
   saveGroupAvatar,
   updateGroup
 } from "./groups.ts";
 import {
   evolveGroupSocialGraphs,
+  applySocialProposals, type SocialProposal,
   generateGroupRollingSummary,
   streamGroupChat,
   summarizeGroupToMemoryDraft,
@@ -117,7 +118,7 @@ import {
   saveMemory,
   saveOutfit,
   saveSession,
-  saveSocialGraph,
+  saveSocialGraph, type SocialMutation,
   sniffRasterImageMime,
   updateAsset,
   updateHandoffStatus,
@@ -153,7 +154,7 @@ function errorResponse(err: unknown): Response {
     return json({ ok: false, code: "BACKGROUND_PAUSED", error: err.message }, 403);
   }
   if (err instanceof VaultError) {
-    return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+    return json({ ok: false, conflict: err.conflict, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
   if (err instanceof ChatError) {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
@@ -622,12 +623,13 @@ async function handleRequest(
             const persona = await resolvePersonaId(bucket, prefix, url.searchParams.get("personaId"));
             if ("response" in persona) return persona.response;
             const [socialGraph, personaCard] = await Promise.all([
-              readSocialGraph(bucket, prefix, persona.id),
+              readSocialGraph(bucket, prefix, persona.id, true),
               loadPersonaCard(bucket, prefix, persona.id)
             ]);
             return json({
               ok: true,
-              socialGraph,
+              socialGraph: { ...socialGraph, links: socialGraph.links.filter(l => !l.deleted) },
+              deletedRevisions: Object.fromEntries(socialGraph.links.filter(l => l.deleted).map(l => [l.targetPersonaId, l.revision])),
               relationship: personaCard?.relationship ?? null
             });
           }
@@ -644,7 +646,8 @@ async function handleRequest(
               const socialGraph = await saveSocialGraph(bucket, prefix, {
                 personaId: persona.id,
                 deviceId,
-                links: body.links
+                links: body.links,
+                mutations: (body.mutations ?? (body.mutation ? [body.mutation] : undefined)) as SocialMutation[] | undefined
               });
               return json({ ok: true, socialGraph });
             } catch (err) {
@@ -664,6 +667,16 @@ async function handleRequest(
           if ("response" in persona) return persona.response;
           try {
             const resolved = await loadRuntimeConfig(env);
+            if (body.action === "apply") {
+              if (!Array.isArray(body.proposals) || !body.proposals.length || body.proposals.length > 40) {
+                return json({ ok: false, error: "请勾选提案" }, 400);
+              }
+              const proposals = body.proposals as SocialProposal[];
+              const socialGraph = await applySocialProposals(bucket, prefix, persona.id, deviceId, proposals);
+              const skipped = proposals.filter(p => !socialGraph.links.some(l => l.lastMutationId === p.mutationId));
+              return json({ ok: !skipped.length, socialGraph, skipped,
+                error: skipped.length ? "群聊或关系已变化，部分提案已跳过，请重新预览" : undefined }, skipped.length ? 409 : 200);
+            }
             const result = await summarizeSocialLinksForPersona(
               resolved.config,
               bucket,
@@ -761,7 +774,7 @@ async function handleRequest(
                 memberPersonaIds: body.memberPersonaIds,
                 maxSpeakersPerTurn:
                   typeof body.maxSpeakersPerTurn === "number" ? body.maxSpeakersPerTurn : undefined,
-                syncToDm: typeof body.syncToDm === "boolean" ? body.syncToDm : true,
+                privacy: body.privacy, syncToDm: body.syncToDm === true,
                 pinned: body.pinned === true
               });
               return json({ ok: true, group }, 201);
@@ -816,6 +829,9 @@ async function handleRequest(
             onAutoSaveMemory: async (speakerPid, proposal) => {
               const speaker = members.find((m) => m.personaId === speakerPid);
               const globalEnabled = (await loadRuntimeConfig(env, { forceRefresh: true })).config.features.allowAutoMemoryCard;
+              const latest = await loadGroupSession(bucket, prefix, group.id);
+              if (!latest || latest.historyEpoch !== group.historyEpoch || latest.privacy.allowPrivateAutoMemory !== true ||
+                  !latest.memberPersonaIds.includes(speakerPid)) return null;
               if (!speaker || !resolveAutoMemoryPermission(speaker.vault.persona, globalEnabled, groupChatBody.autoMemoryEnabled).effectiveEnabled) return null;
               const extraTags = Array.from(new Set(["群聊", group.name.slice(0, 18), ...(proposal.tags || [])])).slice(
                 0,
@@ -835,11 +851,13 @@ async function handleRequest(
               return res.memory;
             },
             onCompleted: async (turn) => {
-              const saved = await appendGroupMessages(bucket, prefix, group.id, turn.newMessages);
-              const summarizedSoFar = saved.summarizedCount || 0;
-              const unsummarized = saved.messages.length - summarizedSoFar;
-              if (unsummarized > 20) {
-                const chunk = saved.messages.slice(summarizedSoFar, summarizedSoFar + 10);
+              const saved = await appendGroupMessages(bucket, prefix, group.id, turn.newMessages, group.historyEpoch);
+              if (saved.historyEpoch !== group.historyEpoch) return;
+              const hasMissingLink = members.some(m => members.some(other =>
+                other.personaId !== m.personaId && !m.socialGraph.links.some(l => l.targetPersonaId === other.personaId)
+              ));
+              const { summary: chunk, social: pending } = planGroupAnalysis(saved, hasMissingLink);
+              if (chunk.length) {
                 const task = (async () => {
                   const summary = await generateGroupRollingSummary(resolved.config, saved, chunk);
                   if (summary) {
@@ -847,7 +865,7 @@ async function handleRequest(
                     await applyGroupRollingSummary(bucket, prefix, {
                       groupId: saved.id,
                       rollingSummary: summary,
-                      summarizedCount: summarizedSoFar + chunk.length,
+                      summarizedThroughSeq: lastChunk.seq, historyEpoch: saved.historyEpoch,
                       summarizedUpToMessageId: lastChunk?.id
                     });
                   }
@@ -857,27 +875,14 @@ async function handleRequest(
               }
 
               // Automatically summarize & evolve participating members' directed social graphs
-              const lastAnalyzed = saved.lastSocialAnalyzedCount || 0;
-              const deltaMsgs = saved.messages.length - lastAnalyzed;
-              const hasMissingLink = members.some((m) =>
-                members.some(
-                  (other) =>
-                    other.personaId !== m.personaId &&
-                    !(m.socialGraph.links || []).some((l) => l.targetPersonaId === other.personaId)
-                )
-              );
-              if (
-                members.length >= 2 &&
-                saved.messages.length >= 2 &&
-                (deltaMsgs >= 4 || (hasMissingLink && deltaMsgs >= 2))
-              ) {
+              if (members.length >= 2 && pending.length >= 2) {
                 const socialTask = (async () => {
                   try {
                     const evo = await evolveGroupSocialGraphs(
                       resolved.config,
                       bucket,
                       prefix,
-                      saved,
+                      { ...saved, messages: pending },
                       members.map((m) => ({
                         personaId: m.personaId,
                         displayName: m.vault.persona.displayName || m.vault.persona.name,
@@ -885,8 +890,8 @@ async function handleRequest(
                       })),
                       { deviceId }
                     );
-                    if (evo.updatedPersonas.length > 0) {
-                      await markGroupSocialAnalyzed(bucket, prefix, saved.id, saved.messages.length);
+                    if (evo.analyzed) {
+                      await markGroupSocialAnalyzed(bucket, prefix, saved.id, pending[pending.length - 1].seq, saved.historyEpoch);
                     }
                   } catch (err) {
                     console.error("group social graph auto-evolution failed", err);
@@ -938,7 +943,9 @@ async function handleRequest(
                 memberPersonaIds: body.memberPersonaIds,
                 maxSpeakersPerTurn:
                   typeof body.maxSpeakersPerTurn === "number" ? body.maxSpeakersPerTurn : undefined,
-                syncToDm: typeof body.syncToDm === "boolean" ? body.syncToDm : undefined,
+                privacy: body.privacy, syncToDm: typeof body.syncToDm === "boolean" ? body.syncToDm : undefined,
+                historyEpoch: typeof body.historyEpoch === "number" ? body.historyEpoch : undefined,
+                baseMessageSeq: typeof body.baseMessageSeq === "number" ? body.baseMessageSeq : undefined,
                 pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
                 messages: body.messages,
                 clearMessages: body.clearMessages === true

@@ -8250,8 +8250,11 @@ html[data-theme="light"] .bubble-act-tile.is-danger {
   background: var(--surface-2);
 }
 
+#sgPreview[hidden] { display: none; }
+
 .sg-link-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -8284,6 +8287,8 @@ html[data-theme="light"] .bubble-act-tile.is-danger {
 
 .sg-link-actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   flex: 0 0 auto;

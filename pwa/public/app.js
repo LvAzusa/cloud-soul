@@ -8795,7 +8795,7 @@ function renderSocialHub() {
                 ${g.pinned ? `<span class="hub-badge is-group">${svgIcon("pin")}</span>` : ""}
                 <strong class="hub-row-title">${escapeHtml(g.name)}</strong>
                 <span class="hub-badge is-group">${svgIcon("users")}<span>${(g.memberPersonaIds || []).length}人</span></span>
-                ${g.syncToDm !== false ? `<span class="hub-badge is-sync">群→私同步</span>` : ""}
+                ${g.privacy?.allowDmDigest === true ? `<span class="hub-badge is-sync">群→私同步</span>` : ""}
               </div>
               <span class="hub-row-time mono">${escapeHtml(formatHubTime(g.updatedAt))}</span>
             </div>
@@ -8953,7 +8953,7 @@ function renderGroupFeed() {
   const summaryHtml = g.rollingSummary
     ? `<details class="rolling-summary-card">
         <summary>
-          <span class="rolling-summary-title">${svgIcon("sparkles")}<span>群聊前情摘要${g.summarizedCount ? ` · 前 ${g.summarizedCount} 条` : ""}</span></span>
+          <span class="rolling-summary-title">${svgIcon("sparkles")}<span>群聊前情摘要${g.summarizedThroughSeq ? ` · 至序号 ${g.summarizedThroughSeq}${g.gaps?.summary?.length ? "（部分历史缺失）" : ""}` : ""}</span></span>
           ${svgIcon("chevron-down", "fold-chevron")}
         </summary>
         <div class="rolling-summary-body">${escapeHtml(g.rollingSummary)}</div>
@@ -9032,6 +9032,7 @@ async function sendGroupChatMessage(opts = {}) {
         ...(attachments.length > 0 ? { images: attachments } : {}),
         ...(stickers.length > 0 ? { stickers } : {}),
         ...(quote ? { quote } : {}),
+        ...(optimisticUserMsg ? { messageId: optimisticUserMsg.id } : {}),
         ...(continueOnly ? { continueOnly: true } : {}),
         ...(targetSpeakerId ? { targetSpeakerId } : {}),
         ...(state.endpointChoice ? { endpointId: state.endpointChoice } : {}),
@@ -9143,6 +9144,12 @@ async function sendGroupChatMessage(opts = {}) {
   } finally {
     flushStreamingMessageDom();
     state.groupStreaming = null;
+    if (state.activeGroup === group) {
+      try {
+        const latest = await api(`/api/groups/${encodeURIComponent(group.id)}`);
+        if (latest.ok && state.activeGroup === group) state.activeGroup = (await latest.json()).group;
+      } catch { /* Keep the in-memory conversation on a transient read failure. */ }
+    }
     setSendState(false);
     renderGroupUtilityBar();
     renderGroupFeed();
@@ -9373,7 +9380,7 @@ async function deleteSingleMessage(msgId) {
       const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ messages: nextMsgs })
+        body: JSON.stringify({ messages: nextMsgs, baseMessageSeq: group.messageSeq, historyEpoch: group.historyEpoch })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.group) {
@@ -9425,7 +9432,7 @@ async function regenerateGroupAssistantMessage(msg) {
     const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ messages: trimmed })
+      body: JSON.stringify({ messages: trimmed, baseMessageSeq: group.messageSeq, historyEpoch: group.historyEpoch })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.group) {
@@ -9453,7 +9460,7 @@ async function editAndResendGroupUserMessage(msg) {
     const res = await api(`/api/groups/${encodeURIComponent(group.id)}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ messages: trimmed })
+      body: JSON.stringify({ messages: trimmed, baseMessageSeq: group.messageSeq, historyEpoch: group.historyEpoch })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.group) {
@@ -9580,7 +9587,9 @@ function openGroupModal(existingGroup = null) {
   document.getElementById("grpName").value = isEdit ? existingGroup.name || "" : "";
   document.getElementById("grpScenePrompt").value = isEdit ? existingGroup.scenePrompt || "" : "";
   document.getElementById("grpMaxSpeakers").value = String(isEdit ? existingGroup.maxSpeakersPerTurn || 2 : 2);
-  document.getElementById("grpSyncToDm").checked = isEdit ? existingGroup.syncToDm !== false : true;
+  document.querySelectorAll("[data-group-privacy]").forEach(input => {
+    input.checked = isEdit && existingGroup.privacy?.[input.dataset.groupPrivacy] === true;
+  });
   document.getElementById("grpPinned").checked = isEdit ? Boolean(existingGroup.pinned) : false;
   document.getElementById("grpEditDangerActions").hidden = !isEdit;
   document.getElementById("groupError").hidden = true;
@@ -9614,6 +9623,15 @@ function closeGroupModal() {
 // Per-Persona Directed Relationship Graph Modal (Auto-Summarized + User Bond)
 // ---------------------------------------------------------------------------
 
+function socialLockLabel(link) {
+  const icon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0${link.locked ? "v3" : ""}M12 14v3"/></svg>`;
+  return icon + (link.locked ? " 已锁定" : " 已解锁");
+}
+
+function socialSource(link) {
+  return link.source === "group-ai" ? "群聊 AI" : link.source === "import" ? "导入" : "人工";
+}
+
 async function openSocialGraphModal(personaId) {
   const targetPid = personaId || state.activePersonaId || state.personas[0]?.id || "";
   if (!targetPid) {
@@ -9633,12 +9651,16 @@ function closeSocialGraphModal() {
 
 async function loadSocialGraphForModal(personaId) {
   state.socialGraphUi.personaId = personaId;
+  state.socialGraphUi.proposals = [];
+  state.socialGraphUi.conflict = "";
   state.socialGraphUi.loading = true;
   renderSocialGraphModal();
   try {
     const res = await api(`/api/social-links?personaId=${encodeURIComponent(personaId)}`);
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.socialGraph) {
+      if (state.socialGraphUi.personaId !== personaId) return;
+      state.socialGraphUi.deletedRevisions = data.deletedRevisions || {};
       state.socialGraphUi.links = Array.isArray(data.socialGraph.links) ? data.socialGraph.links : [];
       state.socialGraphUi.relationship = data.relationship || null;
     } else {
@@ -9672,17 +9694,9 @@ async function autoSummarizeSocialGraphForModal() {
       showToast(data.error || "自动总结关系失败");
       return;
     }
-    state.socialGraphUi.links = Array.isArray(data.socialGraph?.links) ? data.socialGraph.links : [];
-    if (data.relationship !== undefined) state.socialGraphUi.relationship = data.relationship;
-    if (state.vault && pid === state.activePersonaId && data.socialGraph) {
-      state.vault.socialGraph = data.socialGraph;
-    }
-    loadSocialHub({ silent: true }).catch(() => undefined);
-    if (data.analyzedGroups === 0) {
-      showToast("她还没有参与过有聊天记录的群聊，先拉群聊几句再总结吧~");
-    } else {
-      showToast(`已从 ${data.analyzedGroups} 个群聊自动总结 ${data.updatedCount || state.socialGraphUi.links.length} 条关系`);
-    }
+    if (pid !== state.socialGraphUi.personaId) return;
+    state.socialGraphUi.proposals = data.proposals || [];
+    if (!state.socialGraphUi.proposals.length) showToast("没有可应用的建议，关系未更改");
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) showToast(`总结失败：${err.message || err}`);
   } finally {
@@ -9724,7 +9738,7 @@ function renderSocialGraphModal() {
   if (autoLabel) autoLabel.textContent = state.socialGraphUi.summarizing ? "总结中…" : "AI 从群聊总结";
 
   if (hintEl) {
-    hintEl.textContent = `「${currentName}」的关系网会在群聊互动中自动总结演化（单人设严格隔离）。`;
+    hintEl.textContent = state.socialGraphUi.conflict || `「${currentName}」的人工编辑默认锁定。仅已授权的群可自动更新未锁定关系。`;
   }
   if (tabsEl) {
     tabsEl.innerHTML = allPersonas
@@ -9773,9 +9787,18 @@ function renderSocialGraphModal() {
     listEl.innerHTML = `<p class="form-hint">正在读取 ${escapeHtml(currentName)} 的关系网…</p>`;
     return;
   }
+  const preview = document.getElementById("sgPreview");
+  const proposals = state.socialGraphUi.proposals || [];
+  if (preview) {
+    preview.hidden = !proposals.length;
+    preview.innerHTML = proposals.length ? `<strong>建议变更 · 勾选后应用</strong>${proposals.map((p, i) =>
+      `<label class="sg-link-card"><input type="checkbox" value="${i}"> ${escapeHtml(personaDisplayName(p.targetPersonaId))} · ${escapeHtml(p.relationLabel)} · 熟悉 ${Number(p.familiarity)}/100
+        <br>${escapeHtml(p.callsign || "")} ${escapeHtml(p.attitude || "")}</label>`).join("")}
+      <button type="button" class="btn-primary" data-apply>确认应用</button><button type="button" class="btn-ghost" data-cancel>取消</button>` : "";
+  }
   const links = state.socialGraphUi.links || [];
   if (links.length === 0) {
-    listEl.innerHTML = `<p class="form-hint">「${escapeHtml(currentName)}」暂时还没有群聊总结出的人设关系。在群里多聊两句会自动生成，也可以点上方「AI 从群聊总结」立即提炼。</p>`;
+    listEl.innerHTML = `<p class="form-hint">「${escapeHtml(currentName)}」暂时还没有群聊总结出的人设关系。可手动添加，或点「AI 从群聊总结」预览建议。</p>`;
     return;
   }
   listEl.innerHTML = links
@@ -9790,6 +9813,8 @@ function renderSocialGraphModal() {
             ${l.callsign ? `<span class="sg-link-callsign">称呼「${escapeHtml(l.callsign)}」</span>` : ""}
           </div>
           <div class="sg-link-actions">
+            <span class="hub-badge">${socialSource(l)}</span>
+            <button type="button" class="btn-ghost btn-xs" data-sg-lock="${escapeHtml(l.targetPersonaId)}" title="${l.locked ? "解锁" : "锁定"}">${socialLockLabel(l)}</button>
             <button type="button" class="btn-ghost btn-xs" data-sg-edit="${escapeHtml(l.targetPersonaId)}">微调</button>
             <button type="button" class="btn-ghost btn-xs danger-text" data-sg-del="${escapeHtml(l.targetPersonaId)}">移除</button>
           </div>
@@ -9800,20 +9825,29 @@ function renderSocialGraphModal() {
     .join("");
 }
 
-async function saveSocialGraphLinks(nextLinks) {
+async function saveSocialGraphLinks(op, targetPersonaId, link, proposals) {
   const pid = state.socialGraphUi.personaId;
   if (!pid || state.socialGraphUi.saving) return;
   state.socialGraphUi.saving = true;
   const btn = document.getElementById("btnSgSaveLink");
   if (btn) btn.disabled = true;
   try {
-    const res = await api("/api/social-links", {
-      method: "PUT",
+    const current = state.socialGraphUi.links.find(l => l.targetPersonaId === targetPersonaId);
+    const baseRevision = current?.revision ?? state.socialGraphUi.deletedRevisions?.[targetPersonaId] ?? 0;
+    const res = await api(proposals ? "/api/social-links/auto-summarize" : "/api/social-links", {
+      method: proposals ? "POST" : "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ personaId: pid, links: nextLinks })
+      body: JSON.stringify(proposals ? { personaId: pid, action: "apply", proposals } :
+        { personaId: pid, mutation: { op, targetPersonaId, link, mutationId: uid("social"), baseRevision } })
     });
     const data = await res.json().catch(() => ({}));
+    if (pid !== state.socialGraphUi.personaId) return;
     if (!res.ok || !data.socialGraph) {
+      if (res.status === 409) {
+        await loadSocialGraphForModal(pid);
+        state.socialGraphUi.conflict = data.error || "关系版本冲突，已刷新";
+        renderSocialGraphModal();
+      }
       const errEl = document.getElementById("sgError");
       if (errEl) {
         errEl.textContent = data.error || "保存关系网失败";
@@ -9821,6 +9855,9 @@ async function saveSocialGraphLinks(nextLinks) {
       }
       return;
     }
+    if (op === "delete") (state.socialGraphUi.deletedRevisions ||= {})[targetPersonaId] = baseRevision + 1;
+    state.socialGraphUi.conflict = "";
+    state.socialGraphUi.proposals = [];
     state.socialGraphUi.links = data.socialGraph.links || [];
     if (state.vault && pid === state.activePersonaId) {
       state.vault.socialGraph = data.socialGraph;
@@ -10135,7 +10172,8 @@ function setupSocialAndLongPressEvents() {
       scenePrompt: document.getElementById("grpScenePrompt").value.trim(),
       memberPersonaIds,
       maxSpeakersPerTurn: Number(document.getElementById("grpMaxSpeakers").value) || 2,
-      syncToDm: document.getElementById("grpSyncToDm").checked,
+      privacy: Object.fromEntries(Array.from(document.querySelectorAll("[data-group-privacy]"),
+        input => [input.dataset.groupPrivacy, input.checked])),
       pinned: document.getElementById("grpPinned").checked
     };
     const btn = document.getElementById("btnSaveGroup");
@@ -10243,7 +10281,23 @@ function setupSocialAndLongPressEvents() {
     if (out) out.textContent = e.target.value;
   });
   document.getElementById("btnSgResetForm")?.addEventListener("click", resetSocialGraphForm);
+  document.getElementById("sgPreview")?.addEventListener("click", e => {
+    if (e.target.closest("[data-cancel]")) {
+      state.socialGraphUi.proposals = [];
+      renderSocialGraphModal();
+    } else if (e.target.closest("[data-apply]")) {
+      const selected = Array.from(e.currentTarget.querySelectorAll("input:checked"), el => state.socialGraphUi.proposals[el.value]);
+      if (!selected.length) return showToast("请先勾选建议");
+      saveSocialGraphLinks("apply", "", null, selected);
+    }
+  });
   document.getElementById("sgLinksList")?.addEventListener("click", (e) => {
+    const toggle = e.target.closest("[data-sg-lock]");
+    if (toggle) {
+      const edge = state.socialGraphUi.links.find(l => l.targetPersonaId === toggle.dataset.sgLock);
+      if (edge) saveSocialGraphLinks(edge.locked ? "unlock" : "lock", edge.targetPersonaId);
+      return;
+    }
     const editBtn = e.target.closest("[data-sg-edit]");
     if (editBtn) {
       const link = (state.socialGraphUi.links || []).find(
@@ -10263,10 +10317,7 @@ function setupSocialAndLongPressEvents() {
     }
     const delBtn = e.target.closest("[data-sg-del]");
     if (delBtn) {
-      const next = (state.socialGraphUi.links || []).filter(
-        (l) => l.targetPersonaId !== delBtn.dataset.sgDel
-      );
-      saveSocialGraphLinks(next);
+      saveSocialGraphLinks("delete", delBtn.dataset.sgDel);
     }
   });
   document.getElementById("sgAddForm")?.addEventListener("submit", async (e) => {
@@ -10276,7 +10327,7 @@ function setupSocialAndLongPressEvents() {
     const targetPersonaId = document.getElementById("sgTargetPersona").value;
     const relationLabel = document.getElementById("sgRelationLabel").value.trim();
     const callsign = document.getElementById("sgCallsign").value.trim();
-    const familiarity = Number(document.getElementById("sgFamiliarity").value) || 50;
+    const familiarity = Number(document.getElementById("sgFamiliarity").value || 50);
     const attitude = document.getElementById("sgAttitude").value.trim();
     if (!targetPersonaId) {
       errEl.textContent = "请先创建至少 2 位人设后再添加关系";
@@ -10288,17 +10339,7 @@ function setupSocialAndLongPressEvents() {
       errEl.hidden = false;
       return;
     }
-    const filtered = (state.socialGraphUi.links || []).filter(
-      (l) => l.targetPersonaId !== targetPersonaId
-    );
-    filtered.push({
-      targetPersonaId,
-      relationLabel,
-      ...(callsign ? { callsign } : {}),
-      familiarity,
-      ...(attitude ? { attitude } : {})
-    });
-    await saveSocialGraphLinks(filtered);
+    await saveSocialGraphLinks("upsert", targetPersonaId, { relationLabel, callsign, familiarity, attitude });
   });
 
   // --- Group Memory Distill Modal -------------------------------------------

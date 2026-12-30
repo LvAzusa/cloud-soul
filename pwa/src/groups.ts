@@ -60,6 +60,23 @@ export interface PwaGroupMessage {
   autoMemories?: PwaGroupAutoMemoryRef[];
 }
 
+export interface GroupPrivacyPolicy {
+  allowDmDigest: boolean;
+  allowPrivateAutoMemory: boolean;
+  allowSocialEvolution: boolean;
+  allowProactiveReference: boolean;
+}
+
+function privacyPolicy(value: unknown, legacy?: unknown, base?: GroupPrivacyPolicy): GroupPrivacyPolicy {
+  const p = isRecord(value) ? value : {};
+  return {
+    allowDmDigest: (p.allowDmDigest ?? legacy ?? base?.allowDmDigest) === true,
+    allowPrivateAutoMemory: (p.allowPrivateAutoMemory ?? base?.allowPrivateAutoMemory) === true,
+    allowSocialEvolution: (p.allowSocialEvolution ?? base?.allowSocialEvolution) === true,
+    allowProactiveReference: (p.allowProactiveReference ?? base?.allowProactiveReference) === true
+  };
+}
+
 export interface PwaGroupSummary {
   id: string;
   name: string;
@@ -69,7 +86,8 @@ export interface PwaGroupSummary {
   avatarMimeType?: string;
   memberPersonaIds: string[];
   maxSpeakersPerTurn: number; // 1..3
-  syncToDm: boolean;
+  privacy: GroupPrivacyPolicy;
+  revision: number;
   pinned: boolean;
   messageCount: number;
   lastSpeakerId?: string;
@@ -85,12 +103,34 @@ export interface PwaGroupIndex {
   groups: PwaGroupSummary[];
 }
 
-export interface PwaGroupSession extends PwaGroupSummary {
+export interface GroupMessageV2 extends PwaGroupMessage { seq: number }
+type Gap = { from: number; through: number };
+export interface GroupSessionV2 extends PwaGroupSummary {
+  schemaVersion: 2;
+  historyEpoch: number;
+  messageSeq: number;
+  lastSocialAnalyzedSeq: number;
+  summarizedThroughSeq: number;
+  summaryNeedsRebuild?: boolean;
   rollingSummary?: string;
-  summarizedCount?: number;
   summarizedUpToMessageId?: string;
-  lastSocialAnalyzedCount?: number;
-  messages: PwaGroupMessage[];
+  messages: GroupMessageV2[];
+  retiredMessageIds?: string[];
+  gaps?: { summary?: Gap[]; social?: Gap[] };
+}
+export type PwaGroupSession = GroupSessionV2;
+
+function advanceWindow(s: GroupSessionV2) {
+  const boundary = s.messages[0]?.seq - 1;
+  if (!Number.isFinite(boundary)) return;
+  for (const [key, cursor] of [["summary", "summarizedThroughSeq"], ["social", "lastSocialAnalyzedSeq"]] as const) {
+    if (s[cursor] >= boundary) continue;
+    const gaps = ((s.gaps ??= {})[key] ??= []);
+    const last = gaps.at(-1);
+    if (last && last.through === s[cursor]) last.through = boundary;
+    else gaps.push({ from: s[cursor] + 1, through: boundary });
+    s[cursor] = boundary;
+  }
 }
 
 export interface RecentGroupDigest {
@@ -293,7 +333,7 @@ function summarizeGroupSession(session: PwaGroupSession): PwaGroupSummary {
     ...(session.avatarMimeType ? { avatarMimeType: session.avatarMimeType } : {}),
     memberPersonaIds: session.memberPersonaIds,
     maxSpeakersPerTurn: session.maxSpeakersPerTurn,
-    syncToDm: session.syncToDm,
+    privacy: session.privacy, revision: session.revision,
     pinned: session.pinned,
     messageCount: session.messages.length,
     ...(last?.speakerPersonaId ? { lastSpeakerId: last.speakerPersonaId } : {}),
@@ -331,7 +371,7 @@ function normalizeGroupSummary(raw: unknown): PwaGroupSummary | null {
     ...(avatarMimeType ? { avatarMimeType } : {}),
     memberPersonaIds: cleanMemberIds(raw.memberPersonaIds),
     maxSpeakersPerTurn: clampMaxSpeakers(raw.maxSpeakersPerTurn, 2),
-    syncToDm: raw.syncToDm !== false,
+    privacy: privacyPolicy(raw.privacy, raw.syncToDm), revision: Number(raw.revision) || 0,
     pinned: raw.pinned === true,
     messageCount: typeof raw.messageCount === "number" && Number.isFinite(raw.messageCount) ? Math.max(0, Math.floor(raw.messageCount)) : 0,
     ...(typeof raw.lastSpeakerId === "string" && raw.lastSpeakerId.trim() ? { lastSpeakerId: raw.lastSpeakerId.trim() } : {}),
@@ -364,42 +404,41 @@ function normalizeGroupIndex(raw: unknown): PwaGroupIndex {
 function normalizeGroupSession(raw: unknown, fallbackId: string): PwaGroupSession | null {
   if (!isRecord(raw)) return null;
   const summary = normalizeGroupSummary({ ...raw, id: typeof raw.id === "string" ? raw.id : fallbackId });
-  if (!summary) return null;
-  const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
-  const messages: PwaGroupMessage[] = [];
+  if (!summary || summary.id !== fallbackId || !Array.isArray(raw.messages)) return null;
+  const rawMessages = raw.messages;
+  const messages: GroupMessageV2[] = [];
+  const legacy = raw.schemaVersion !== 2;
   for (let i = 0; i < rawMessages.length; i += 1) {
     const msg = sanitizeGroupMessage(rawMessages[i], i);
-    if (msg) messages.push(msg);
+    if (!msg) return null;
+    const seq = legacy ? i + 1 : rawMessages[i].seq;
+    if (!Number.isSafeInteger(seq) || seq <= (messages.at(-1)?.seq ?? 0)) return null;
+    messages.push({ ...msg, seq });
   }
   const bounded = messages.slice(-MAX_GROUP_MESSAGES);
   const rollingSummary =
     typeof raw.rollingSummary === "string" && raw.rollingSummary.trim()
       ? raw.rollingSummary.trim().slice(0, 2400)
       : undefined;
-  const summarizedCount =
-    typeof raw.summarizedCount === "number" && Number.isFinite(raw.summarizedCount) && raw.summarizedCount >= 0
-      ? Math.floor(raw.summarizedCount)
-      : undefined;
-  const summarizedUpToMessageId =
-    typeof raw.summarizedUpToMessageId === "string" && raw.summarizedUpToMessageId.trim()
-      ? raw.summarizedUpToMessageId.trim().slice(0, 120)
-      : undefined;
-  const lastSocialAnalyzedCount =
-    typeof raw.lastSocialAnalyzedCount === "number" &&
-    Number.isFinite(raw.lastSocialAnalyzedCount) &&
-    raw.lastSocialAnalyzedCount >= 0
-      ? Math.floor(raw.lastSocialAnalyzedCount)
-      : undefined;
-
-  return {
-    ...summary,
+  const boundary = messages.find(m => m.id === raw.summarizedUpToMessageId)?.seq;
+  const rebuild = legacy ? Boolean((rollingSummary || raw.summarizedCount || raw.summarizedUpToMessageId) && !boundary) : raw.summaryNeedsRebuild === true;
+  const session: GroupSessionV2 = {
+    ...summary, schemaVersion: 2,
+    revision: legacy ? summary.revision + 1 : summary.revision,
+    historyEpoch: Number(raw.historyEpoch) || 0,
+    messageSeq: legacy ? messages.length : Math.max(Number(raw.messageSeq) || 0, messages.at(-1)?.seq ?? 0),
+    summarizedThroughSeq: legacy ? boundary ?? 0 : Number(raw.summarizedThroughSeq) || 0,
+    lastSocialAnalyzedSeq: legacy ? Math.min(messages.length, Number(raw.lastSocialAnalyzedCount) || 0) : Number(raw.lastSocialAnalyzedSeq) || 0,
+    retiredMessageIds: Array.isArray(raw.retiredMessageIds) ? raw.retiredMessageIds : messages.slice(0, -MAX_GROUP_MESSAGES).map(m => m.id),
+    gaps: isRecord(raw.gaps) ? raw.gaps : {},
     messageCount: bounded.length,
-    ...(rollingSummary ? { rollingSummary } : {}),
-    ...(summarizedCount !== undefined ? { summarizedCount } : {}),
-    ...(summarizedUpToMessageId ? { summarizedUpToMessageId } : {}),
-    ...(lastSocialAnalyzedCount !== undefined ? { lastSocialAnalyzedCount } : {}),
+    summaryNeedsRebuild: rebuild,
+    rollingSummary: rebuild ? undefined : rollingSummary,
+    summarizedUpToMessageId: !rebuild && typeof raw.summarizedUpToMessageId === "string" ? raw.summarizedUpToMessageId : undefined,
     messages: bounded
   };
+  advanceWindow(session);
+  return session;
 }
 
 export async function listGroups(
@@ -424,7 +463,18 @@ export async function loadGroupSession(
   const obj = await bucket.get(groupSessionKey(rawPrefix, groupId));
   if (!obj) return null;
   try {
-    return normalizeGroupSession(await obj.json(), groupId);
+    const raw = await obj.json<Record<string, unknown>>();
+    const session = normalizeGroupSession(raw, groupId);
+    if (session && raw.schemaVersion !== 2 && obj.etag && Array.isArray(raw.messages)) {
+      const written = await bucket.put(groupSessionKey(rawPrefix, groupId), JSON.stringify(session), {
+        onlyIf: { etagMatches: obj.etag }, httpMetadata: { contentType: "application/json" }
+      }).catch(() => null);
+      if (!written) {
+        const latest = await bucket.get(groupSessionKey(rawPrefix, groupId));
+        return latest ? normalizeGroupSession(await latest.json(), groupId) : null;
+      }
+    }
+    return session;
   } catch {
     return null;
   }
@@ -439,7 +489,8 @@ async function upsertGroupIndexEntry(
   return casWriteObject(
     bucket,
     key,
-    (currentText) => {
+    async (currentText) => {
+      if (!await bucket.head(groupSessionKey(rawPrefix, entry.id))) return { kind: "noop", result: normalizeGroupIndex(currentText && JSON.parse(currentText)) };
       let idx: PwaGroupIndex = { schemaVersion: 1, updatedAt: Date.now(), groups: [] };
       if (currentText) {
         try {
@@ -448,6 +499,7 @@ async function upsertGroupIndexEntry(
           idx = { schemaVersion: 1, updatedAt: Date.now(), groups: [] };
         }
       }
+      if (idx.groups.some(g => g.id === entry.id && g.revision >= entry.revision)) return { kind: "noop", result: idx };
       const nextList = idx.groups.filter((g) => g.id !== entry.id);
       nextList.push(entry);
       nextList.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
@@ -461,7 +513,7 @@ async function upsertGroupIndexEntry(
         result: next
       };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
 }
 
@@ -475,6 +527,7 @@ export async function createGroup(
     memberPersonaIds: unknown;
     maxSpeakersPerTurn?: number;
     syncToDm?: boolean;
+    privacy?: unknown;
     pinned?: boolean;
   }
 ): Promise<PwaGroupSession> {
@@ -511,7 +564,9 @@ export async function createGroup(
     scenePrompt: typeof input.scenePrompt === "string" ? input.scenePrompt.trim().slice(0, 600) : "",
     memberPersonaIds: verifiedMembers,
     maxSpeakersPerTurn: clampMaxSpeakers(input.maxSpeakersPerTurn, 2),
-    syncToDm: input.syncToDm !== false,
+    privacy: privacyPolicy(input.privacy, input.syncToDm),
+    schemaVersion: 2, revision: 1, historyEpoch: 0, messageSeq: 0,
+    lastSocialAnalyzedSeq: 0, summarizedThroughSeq: 0,
     pinned: input.pinned === true,
     messageCount: 0,
     lastPreview: "",
@@ -522,9 +577,10 @@ export async function createGroup(
   const summary = summarizeGroupSession(session);
   session.lastPreview = summary.lastPreview;
 
-  await bucket.put(groupSessionKey(rawPrefix, id), JSON.stringify(session, null, 2) + "\n", {
+  if (!await bucket.put(groupSessionKey(rawPrefix, id), JSON.stringify(session, null, 2) + "\n", {
+    onlyIf: { etagDoesNotMatch: "*" },
     httpMetadata: { contentType: "application/json; charset=utf-8" }
-  });
+  })) throw new VaultError("群 ID 冲突", 409);
   await upsertGroupIndexEntry(bucket, rawPrefix, summary);
   return session;
 }
@@ -540,89 +596,109 @@ export async function updateGroup(
     memberPersonaIds?: unknown;
     maxSpeakersPerTurn?: number;
     syncToDm?: boolean;
+    privacy?: unknown;
     pinned?: boolean;
     messages?: unknown;
     clearMessages?: boolean;
+    baseMessageSeq?: number;
+    historyEpoch?: number;
   }
 ): Promise<PwaGroupSession> {
   if (!isValidId(groupId)) throw new VaultError("无效的群聊 ID", 400);
-  const existing = await loadGroupSession(bucket, rawPrefix, groupId);
-  if (!existing) throw new VaultError("云端未找到该群聊", 404);
-
-  let nextMembers = existing.memberPersonaIds;
-  if (patch.memberPersonaIds !== undefined) {
-    const cleaned = cleanMemberIds(patch.memberPersonaIds);
-    if (cleaned.length < 2) {
-      throw new VaultError("群聊至少需要保留 2 位成员", 400);
+  const allPersonas = patch.memberPersonaIds !== undefined ? await listPersonas(bucket, rawPrefix) : [];
+  const saved = await casWriteObject<GroupSessionV2>(bucket, groupSessionKey(rawPrefix, groupId), (text) => {
+    if (!text) throw new VaultError("云端未找到该群聊", 404);
+    const existing = normalizeGroupSession(JSON.parse(text), groupId);
+    if (!existing) throw new VaultError("群聊数据已损坏", 500);
+    let nextMembers = existing.memberPersonaIds;
+    if (patch.memberPersonaIds !== undefined) {
+      const cleaned = cleanMemberIds(patch.memberPersonaIds);
+      if (cleaned.length < 2) {
+        throw new VaultError("群聊至少需要保留 2 位成员", 400);
+      }
+      const validSet = new Set(allPersonas.map((p) => p.id));
+      nextMembers = cleaned.filter((id) => validSet.has(id));
+      if (nextMembers.length < 2) {
+        throw new VaultError("群聊至少需要保留 2 位有效成员", 400);
+      }
     }
-    const allPersonas = await listPersonas(bucket, rawPrefix);
-    const validSet = new Set(allPersonas.map((p) => p.id));
-    nextMembers = cleaned.filter((id) => validSet.has(id));
-    if (nextMembers.length < 2) {
-      throw new VaultError("群聊至少需要保留 2 位有效成员", 400);
+
+    let nextMessages = existing.messages;
+    const resetSummary = patch.clearMessages === true || Array.isArray(patch.messages);
+    let messageSeq = existing.messageSeq;
+    const retired = new Set(existing.retiredMessageIds);
+    if (resetSummary) {
+      if ((patch.baseMessageSeq !== undefined && patch.baseMessageSeq !== messageSeq) ||
+          (patch.historyEpoch !== undefined && patch.historyEpoch !== existing.historyEpoch)) {
+        return { kind: "conflict", reason: "群聊记录已变化，请刷新" };
+      }
+      const old = new Map(existing.messages.map(m => [m.id, m]));
+      nextMessages = [];
+      const items = !patch.clearMessages && Array.isArray(patch.messages) ? patch.messages : [];
+      const seen = new Set<string>();
+      for (const [i, item] of items.entries()) {
+        const m = sanitizeGroupMessage(item, i);
+        if (!m || seen.has(m.id) || retired.has(m.id)) throw new VaultError("无效或重复的消息", 400);
+        seen.add(m.id);
+        const prev = old.get(m.id);
+        const seq = prev && prev.seq > (nextMessages.at(-1)?.seq ?? 0) ? prev.seq : ++messageSeq;
+        nextMessages.push({ ...m, seq });
+      }
+      for (const id of old.keys()) if (!seen.has(id)) retired.add(id);
+      for (const m of nextMessages.slice(0, -MAX_GROUP_MESSAGES)) retired.add(m.id);
+      nextMessages = nextMessages.slice(-MAX_GROUP_MESSAGES);
     }
-  }
 
-  let nextMessages = existing.messages;
-  let resetSummary = false;
-  if (patch.clearMessages === true) {
-    nextMessages = [];
-    resetSummary = true;
-  } else if (Array.isArray(patch.messages)) {
-    const parsed: PwaGroupMessage[] = [];
-    for (let i = 0; i < patch.messages.length; i += 1) {
-      const m = sanitizeGroupMessage(patch.messages[i], i);
-      if (m) parsed.push(m);
-    }
-    nextMessages = parsed.slice(-MAX_GROUP_MESSAGES);
-  }
+    const now = Date.now();
+    const updated: PwaGroupSession = {
+      ...existing,
+      name:
+        typeof patch.name === "string" && patch.name.trim()
+          ? patch.name.trim().slice(0, 60)
+          : existing.name,
+      description:
+        typeof patch.description === "string"
+          ? patch.description.trim().slice(0, 240)
+          : existing.description,
+      scenePrompt:
+        typeof patch.scenePrompt === "string"
+          ? patch.scenePrompt.trim().slice(0, 600)
+          : existing.scenePrompt,
+      memberPersonaIds: nextMembers,
+      maxSpeakersPerTurn:
+        patch.maxSpeakersPerTurn !== undefined
+          ? clampMaxSpeakers(patch.maxSpeakersPerTurn, existing.maxSpeakersPerTurn)
+          : existing.maxSpeakersPerTurn,
+      privacy: privacyPolicy(patch.privacy, patch.syncToDm, existing.privacy),
+      revision: existing.revision + 1, messageSeq, retiredMessageIds: [...retired],
+      pinned: typeof patch.pinned === "boolean" ? patch.pinned : existing.pinned,
+      messages: nextMessages,
+      messageCount: nextMessages.length,
+      updatedAt: now,
+      ...(resetSummary
+        ? { rollingSummary: undefined, summarizedUpToMessageId: undefined,
+            summaryNeedsRebuild: nextMessages.length > 0, historyEpoch: existing.historyEpoch + 1,
+            summarizedThroughSeq: nextMessages.length ? nextMessages[0].seq - 1 : messageSeq,
+            lastSocialAnalyzedSeq: messageSeq }
+        : {})
+    };
+    const summary = summarizeGroupSession(updated);
+    updated.lastPreview = summary.lastPreview;
+    updated.lastSpeakerId = summary.lastSpeakerId;
+    updated.lastSpeakerName = summary.lastSpeakerName;
 
-  const now = Date.now();
-  const updated: PwaGroupSession = {
-    ...existing,
-    name:
-      typeof patch.name === "string" && patch.name.trim()
-        ? patch.name.trim().slice(0, 60)
-        : existing.name,
-    description:
-      typeof patch.description === "string"
-        ? patch.description.trim().slice(0, 240)
-        : existing.description,
-    scenePrompt:
-      typeof patch.scenePrompt === "string"
-        ? patch.scenePrompt.trim().slice(0, 600)
-        : existing.scenePrompt,
-    memberPersonaIds: nextMembers,
-    maxSpeakersPerTurn:
-      patch.maxSpeakersPerTurn !== undefined
-        ? clampMaxSpeakers(patch.maxSpeakersPerTurn, existing.maxSpeakersPerTurn)
-        : existing.maxSpeakersPerTurn,
-    syncToDm: typeof patch.syncToDm === "boolean" ? patch.syncToDm : existing.syncToDm,
-    pinned: typeof patch.pinned === "boolean" ? patch.pinned : existing.pinned,
-    messages: nextMessages,
-    messageCount: nextMessages.length,
-    updatedAt: now,
-    ...(resetSummary
-      ? { rollingSummary: undefined, summarizedCount: undefined, summarizedUpToMessageId: undefined }
-      : {})
-  };
-  const summary = summarizeGroupSession(updated);
-  updated.lastPreview = summary.lastPreview;
-  updated.lastSpeakerId = summary.lastSpeakerId;
-  updated.lastSpeakerName = summary.lastSpeakerName;
-
-  await bucket.put(groupSessionKey(rawPrefix, groupId), JSON.stringify(updated, null, 2) + "\n", {
-    httpMetadata: { contentType: "application/json; charset=utf-8" }
-  });
-  await upsertGroupIndexEntry(bucket, rawPrefix, summary);
-  return updated;
+    return { body: JSON.stringify(updated), result: updated };
+  }, { contentType: "application/json", maxRetries: 24 });
+  await upsertGroupIndexEntry(bucket, rawPrefix, summarizeGroupSession(saved));
+  return saved;
 }
 
 export async function appendGroupMessages(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   groupId: string,
-  newMessages: PwaGroupMessage[]
+  newMessages: PwaGroupMessage[],
+  historyEpoch?: number
 ): Promise<PwaGroupSession> {
   if (!isValidId(groupId)) throw new VaultError("无效的群聊 ID", 400);
   const key = groupSessionKey(rawPrefix, groupId);
@@ -633,21 +709,29 @@ export async function appendGroupMessages(
       if (!currentText) throw new VaultError("云端未找到该群聊", 404);
       const current = normalizeGroupSession(JSON.parse(currentText), groupId);
       if (!current) throw new VaultError("群聊数据已损坏", 500);
-      const existingIds = new Set(current.messages.map((m) => m.id));
+      if (historyEpoch !== undefined && current.historyEpoch !== historyEpoch) return { kind: "noop", result: current };
+      if (historyEpoch !== undefined && newMessages.some(m => m.role === "user" &&
+          (current.messages.some(old => old.id === m.id) || current.retiredMessageIds?.includes(m.id)))) {
+        return { kind: "noop", result: current };
+      }
+      const existingIds = new Set([...(current.retiredMessageIds ?? []), ...current.messages.map(m => m.id)]);
       const merged = [...current.messages];
       for (const m of newMessages) {
         if (!existingIds.has(m.id)) {
           existingIds.add(m.id);
-          merged.push(m);
+          merged.push({ ...m, seq: ++current.messageSeq });
         }
       }
+      if (merged.length === current.messages.length) return { kind: "noop", result: current };
+      current.retiredMessageIds = [...(current.retiredMessageIds ?? []), ...merged.slice(0, -MAX_GROUP_MESSAGES).map(m => m.id)];
       const bounded = merged.slice(-MAX_GROUP_MESSAGES);
       const next: PwaGroupSession = {
-        ...current,
+        ...current, revision: current.revision + 1,
         messages: bounded,
         messageCount: bounded.length,
         updatedAt: Date.now()
       };
+      advanceWindow(next);
       const summary = summarizeGroupSession(next);
       next.lastPreview = summary.lastPreview;
       next.lastSpeakerId = summary.lastSpeakerId;
@@ -657,10 +741,19 @@ export async function appendGroupMessages(
         result: next
       };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
   await upsertGroupIndexEntry(bucket, rawPrefix, summarizeGroupSession(saved));
   return saved;
+}
+
+export function planGroupAnalysis(s: GroupSessionV2, hasMissingLink = false) {
+  const summary = s.messageSeq - s.summarizedThroughSeq > 20 || s.summaryNeedsRebuild
+    ? s.messages.filter(m => m.seq > s.summarizedThroughSeq).slice(0, 10) : [];
+  const social = s.privacy.allowSocialEvolution === true &&
+    s.messageSeq - s.lastSocialAnalyzedSeq >= (hasMissingLink ? 2 : 4)
+    ? s.messages.filter(m => m.seq > s.lastSocialAnalyzedSeq).slice(0, 16) : [];
+  return { summary, social };
 }
 
 export async function applyGroupRollingSummary(
@@ -669,7 +762,8 @@ export async function applyGroupRollingSummary(
   input: {
     groupId: string;
     rollingSummary: string;
-    summarizedCount: number;
+    summarizedThroughSeq: number;
+    historyEpoch: number;
     summarizedUpToMessageId?: string;
   }
 ): Promise<PwaGroupSession | null> {
@@ -679,16 +773,16 @@ export async function applyGroupRollingSummary(
     bucket,
     key,
     (currentText) => {
-      if (!currentText) return { body: "", result: null, skipWrite: true } as unknown as {
-        body: string;
-        result: PwaGroupSession | null;
-      };
+      if (!currentText) return { kind: "noop", result: null };
       const current = normalizeGroupSession(JSON.parse(currentText), input.groupId);
       if (!current) throw new VaultError("群聊数据无效", 500);
+      if (current.historyEpoch !== input.historyEpoch || input.summarizedThroughSeq <= current.summarizedThroughSeq ||
+          input.summarizedThroughSeq > current.messageSeq) return { kind: "noop", result: null };
       const next: PwaGroupSession = {
-        ...current,
+        ...current, revision: current.revision + 1,
+        summaryNeedsRebuild: false,
         rollingSummary: input.rollingSummary.trim().slice(0, 2400),
-        summarizedCount: Math.max(current.summarizedCount || 0, input.summarizedCount),
+        summarizedThroughSeq: input.summarizedThroughSeq,
         ...(input.summarizedUpToMessageId
           ? { summarizedUpToMessageId: input.summarizedUpToMessageId }
           : {})
@@ -698,7 +792,7 @@ export async function applyGroupRollingSummary(
         result: next
       };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
 }
 
@@ -735,7 +829,7 @@ export async function deleteGroup(
         result: next
       };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
   return { deleted: existed };
 }
@@ -766,14 +860,14 @@ export async function saveGroupAvatar(
       const current = normalizeGroupSession(JSON.parse(currentText), groupId);
       if (!current) throw new VaultError("群聊数据无效", 500);
       const next: PwaGroupSession = {
-        ...current,
+        ...current, revision: current.revision + 1,
         avatarSha256: sha256,
         avatarMimeType: mimeType,
         updatedAt: Date.now()
       };
       return { body: JSON.stringify(next, null, 2) + "\n", result: next };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
   await upsertGroupIndexEntry(bucket, rawPrefix, summarizeGroupSession(updated));
   return updated;
@@ -792,12 +886,12 @@ export async function clearGroupAvatar(
       if (!currentText) throw new VaultError("云端未找到该群聊", 404);
       const current = normalizeGroupSession(JSON.parse(currentText), groupId);
       if (!current) throw new VaultError("群聊数据无效", 500);
-      const next: PwaGroupSession = { ...current, updatedAt: Date.now() };
+      const next: PwaGroupSession = { ...current, revision: current.revision + 1, updatedAt: Date.now() };
       delete next.avatarSha256;
       delete next.avatarMimeType;
       return { body: JSON.stringify(next, null, 2) + "\n", result: next };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
   await upsertGroupIndexEntry(bucket, rawPrefix, summarizeGroupSession(updated));
   return updated;
@@ -816,35 +910,33 @@ export async function markGroupSocialAnalyzed(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   groupId: string,
-  messageCount: number
+  throughSeq: number,
+  historyEpoch: number
 ): Promise<void> {
   if (!isValidId(groupId)) return;
   await casWriteObject(
     bucket,
     groupSessionKey(rawPrefix, groupId),
     (currentText) => {
-      if (!currentText) {
-        return { body: "", result: undefined, skipWrite: true } as unknown as {
-          body: string;
-          result: undefined;
-        };
-      }
+      if (!currentText) return { kind: "noop", result: undefined };
       const current = normalizeGroupSession(JSON.parse(currentText), groupId);
       if (!current) throw new VaultError("群聊数据无效", 500);
+      if (current.historyEpoch !== historyEpoch || !current.privacy.allowSocialEvolution ||
+          throughSeq <= current.lastSocialAnalyzedSeq || throughSeq > current.messageSeq) return { kind: "noop", result: undefined };
       const next: PwaGroupSession = {
-        ...current,
-        lastSocialAnalyzedCount: Math.max(current.lastSocialAnalyzedCount || 0, messageCount)
+        ...current, revision: current.revision + 1,
+        lastSocialAnalyzedSeq: throughSeq
       };
       return { body: JSON.stringify(next, null, 2) + "\n", result: undefined };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 24 }
   );
 }
 
 /**
  * Unidirectional Group -> Private Memory Bridge:
  * When chatting privately with `personaId`, load concise recent digests from groups
- * where `personaId` is a member and `syncToDm !== false`.
+ * where `personaId` is a member and digest sharing is enabled.
  */
 export async function loadRecentGroupDigestsForPersona(
   bucket: R2Bucket,
@@ -859,7 +951,7 @@ export async function loadRecentGroupDigestsForPersona(
   const candidates = index.groups
     .filter(
       (g) =>
-        g.syncToDm !== false &&
+        g.privacy.allowDmDigest === true &&
         g.messageCount > 0 &&
         g.memberPersonaIds.includes(personaId) &&
         nowMs - g.updatedAt <= GROUP_DIGEST_WINDOW_MS
@@ -874,7 +966,7 @@ export async function loadRecentGroupDigestsForPersona(
 
   const digests: RecentGroupDigest[] = [];
   for (const s of sessions) {
-    if (!s || s.messages.length === 0) continue;
+    if (!s || s.privacy.allowDmDigest !== true || !s.memberPersonaIds.includes(personaId) || s.messages.length === 0) continue;
     const recentLines = s.messages
       .slice(-4)
       .map((m) => {

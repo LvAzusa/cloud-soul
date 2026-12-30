@@ -21,6 +21,7 @@ import type {
   PersonaRelationship,
   PersonaSocialGraph,
   PersonaSocialLink,
+  SocialMutation,
   SessionHandoff,
   SyncState,
   VaultEvent
@@ -1402,9 +1403,9 @@ export class VaultStore {
 
   // ---- Per-Persona Directed Social Relationship Graph ----
 
-  private normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGraph {
+  normalizeSocialGraph(personaId: string, raw: unknown): PersonaSocialGraph {
     const empty: PersonaSocialGraph = {
-      schemaVersion: 1,
+      schemaVersion: 2, revision: 0,
       personaId,
       links: [],
       updatedAt: "",
@@ -1412,7 +1413,7 @@ export class VaultStore {
     };
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
     const rec = raw as Record<string, unknown>;
-    const nowIso = new Date().toISOString();
+    const nowIso = typeof rec.updatedAt === "string" ? rec.updatedAt : "";
     const links: PersonaSocialLink[] = [];
     const seen = new Set<string>();
     if (Array.isArray(rec.links)) {
@@ -1447,13 +1448,18 @@ export class VaultStore {
           ...(callsign ? { callsign } : {}),
           attitude,
           familiarity,
+          locked: typeof obj.locked === "boolean" ? obj.locked : obj.source !== "group-ai",
+          source: obj.source === "manual" || obj.source === "group-ai" ? obj.source : "import",
+          revision: Number.isSafeInteger(obj.revision) ? Number(obj.revision) : 0,
+          updatedByDevice: typeof obj.updatedByDevice === "string" ? obj.updatedByDevice : "",
+          ...(obj.deleted === true ? { deleted: true } : {}),
+          ...(typeof obj.lastMutationId === "string" ? { lastMutationId: obj.lastMutationId } : {}),
           updatedAt
         });
-        if (links.length >= 40) break;
       }
     }
     return {
-      schemaVersion: 1,
+      schemaVersion: 2, revision: Number(rec.revision) || 0,
       personaId,
       links,
       updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
@@ -1466,30 +1472,56 @@ export class VaultStore {
     return fs.existsSync(personaSocialGraphPath(this.paths, personaId));
   }
 
-  getSocialGraph(personaId: string): PersonaSocialGraph {
-    if (!isValidPersonaId(personaId)) {
-      return { schemaVersion: 1, personaId: personaId || "default", links: [], updatedAt: "", updatedByDevice: "" };
+  getSocialGraph(personaId: string, includeDeleted = false): PersonaSocialGraph {
+    assertValidPersonaId(personaId);
+    if (!this.hasLocalSocialGraph(personaId)) return this.normalizeSocialGraph(personaId, null);
+    const raw = JSON.parse(fs.readFileSync(personaSocialGraphPath(this.paths, personaId), "utf8"));
+    const graph = this.normalizeSocialGraph(personaId, raw);
+    if (raw?.personaId !== personaId || !Array.isArray(raw.links) || raw.links.length !== graph.links.length) {
+      throw new Error("关系图损坏，已停止写入");
     }
-    const raw = readJsonIfExists<unknown>(personaSocialGraphPath(this.paths, personaId));
-    return this.normalizeSocialGraph(personaId, raw);
+    return includeDeleted ? graph : { ...graph, links: graph.links.filter(l => !l.deleted) };
   }
 
   saveSocialGraph(personaId: string, links: unknown): PersonaSocialGraph {
-    assertValidPersonaId(personaId);
-    const cfg = this.getConfig();
-    const current = this.getSocialGraph(personaId);
-    const prevMs = Date.parse(current.updatedAt || "");
-    const nowMs = Date.now();
-    const nowIso = new Date(
-      Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs
-    ).toISOString();
-    const normalized = this.normalizeSocialGraph(personaId, {
-      links,
-      updatedAt: nowIso,
-      updatedByDevice: cfg.deviceId
+    const normalized = this.normalizeSocialGraph(personaId, { links });
+    return this.mutateSocialGraph(personaId, normalized.links.map(link => ({
+      op: "upsert", targetPersonaId: link.targetPersonaId, link,
+      mutationId: crypto.randomUUID(), baseRevision: link.revision
+    })));
+  }
+
+  mutateSocialGraph(personaId: string, mutations: SocialMutation[]): PersonaSocialGraph {
+    const current = this.getSocialGraph(personaId, true);
+    const edges = new Map(current.links.map(l => [l.targetPersonaId, l]));
+    const updatedAt = new Date().toISOString();
+    const updatedByDevice = this.getConfig().deviceId;
+    let changed = false;
+    for (const m of mutations) {
+      if (!m || typeof m.targetPersonaId !== "string" || !isValidPersonaId(m.targetPersonaId) || m.targetPersonaId === personaId ||
+          typeof m.mutationId !== "string" || !m.mutationId.trim() || m.mutationId.length > 160 ||
+          !Number.isSafeInteger(m.baseRevision) || m.baseRevision < 0 || !["upsert","delete","lock","unlock"].includes(m.op)) {
+        throw new Error("关系变更参数无效");
+      }
+      const prev = edges.get(m.targetPersonaId);
+      if (prev?.lastMutationId === m.mutationId) continue;
+      const revision = prev?.revision ?? 0;
+      if ((revision !== m.baseRevision && !(prev?.source === "group-ai" && !prev.locked && revision > m.baseRevision)) ||
+          ((m.op === "lock" || m.op === "unlock") && (!prev || prev.deleted))) {
+        throw Object.assign(new Error("关系版本冲突，请刷新后核对"), { conflict: { current: prev, requested: m } });
+      }
+      const [edge] = this.normalizeSocialGraph(personaId, { links: [{
+        ...prev, ...(m.op === "upsert" ? m.link : {}), targetPersonaId: m.targetPersonaId,
+        locked: m.op !== "unlock", deleted: m.op === "delete", source: "manual",
+        revision: revision + 1, updatedAt, updatedByDevice, lastMutationId: m.mutationId
+      }] }).links;
+      edges.set(m.targetPersonaId, edge);
+      changed = true;
+    }
+    if (changed) this.writeRemoteSocialGraphRaw({
+      ...current, revision: current.revision + 1, links: [...edges.values()], updatedAt, updatedByDevice
     });
-    writeJsonAtomic(personaSocialGraphPath(this.paths, personaId), normalized);
-    return normalized;
+    return this.getSocialGraph(personaId);
   }
 
   writeRemoteSocialGraphRaw(graph: PersonaSocialGraph): void {

@@ -1968,17 +1968,71 @@ function renderHeroPersona() {
   });
 }
 
+function socialLockLabel(link) {
+  const icon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0${link.locked ? "v3" : ""}M12 14v3"/></svg>`;
+  return icon + (link.locked ? " 已锁定" : " 已解锁");
+}
+
+function socialSource(link) {
+  return link.source === "group-ai" ? "群聊 AI" : link.source === "import" ? "导入" : "人工";
+}
+
+function groupPrivacyFields(group) {
+  const labels = { allowDmDigest: "私聊引用群摘要", allowPrivateAutoMemory: "自动保存私人手记",
+    allowSocialEvolution: "自动演进成员关系", allowProactiveReference: "主动问候引用群聊" };
+  return Object.entries(labels).map(([key, label]) =>
+    `<label class="row"><input type="checkbox" data-policy="${key}" ${group?.privacy?.[key] === true ? "checked" : ""}>${label}</label>`).join("");
+}
+
+async function openGroupPrivacy() {
+  try {
+    const { groups } = await api("/api/group-privacy");
+    const mount = group => openModal({
+      title: "群聊与隐私",
+      bodyHtml: `<div class="stack"><label class="field">选择群聊<select id="groupSelect"><option value="">新建群聊</option>
+        ${groups.map(g => `<option value="${esc(g.id)}" ${group?.id === g.id ? "selected" : ""}>${esc(g.name)}</option>`).join("")}</select></label>
+        ${group ? "" : `<label class="field">群名<input id="groupName" maxlength="60"></label><strong>选择 2 至 8 位成员</strong>
+          ${state.personas.map(p => `<label class="row"><input type="checkbox" data-member="${esc(p.id)}">${esc(p.displayName || p.name)}</label>`).join("")}`}
+        <strong>隐私授权</strong>${groupPrivacyFields(group)}</div>`,
+      footerHtml: `<button id="groupCancel" class="btn-secondary">取消</button><button id="groupSave" class="btn-primary">${group ? "保存设置" : "创建群聊"}</button>`,
+      onMount(body, footer) {
+        body.querySelector("#groupSelect").onchange = e => mount(groups.find(g => g.id === e.target.value));
+        enhanceAllNativeSelects(body);
+        footer.querySelector("#groupCancel").onclick = closeModal;
+        footer.querySelector("#groupSave").onclick = async e => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const privacy = Object.fromEntries(Array.from(body.querySelectorAll("[data-policy]"), el => [el.dataset.policy, el.checked]));
+            const memberPersonaIds = Array.from(body.querySelectorAll("[data-member]:checked"), el => el.dataset.member);
+            await api("/api/group-privacy", { method: group ? "PUT" : "POST",
+              body: JSON.stringify({ id: group?.id, privacy, memberPersonaIds, name: body.querySelector("#groupName")?.value }) });
+            closeModal();
+            toast("群聊设置已保存到云端", "ok");
+          } catch (err) { toast(err.message, "err"); }
+          finally { btn.disabled = false; }
+        };
+      }
+    });
+    mount();
+  } catch (err) { toast(err.message, "err"); }
+}
+
 async function openSocialGraphModal(card) {
   const others = state.personas.filter((p) => p.id !== card.id);
   let links = [];
+  let conflicts = [], deletedRevisions = {};
   try {
     const res = await api(`/api/personas/${encodeURIComponent(card.id)}/social-links`);
+    conflicts = res.conflicts || [];
+    deletedRevisions = res.deletedRevisions || {};
     links = Array.isArray(res.socialGraph?.links) ? res.socialGraph.links.map((l) => ({ ...l })) : [];
   } catch (e) {
     toast("读取关系网失败：" + e.message, "err");
     return;
   }
 
+  const initial = new Map(links.map(l => [l.targetPersonaId, { ...l }]));
   const renderUserBondHtml = () => {
     const rel = card.relationship || {};
     const label = rel.relationshipLabel || "专属伴侣";
@@ -2015,6 +2069,8 @@ async function openSocialGraphModal(card) {
               <div class="item-card" data-sg-idx="${idx}" style="gap:8px">
                 <div class="row between">
                   <strong>对 ${esc(tName)}</strong>
+                  <span class="badge">${socialSource(l)}</span>
+                  <button type="button" class="btn-ghost btn-sm" data-sg-lock="${idx}" title="${l.locked ? "解锁" : "锁定"}">${socialLockLabel(l)}</button>
                   <button type="button" class="btn-ghost btn-sm" data-sg-del="${idx}">移除</button>
                 </div>
                 <div class="grid3">
@@ -2028,7 +2084,7 @@ async function openSocialGraphModal(card) {
                     <input data-sg-field="familiarity" type="number" min="0" max="100" value="${Number(l.familiarity ?? 50)}" />
                   </label>
                 </div>
-                <label class="field">主观印象与相处方式（群聊互动时会自动总结更新，也可在此手动微调）
+                <label class="field">主观印象与相处方式（手动编辑默认锁定）
                   <textarea data-sg-field="attitude" rows="2" placeholder="从「${esc(card.displayName)}」自己的视角描述她怎么看对方...">${esc(l.attitude || "")}</textarea>
                 </label>
               </div>`;
@@ -2048,7 +2104,10 @@ async function openSocialGraphModal(card) {
     return `
       <div class="stack" style="gap:10px">
         ${bondCard}
-        <div class="muted" style="font-size:12px">以下为「${esc(card.displayName)}」对其他人设的有向主观关系（群聊互动会自动总结演化并同步回桌面端，单人设严格隔离）。</div>
+        <div class="muted" style="font-size:12px">以下为「${esc(card.displayName)}」对其他人设的有向主观关系（仅已授权的群可自动更新未锁定关系）。</div>
+        ${conflicts.map(c => `<details class="item-card"><summary>同步冲突记录 · ${esc(c.local.targetPersonaId)}</summary>
+          ${[["上次同步", c.base], ["本机", c.local], ["云端", c.remote]].map(([name,l]) =>
+            `<p>${name} · ${l ? esc(l.deleted ? "已删除" : [l.relationLabel, l.callsign, l.familiarity, l.attitude, l.locked ? "锁定" : "解锁"].join(" / ")) : "无"}</p>`).join("")}</details>`).join("")}
         <div id="sgRows" class="stack" style="gap:8px">${rowsHtml}</div>
         ${addBarHtml}
       </div>`;
@@ -2073,6 +2132,15 @@ async function openSocialGraphModal(card) {
       footerHtml: `<button id="sgCancel" type="button" class="btn-secondary">取消</button><button id="sgSave" type="button" class="btn-primary">保存关系网并同步</button>`,
       onMount: (body, footer) => {
         enhanceAllNativeSelects(body);
+        body.querySelectorAll("[data-sg-lock]").forEach(btn => {
+          btn.onclick = () => {
+            captureFromDom(body);
+            const edge = links[Number(btn.dataset.sgLock)];
+            edge.locked = !edge.locked;
+            edge.explicitLock = true;
+            mountModal();
+          };
+        });
         body.querySelectorAll("[data-sg-del]").forEach((btn) => {
           btn.onclick = () => {
             captureFromDom(body);
@@ -2087,7 +2155,7 @@ async function openSocialGraphModal(card) {
             const targetId = body.querySelector("#sgAddTarget")?.value;
             if (!targetId) return;
             links.push({
-              targetPersonaId: targetId,
+              targetPersonaId: targetId, locked: true, source: "manual",
               relationLabel: "认识的伙伴",
               callsign: "",
               familiarity: 60,
@@ -2100,9 +2168,23 @@ async function openSocialGraphModal(card) {
         footer.querySelector("#sgSave").onclick = async () => {
           captureFromDom(body);
           try {
+            const mutations = [];
+            const add = (op, targetPersonaId, baseRevision, link) =>
+              mutations.push({ op, targetPersonaId, baseRevision, mutationId: crypto.randomUUID(), link });
+            for (const [id, old] of initial) {
+              if (!links.some(l => l.targetPersonaId === id)) add("delete", id, old.revision);
+            }
+            for (const link of links) {
+              const id = link.targetPersonaId;
+              const old = initial.get(id);
+              let revision = old?.revision ?? deletedRevisions[id] ?? 0;
+              const edited = !old || ["relationLabel", "callsign", "familiarity", "attitude"].some(k => (old[k] ?? "") !== (link[k] ?? ""));
+              if (edited) add("upsert", id, revision++, link);
+              if (link.explicitLock && link.locked !== (edited || old?.locked)) add(link.locked ? "lock" : "unlock", id, revision);
+            }
             await api(`/api/personas/${encodeURIComponent(card.id)}/social-links`, {
               method: "PUT",
-              body: JSON.stringify({ links })
+              body: JSON.stringify({ mutations })
             });
             closeModal();
             toast(`已保存「${card.displayName}」的关系网`, "ok");
@@ -2644,6 +2726,7 @@ function openPersonaEditorModal(card = null) {
   });
 }
 
+$("btnGroupPrivacy").addEventListener("click", openGroupPrivacy);
 $("btnOpenNewPersona").addEventListener("click", () => openPersonaEditorModal(null));
 
 async function openSnapshotsModal(personaId, displayName) {

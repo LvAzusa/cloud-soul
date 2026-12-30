@@ -861,7 +861,7 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v34";'));
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v35";'));
   assert.equal(sw.includes("cloud-soul-shell-v32"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
@@ -1052,5 +1052,44 @@ test("Console renderMemoryCardInner smoke renders manual and automatic cards wit
     assert.match(html, /记忆正文/);
     assert.equal(html.includes("自主回忆"), source === "auto");
     assert.doesNotMatch(html, /data-p-act|自主关系更新/);
+  }
+});
+
+test("Phase 1B UI smoke renders group policies, lock SVG, proposals and conflict details", async () => {
+  const app = fs.readFileSync("pwa/public/app.js", "utf8");
+  const desktop = fs.readFileSync("sidecars/console/app.js", "utf8");
+  const people = [{ id: "a", displayName: "A" }, { id: "b", displayName: "B" }];
+  const link = { targetPersonaId: "b", locked: true, source: "manual", relationLabel: "伙伴", familiarity: 30 };
+  const nodes: Record<string, Record<string, string>> = {};
+  const checks = ["allowDmDigest", "allowSocialEvolution", "allowPrivateAutoMemory", "allowProactiveReference"]
+    .map(groupPrivacy => ({ dataset: { groupPrivacy }, checked: true }));
+  const state = { personas: people, socialGraphUi: { links: [link], personaId: "a", proposals: [link], conflict: "版本冲突" } };
+  const mobile = vm.createContext({
+    state, document: { getElementById: (id: string) => nodes[id] ??= {}, querySelectorAll: () => checks },
+    personaDisplayName: String, escapeHtml: String, svgIcon: String, openModal() {}, renderGroupAvatarEditor() {}, clearGroupAvatarDraft() {}
+  });
+  vm.runInContext(app.slice(app.indexOf("function openGroupModal("), app.indexOf("async function openSocialGraphModal(")) +
+    app.slice(app.indexOf("function renderSocialGraphModal("), app.indexOf("async function saveSocialGraphLinks(")) +
+    "openGroupModal(); renderSocialGraphModal();", mobile);
+  assert.ok(checks.every(c => !c.checked));
+  vm.runInContext("openGroupModal({ privacy: {allowSocialEvolution:true} })", mobile);
+  assert.deepEqual(checks.map(c => c.checked), [false, true, false, false]);
+  assert.match(nodes.sgLinksList.innerHTML, /<svg.*已锁定/);
+  assert.match(nodes.sgPreview.innerHTML, /确认应用/);
+  assert.match(nodes.sgIsolationHint.textContent, /版本冲突/);
+  let html = "";
+  const consoleContext = vm.createContext({
+    state, esc: String, openModal: (opts: {bodyHtml:string}) => { html = opts.bodyHtml; },
+    api: async () => ({ groups: [], socialGraph: { links: [link] }, conflicts: [{ local: link, remote: link }] })
+  });
+  vm.runInContext(desktop.slice(desktop.indexOf("function socialLockLabel("), desktop.indexOf("function openRelationshipModal(")), consoleContext);
+  await vm.runInContext("openGroupPrivacy()", consoleContext);
+  assert.equal(html.match(/data-policy=/g)?.length, 4);
+  assert.doesNotMatch(html, /checked/);
+  await vm.runInContext("openSocialGraphModal(state.personas[0])", consoleContext);
+  assert.match(html, /同步冲突记录/);
+  assert.match(html, /<svg.*已锁定/);
+  for (const result of [html, nodes.sgLinksList.innerHTML, nodes.sgPreview.innerHTML]) {
+    assert.doesNotMatch(result, /\p{Extended_Pictographic}/u);
   }
 });
