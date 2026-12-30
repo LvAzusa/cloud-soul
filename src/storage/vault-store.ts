@@ -52,6 +52,16 @@ import {
   type VaultPaths
 } from "./paths.js";
 
+function isInternalScratchWorkspace(rawPath: string): boolean {
+  const norm = rawPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return (
+    /\/\.gemini\/antigravity\/brain(?:\/|$)/.test(norm) ||
+    /\/\.gemini\/antigravity\/scratch\/worktrees(?:\/|$)/.test(norm) ||
+    /\/\.gemini\/antigravity\/scratch\/conversations(?:\/|$)/.test(norm) ||
+    /\/\.gemini\/antigravity\/scratch$/.test(norm)
+  );
+}
+
 export const DEFAULT_STICKER_MOODS = [
   "开心",
   "傲娇",
@@ -443,7 +453,7 @@ export class VaultStore {
   recordRecentWorkspaces(workspacePaths: string[]): void {
     const clean = workspacePaths
       .map((p) => p.trim())
-      .filter((p) => Boolean(p) && p.length > 2);
+      .filter((p) => Boolean(p) && p.length > 2 && !isInternalScratchWorkspace(p));
     if (clean.length === 0) return;
     const cfg = this.getConfig();
     const map = new Map<string, string>();
@@ -451,6 +461,7 @@ export class VaultStore {
       map.set(normalizeWorkspacePath(p), path.resolve(p));
     }
     for (const existing of cfg.recentWorkspaces ?? []) {
+      if (isInternalScratchWorkspace(existing)) continue;
       const norm = normalizeWorkspacePath(existing);
       if (!map.has(norm)) map.set(norm, existing);
     }
@@ -460,7 +471,7 @@ export class VaultStore {
     this.updateConfig({ recentWorkspaces: next });
   }
 
-  discoverWorkspaces(): Array<{
+  discoverWorkspaces(options?: { projectsDir?: string; dbPath?: string }): Array<{
     path: string;
     normalized: string;
     name: string;
@@ -470,9 +481,9 @@ export class VaultStore {
     source: string;
   }> {
     const cfg = this.getConfig();
-    const seen = new Map<string, { path: string; source: string }>();
+    const seen = new Map<string, { path: string; source: string; displayName?: string }>();
 
-    const addCandidate = (rawPath: string, source: string) => {
+    const addCandidate = (rawPath: string, source: string, displayName?: string) => {
       const trimmed = rawPath.trim();
       if (!trimmed) return;
       let resolved = trimmed;
@@ -484,14 +495,54 @@ export class VaultStore {
         }
       }
       resolved = path.resolve(resolved);
+      if (source !== "binding" && isInternalScratchWorkspace(resolved)) return;
       const norm = normalizeWorkspacePath(resolved);
       if (!seen.has(norm)) {
-        seen.set(norm, { path: resolved, source });
+        seen.set(norm, { path: resolved, source, ...(displayName ? { displayName } : {}) });
       }
     };
 
-    // 1. Antigravity conversation_summaries.db (read-only)
-    const agyDbPath = path.join(os.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+    // 1. Antigravity registered project folders (~/.gemini/config/projects/*.json)
+    const agyProjectsDir =
+      options?.projectsDir ?? path.join(os.homedir(), ".gemini", "config", "projects");
+    if (fs.existsSync(agyProjectsDir)) {
+      try {
+        const files = fs
+          .readdirSync(agyProjectsDir, { withFileTypes: true })
+          .filter((d) => d.isFile() && d.name.endsWith(".json"))
+          .map((d) => d.name)
+          .sort();
+        for (const file of files) {
+          const parsed = readJsonIfExists<{
+            name?: string;
+            sidecar?: unknown;
+            projectResources?: {
+              resources?: Array<{
+                folderUri?: string;
+                gitFolder?: { folderUri?: string };
+              }>;
+            };
+          }>(path.join(agyProjectsDir, file));
+          if (!parsed || parsed.sidecar) continue;
+          const resources = parsed.projectResources?.resources;
+          if (!Array.isArray(resources)) continue;
+          const projectName = typeof parsed.name === "string" ? parsed.name.trim() : "";
+          for (const res of resources) {
+            const uri =
+              (typeof res?.gitFolder?.folderUri === "string" && res.gitFolder.folderUri) ||
+              (typeof res?.folderUri === "string" && res.folderUri) ||
+              "";
+            if (uri) addCandidate(uri, "antigravity-project", projectName || undefined);
+          }
+        }
+      } catch {
+        // Ignore unreadable projects directory
+      }
+    }
+
+    // 2. Antigravity conversation_summaries.db (read-only, excluding internal brain/scratch dirs)
+    const agyDbPath =
+      options?.dbPath ?? path.join(os.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
     if (fs.existsSync(agyDbPath)) {
       let db: DatabaseSync | null = null;
       try {
@@ -523,12 +574,12 @@ export class VaultStore {
       }
     }
 
-    // 2. CloudSoul recorded recent workspaces
+    // 3. CloudSoul recorded recent workspaces (excluding internal scratch dirs)
     for (const p of cfg.recentWorkspaces ?? []) {
       addCandidate(p, "recent");
     }
 
-    // 3. Existing workspace bindings
+    // 4. Existing workspace bindings (always kept so stale/custom bindings can still be removed)
     for (const boundNorm of Object.keys(cfg.workspaceBindings ?? {})) {
       addCandidate(boundNorm, "binding");
     }
@@ -539,7 +590,7 @@ export class VaultStore {
         return {
           path: info.path,
           normalized,
-          name: path.basename(info.path) || info.path,
+          name: info.displayName || path.basename(info.path) || info.path,
           hasBinding,
           boundPersonaId: hasBinding ? cfg.workspaceBindings[normalized] : null,
           exists: fs.existsSync(info.path),

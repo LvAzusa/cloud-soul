@@ -1273,3 +1273,59 @@ test("Console long prompt and owner-only applying recovery controls", () => {
   state.approvalDeviceId = "other";
   assert.doesNotMatch(render(req), /检查并恢复执行/);
 });
+
+test("discoverWorkspaces reads Antigravity registered projects and filters internal brain/scratch dirs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-ws-discover-"));
+  const projectsDir = path.join(root, "projects");
+  const realProjectA = path.join(root, "my-app");
+  const realProjectB = path.join(root, "visual-cabin");
+  const fakeScratch = path.join(root, ".gemini", "antigravity", "brain", "abc-123", "scratch");
+  const fakeWorktree = path.join(root, ".gemini", "antigravity", "scratch", "worktrees", "wt-1");
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.mkdirSync(realProjectA, { recursive: true });
+  fs.mkdirSync(realProjectB, { recursive: true });
+  fs.mkdirSync(fakeScratch, { recursive: true });
+  fs.mkdirSync(fakeWorktree, { recursive: true });
+
+  const toUri = (p: string) => "file:///" + p.replace(/\\/g, "/").replace(/^\/+/, "");
+  fs.writeFileSync(
+    path.join(projectsDir, "a.json"),
+    JSON.stringify({
+      id: "a",
+      name: "cloud-soul",
+      projectResources: { resources: [{ gitFolder: { folderUri: toUri(realProjectA), defaultBranch: "main" } }] }
+    })
+  );
+  fs.writeFileSync(
+    path.join(projectsDir, "b.json"),
+    JSON.stringify({
+      id: "b",
+      name: "visual-cabin",
+      projectResources: { resources: [{ folderUri: toUri(realProjectB) }] }
+    })
+  );
+  fs.writeFileSync(
+    path.join(projectsDir, "c-sidecar.json"),
+    JSON.stringify({
+      id: "c",
+      name: "cloud-soul/console",
+      sidecar: { sidecarId: "cloud-soul/console" },
+      projectResources: {}
+    })
+  );
+
+  const store = new VaultStore(path.join(root, "vault"));
+  try {
+    store.recordRecentWorkspaces([fakeScratch, fakeWorktree, realProjectA]);
+    const list = store.discoverWorkspaces({ projectsDir, dbPath: path.join(root, "missing.db") });
+    assert.deepEqual(
+      list.map((w) => w.name).sort(),
+      ["cloud-soul", "visual-cabin"]
+    );
+    assert.equal(list.some((w) => w.path.includes("brain")), false);
+    assert.equal(list.some((w) => w.path.includes("worktrees")), false);
+  } finally {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
