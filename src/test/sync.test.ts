@@ -3,8 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { VaultStore } from "../storage/vault-store.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ObjectStoragePreconditionError, type ObjectWriteConditions } from "../sync/object-storage.js";
+import { resolveAutoMemoryPermission, VaultStore } from "../storage/vault-store.js";
 import type { ObjectStorageAdapter, RemoteObjectData, RemoteObjectSummary } from "../sync/object-storage.js";
+import { createDefaultPwaRuntimeConfig, savePwaRuntimeConfig } from "../sync/pwa-config.js";
 import { CloudSyncEngine } from "../sync/sync-engine.js";
 import { sha256Buffer } from "../utils/id.js";
 
@@ -51,7 +55,13 @@ class InMemoryObjectStorage implements ObjectStorageAdapter {
     return { body: Buffer.from(hit.body), etag: hit.etag, contentType: hit.contentType };
   }
 
-  async putObject(relKey: string, body: Buffer | string, contentType?: string) {
+  readonly profileConditions: Array<ObjectWriteConditions | undefined> = [];
+  async putObject(relKey: string, body: Buffer | string, contentType?: string, conditions?: ObjectWriteConditions) {
+    if (relKey.endsWith("/profile.json")) this.profileConditions.push(conditions);
+    if ((conditions?.ifMatch && conditions.ifMatch !== this.objects.get(relKey)?.etag) ||
+        (conditions?.ifNoneMatch === "*" && this.objects.has(relKey))) {
+      throw new ObjectStoragePreconditionError(relKey);
+    }
     this.counts.put += 1;
     const buf = typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body);
     const etag = sha256Buffer(buf).slice(0, 16);
@@ -490,7 +500,9 @@ test("cloud-synced relationship state vs strictly local device tone settings", a
     const p = officeStore.savePersona({
       id: "luna",
       name: "Luna",
-      systemPrompt: "温柔又聪明的搭档"
+      systemPrompt: "温柔又聪明的搭档",
+      relationshipPolicy: { enabled: true },
+      relationship: { intimacy: 84, relationshipLabel: "同行", updatedAt: new Date().toISOString() }
     });
 
     // Update cloud-synced relationship on Office-PC
@@ -601,6 +613,185 @@ test("autonomous journal titles auto-fill local HH:mm when only today's date is 
     assert.equal(auto3.memory?.title, "2025-01-01 跨年记录");
   } finally {
     store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T01 T02 T04 desktop explicit grants, legacy conflicts, missing fields, core and manual protection", () => {
+  const dir = makeTempDir("policy-");
+  const store = new VaultStore(dir);
+  try {
+    const card = store.savePersona({ id: "luna", name: "Luna", systemPrompt: "sys",
+      autoMemory: { enabled: false, sensitivity: "low" } });
+    const input = { personaId: card.id, title: "约定", content: "自动", autoMemoryEnabled: true };
+    assert.equal(store.recordAutonomousMemory(input).recorded, false);
+    for (const disabled of [card, { memoryPolicy: { autoMemoryEnabled: false } },
+      { ...card, memoryPolicy: { autoMemoryEnabled: false } }]) {
+      assert.deepEqual(resolveAutoMemoryPermission(disabled), {
+        effectiveEnabled: false, explicitlyDisabled: true, conflict: false, needsConfirmation: false
+      });
+    }
+    const legacy = { ...card, autoMemory: undefined, memoryPolicy: { autoMemoryEnabled: true } };
+    assert.equal(resolveAutoMemoryPermission(legacy).effectiveEnabled, true);
+    for (const enabled of [false, true]) {
+      const conflict = { ...card, autoMemory: { enabled, sensitivity: "low" as const },
+        memoryPolicy: { autoMemoryEnabled: !enabled } };
+      store.writeRemotePersonaRaw(conflict);
+      assert.deepEqual(resolveAutoMemoryPermission(conflict), {
+        effectiveEnabled: false, explicitlyDisabled: true, conflict: true, needsConfirmation: false
+      });
+      assert.equal(store.recordAutonomousMemory(input).recorded, false);
+      assert.equal(resolveAutoMemoryPermission(store.setPersonaAvatar(card.id, null)).effectiveEnabled, false);
+    }
+    store.writeRemotePersonaRaw({ ...card, autoMemory: undefined });
+    const paused = store.savePersona({ id: "luna", name: "Luna", systemPrompt: "edit" });
+    assert.deepEqual(resolveAutoMemoryPermission(paused), {
+      effectiveEnabled: false, explicitlyDisabled: false, conflict: false, needsConfirmation: true
+    });
+    assert.equal(store.recordAutonomousMemory(input).recorded, false);
+    assert.equal(store.listMemories({ personaId: card.id }).length, 0);
+    store.savePersona({ ...paused, autoMemory: { enabled: true, sensitivity: "balanced" } });
+    assert.equal(store.recordAutonomousMemory({ ...input, layer: "core" }).recorded, false);
+    assert.equal(store.recordAutonomousMemory({ ...input, autoMemoryEnabled: false }).recorded, false);
+    store.updateConfig({ allowAutoMemoryCard: false });
+    assert.equal(store.recordAutonomousMemory(input).recorded, false);
+    store.updateConfig({ allowAutoMemoryCard: true });
+    const manual = store.upsertMemory({ ...input, layer: "journal", source: "user", content: "原文" });
+    assert.equal(store.recordAutonomousMemory({ ...input, title: "2026-12-30 08:30 约定" }).needsProposal, true);
+    assert.equal(store.getMemory(manual.id)?.content, "原文");
+    assert.equal(store.listMemories({ personaId: card.id }).length, 1);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("relationship requires independent consent, clamps absolute and delta updates, and supports undo", () => {
+  const dir = makeTempDir("relationship-");
+  const store = new VaultStore(dir);
+  try {
+    const card = store.savePersona({ name: "Luna", systemPrompt: "sys" });
+    assert.throws(() => store.updatePersonaRelationship(card.id, { updatedBy: "persona", mood: "ok" }), /未经授权/);
+    store.savePersona({ ...card, autoMemory: { enabled: false, sensitivity: "low" }, relationshipPolicy: { enabled: true } });
+    const first = store.updatePersonaRelationship(card.id, { updatedBy: "persona", intimacy: 95, impression: "初见" });
+    assert.equal(first.relationship?.intimacy, 55);
+    const second = store.updatePersonaRelationship(card.id, { updatedBy: "persona", intimacyDelta: -99, mood: "ok" });
+    assert.equal(second.relationship?.intimacy, 50);
+    assert.equal(second.relationshipHistory?.length, 2);
+    assert.deepEqual(store.undoPersonaRelationship(card.id).relationship, JSON.parse(JSON.stringify(first.relationship)));
+    assert.equal(store.undoPersonaRelationship(card.id).relationship, undefined);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent permission-only edits keep denial, snapshot both sides and use conditional profile writes", async () => {
+  const dir = makeTempDir("policy-sync-");
+  const store = new VaultStore(dir);
+  const cloud = new InMemoryObjectStorage();
+  const engine = new CloudSyncEngine(store, cloud);
+  try {
+    const card = store.savePersona({ name: "Luna", id: "luna", systemPrompt: "sys", relationshipPolicy: { enabled: true } });
+    const key = "personas/luna/profile.json";
+    await engine.syncAll();
+    assert.deepEqual(cloud.profileConditions[0], { ifNoneMatch: "*" });
+    store.savePersona({ ...card, autoMemory: { enabled: true, sensitivity: "high" } });
+    const remote = { ...card, version: card.version + 1, updatedAt: "2000-01-01T00:00:00Z",
+      autoMemory: { enabled: false, sensitivity: "low" }, relationshipPolicy: { enabled: false } };
+    const { etag } = await cloud.putObject(key, JSON.stringify(remote));
+    const report = await engine.syncAll();
+    assert.equal(report.conflicts.length, 1);
+    assert.ok(fs.existsSync(report.conflicts[0].conflictSnapshotPath));
+    assert.deepEqual(cloud.profileConditions.at(-1), { ifMatch: etag });
+    assert.equal(store.getPersona("luna")?.autoMemory?.enabled, false);
+    assert.equal(store.getPersona("luna")?.relationshipPolicy?.enabled, false);
+    const old = (await cloud.getObject(key))!;
+    assert.equal(JSON.parse(old.body.toString()).autoMemory.enabled, false);
+    store.savePersona({ ...store.getPersona("luna")!, tags: ["local"] });
+    const put = cloud.putObject.bind(cloud);
+    let raced = false;
+    cloud.putObject = async (k, body, type, conditions) => {
+      if (k === key && !raced) {
+        raced = true;
+        await put(k, JSON.stringify({ ...JSON.parse(old.body.toString()), anchorSummary: "remote" }));
+      }
+      return put(k, body, type, conditions);
+    };
+    await assert.rejects(engine.syncAll(), ObjectStoragePreconditionError);
+    assert.equal(JSON.parse((await cloud.getObject(key))!.body.toString()).anchorSummary, "remote");
+    assert.equal((await engine.syncAll()).conflicts.length, 1);
+    const local = store.getPersona("luna")!;
+    store.writeRemotePersonaRaw({ ...local, tags: ["same-version"], avatarAssetId: "avatar" });
+    assert.equal((await engine.syncAll()).pushedPersonas, 1);
+    assert.equal(JSON.parse((await cloud.getObject(key))!.body.toString()).avatarAssetId, "avatar");
+
+    // A newer profile with missing fields must not turn an explicit denial into a pending grant.
+    const disabled = store.getPersona("luna")!;
+    store.writeRemotePersonaRaw({ ...disabled, autoMemory: undefined, updatedAt: "2030-01-01T00:00:00Z" });
+    await cloud.putObject(key, JSON.stringify({ ...disabled, tags: ["denied"], updatedAt: "2029-01-01T00:00:00Z" }));
+    assert.equal((await engine.syncAll()).conflicts.length, 1);
+    assert.equal(store.getPersona("luna")?.autoMemory?.enabled, false);
+    assert.equal(JSON.parse((await cloud.getObject(key))!.body.toString()).autoMemory.enabled, false);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T01 encrypted global veto propagates to desktop and survives unreadable cloud configuration", async () => {
+  const dir = makeTempDir("global-veto-");
+  const store = new VaultStore(dir);
+  const cloud = new InMemoryObjectStorage();
+  const engine = new CloudSyncEngine(store, cloud);
+  try {
+    const pwaConfigKey = "local-test-config-key";
+    store.updateConfig({ pwaConfigKey });
+    const card = store.savePersona({ id: "luna", name: "Luna", systemPrompt: "sys" });
+    const config = createDefaultPwaRuntimeConfig();
+    config.features.allowAutoMemoryCard = false;
+    await savePwaRuntimeConfig(cloud, pwaConfigKey, config);
+    const input = { personaId: card.id, title: "test", content: "private", autoMemoryEnabled: true };
+    await engine.syncAll();
+    assert.equal(store.recordAutonomousMemory(input).recorded, false);
+    store.updateConfig({ pwaConfigKey: "wrong" });
+    await engine.syncAll();
+    assert.equal(store.recordAutonomousMemory(input).recorded, false);
+    assert.equal(store.listMemories({ personaId: card.id }).length, 0);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP persona_save cannot implicitly grant automatic memory or enable it while pending", async () => {
+  const dir = makeTempDir("mcp-consent-");
+  const client = new Client({ name: "test", version: "1" });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [path.resolve("dist/mcp-server.js")], env: { CLOUD_SOUL_DATA_DIR: dir }
+    }));
+    const save = (enabled?: boolean) => client.callTool({
+      name: "persona_save",
+      arguments: { name: "luna", systemPrompt: "sys", sync: false,
+        autoMemory: enabled === undefined ? undefined : { enabled } }
+    });
+    assert.equal((await save(true)).isError, true);
+    const created = await save();
+    assert.ok(!created.isError);
+    assert.equal((await save(true)).isError, true);
+    const store = new VaultStore(dir);
+    try {
+      const card = store.getPersona("luna")!;
+      assert.equal(resolveAutoMemoryPermission(card).needsConfirmation, true);
+      assert.equal(resolveAutoMemoryPermission(card).effectiveEnabled, false);
+      assert.ok(!(await save(false)).isError);
+      assert.equal(store.getPersona("luna")?.autoMemory?.enabled, false);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

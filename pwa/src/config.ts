@@ -1,3 +1,5 @@
+import { normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../../src/types.ts";
+export type { BackgroundModelPolicy, BackgroundPurpose } from "../../src/types.ts";
 /**
  * CloudSoul PWA runtime configuration (shared contract with desktop `src/sync/pwa-config.ts`).
  *
@@ -125,6 +127,7 @@ export interface PwaWebPushPrivateKeyJwk {
 }
 
 export interface PwaWebPushConfig {
+  privacyMode?: PushPrivacyMode;
   enabled: boolean;
   subject: string;
   vapidPublicKey: string;
@@ -162,6 +165,7 @@ export interface PwaRuntimeConfig {
   tts?: PwaTtsConfig;
   stt?: PwaSttConfig;
   expression?: PwaExpressionConfig;
+  backgroundPolicy?: BackgroundModelPolicy;
   webPush?: PwaWebPushConfig;
   updatedAt: string;
   updatedByDevice: string;
@@ -509,6 +513,7 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
   const pushActivePersonaId = pushRaw ? text(pushRaw.activePersonaId).slice(0, 64) : "";
   const webPush: PwaWebPushConfig | undefined = pushRaw
     ? {
+        privacyMode: pushPrivacyMode(pushRaw.privacyMode),
         enabled: pushRaw.enabled === true,
         subject: pushSubject,
         vapidPublicKey: text(pushRaw.vapidPublicKey).slice(0, 180),
@@ -538,6 +543,7 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
     ...(tts ? { tts } : {}),
     ...(stt ? { stt } : {}),
     ...(expression ? { expression } : {}),
+    backgroundPolicy: normalizeBackgroundPolicy(input.backgroundPolicy as Partial<BackgroundModelPolicy>),
     ...(webPush ? { webPush } : {}),
     updatedAt: text(input.updatedAt) || new Date().toISOString(),
     updatedByDevice: text(input.updatedByDevice) || "unknown"
@@ -569,7 +575,7 @@ export function buildEnvFallbackConfig(
       allowClientModelSwitch: false
     },
     features: {
-      allowAutoMemoryCard: true,
+      allowAutoMemoryCard: false,
       allowImageUpload: true,
       allowHandoffWrite: true
     },
@@ -643,6 +649,10 @@ export async function decryptRuntimeConfigEnvelope(
   envelopeInput: unknown,
   masterKey: string
 ): Promise<PwaRuntimeConfig> {
+  return normalizePwaRuntimeConfig(await decryptRawConfig(envelopeInput, masterKey));
+}
+
+async function decryptRawConfig(envelopeInput: unknown, masterKey: string) {
   const normalizedKey = masterKey.trim();
   if (!normalizedKey) {
     throw new RuntimeConfigError("PWA_CONFIG_KEY 为空", "CONFIG_KEY_MISSING");
@@ -690,7 +700,17 @@ export async function decryptRuntimeConfigEnvelope(
     throw new RuntimeConfigError("云端运行时配置解密后不是有效 JSON", "CONFIG_SCHEMA_INVALID");
   }
   void saltBytes;
-  return normalizePwaRuntimeConfig(parsed);
+  if (!isRecord(parsed)) throw new RuntimeConfigError("配置无效", "CONFIG_SCHEMA_INVALID");
+  return parsed;
+}
+
+export const runtimeStorage = new WeakMap<PwaRuntimeConfig, { bucket: R2Bucket; prefix: string; etag: string }>();
+
+export async function isRuntimeConfigCurrent(config: PwaRuntimeConfig): Promise<boolean> {
+  const storage = runtimeStorage.get(config);
+  if (!storage) return true;
+  const latest = await storage.bucket.head(storage.prefix + "/" + PWA_CONFIG_REL_KEY).catch(() => null);
+  return Boolean(latest?.etag && latest.etag === storage.etag);
 }
 
 interface CacheEntry {
@@ -787,6 +807,7 @@ export async function loadRuntimeConfig(
           throw new RuntimeConfigError("云端运行时配置不是有效 JSON", "CONFIG_SCHEMA_INVALID");
         }
         const config = await decryptRuntimeConfigEnvelope(envelopeJson, masterKey);
+        runtimeStorage.set(config, { bucket, prefix, etag: obj.etag });
         resolved = { config, source: "r2", cachedAt: Date.now() };
       }
     } catch (err) {
@@ -866,6 +887,7 @@ export function resolveExpressionConfig(config: PwaRuntimeConfig): PwaExpression
 export function resolveWebPushConfig(config: PwaRuntimeConfig): PwaWebPushConfig {
   const raw = config.webPush;
   return {
+    privacyMode: pushPrivacyMode(raw?.privacyMode),
     enabled: Boolean(raw?.enabled),
     subject:
       raw?.subject && /^(mailto:|https:\/\/)/i.test(raw.subject) && !/@localhost$/i.test(raw.subject)
@@ -939,4 +961,48 @@ export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVo
     webPushEnabled: Boolean(webPush.enabled && pushReady),
     vapidPublicKey: pushReady ? webPush.vapidPublicKey : null
   };
+}
+
+function encodeBytes(bytes: Uint8Array) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+/** Patch only public policy fields. Preserve desktop-only credentials and unknown keys verbatim. */
+export async function saveMobilePolicies(
+  env: RuntimeConfigEnv, body: Record<string, unknown>, deviceId: string
+): Promise<boolean> {
+  const bucket = env.VAULT_BUCKET;
+  const master = env.PWA_CONFIG_KEY?.trim();
+  if (!bucket || !master || !isRecord(body.backgroundPolicy)) return false;
+  const path = normalizePrefix(env.VAULT_PREFIX) + "/" + PWA_CONFIG_REL_KEY;
+  const obj = await bucket.get(path);
+  if (!obj?.etag) return false;
+  const raw = await decryptRawConfig(await obj.json(), master);
+  const config = normalizePwaRuntimeConfig(raw);
+  if (!config.auth.enabled || config.updatedAt !== body.updatedAt) return false;
+  const policy = normalizeBackgroundPolicy(body.backgroundPolicy);
+  const known = new Set(listEndpointSummaries(config).map((ep) => ep.id));
+  if (Object.values(policy.allowedEndpointIds).flat().some((id) => !known.has(id))) return false;
+  const updatedAt = new Date().toISOString();
+  const next = {
+    ...raw, updatedAt, updatedByDevice: deviceId, backgroundPolicy: policy,
+    webPush: { ...(isRecord(raw.webPush) ? raw.webPush : {}), privacyMode: pushPrivacyMode(body.privacyMode) }
+  };
+  const encoder = new TextEncoder();
+  const salt = encodeBytes(crypto.getRandomValues(new Uint8Array(16)));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const keyBytes = await crypto.subtle.digest("SHA-256", encoder.encode(PWA_CONFIG_KDF_PREFIX + master + ":" + salt));
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, encoder.encode(JSON.stringify(next)));
+  const envelope: PwaEncryptedConfigEnvelope = {
+    v: 1, alg: PWA_ALGORITHM, kdf: PWA_KDF, salt, iv: encodeBytes(iv), ct: encodeBytes(new Uint8Array(encrypted)),
+    updatedAt, updatedByDevice: deviceId
+  };
+  const result = await bucket.put(path, JSON.stringify(envelope), {
+    onlyIf: { etagMatches: obj.etag }, httpMetadata: { contentType: "application/json" }
+  });
+  if (result) clearRuntimeConfigCache();
+  return Boolean(result);
 }

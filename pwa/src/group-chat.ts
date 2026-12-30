@@ -1,3 +1,6 @@
+import { BackgroundPolicyError, backgroundEndpoints, reserveBackgroundCall } from "./background-policy.ts";
+import type { BackgroundPurpose } from "./config.ts";
+import { resolveAutoMemoryPermission } from "./vault.ts";
 /**
  * CloudSoul PWA Multi-Persona Group Chat Director & Single-SSE Relay Engine.
  *
@@ -15,7 +18,6 @@
  */
 
 import {
-  enabledLlmEndpoints,
   resolveExpressionConfig,
   type PwaLlmEndpoint,
   type PwaRuntimeConfig
@@ -71,6 +73,7 @@ export interface GroupMemberContext {
 }
 
 export interface GroupChatRequestBody {
+  autoMemoryEnabled?: boolean;
   content?: string;
   images?: IncomingChatImage[];
   stickers?: IncomingChatSticker[];
@@ -159,8 +162,8 @@ function jsonError(status: number, message: string, code?: string): Response {
   );
 }
 
-function pickLightEndpoint(config: PwaRuntimeConfig): PwaLlmEndpoint | null {
-  const enabled = enabledLlmEndpoints(config);
+function pickLightEndpoint(config: PwaRuntimeConfig, purpose: BackgroundPurpose): PwaLlmEndpoint | null {
+  const enabled = backgroundEndpoints(config, purpose);
   if (enabled.length === 0) return null;
   if (config.summaryEndpointId?.trim()) {
     const chosen = enabled.find((e) => e.id === config.summaryEndpointId!.trim());
@@ -251,7 +254,7 @@ export async function pickGroupSpeakers(
     }
   }
 
-  const lightEp = pickLightEndpoint(config);
+  const lightEp = pickLightEndpoint(config, "group_director");
   if (!lightEp || members.length <= 1) {
     return fallbackPickSpeakers(members, history, maxSpeakers, Boolean(options.continueOnly));
   }
@@ -305,7 +308,9 @@ export async function pickGroupSpeakers(
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (lightEp.apiKey?.trim()) headers.authorization = `Bearer ${lightEp.apiKey.trim()}`;
+    await reserveBackgroundCall(config, "group_director", lightEp.id);
     const resp = await fetchImpl(buildCompletionsUrl(lightEp.baseUrl), {
+      redirect: "error",
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -358,7 +363,8 @@ export function buildGroupMemberSystemPrompt(
   speaker: GroupMemberContext,
   group: PwaGroupSession,
   allMembers: GroupMemberContext[],
-  config: PwaRuntimeConfig
+  config: PwaRuntimeConfig,
+  requestEnabled?: boolean
 ): string {
   const { persona } = speaker.vault;
   const selfName = persona.displayName || persona.name;
@@ -406,7 +412,8 @@ export function buildGroupMemberSystemPrompt(
   }
 
   const expression = resolveExpressionConfig(config);
-  sections.push(buildExpressionStyleSection(expression));
+  const autoMemory = resolveAutoMemoryPermission(persona, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled;
+  sections.push(buildExpressionStyleSection(expression, autoMemory, persona.autoMemory));
 
   const stickerList = extractStickerCatalog(speaker.vault.assets);
   const stickerSec = buildStickerInstruction(stickerList, Math.min(expression.stickerProbability, 35));
@@ -418,10 +425,7 @@ export function buildGroupMemberSystemPrompt(
   const dailySec = buildDailyStatusPromptSection(speaker.dailyStatus);
   if (dailySec) sections.push(dailySec);
 
-  if (
-    config.features.allowAutoMemoryCard !== false &&
-    persona.memoryPolicy?.autoMemoryEnabled !== false
-  ) {
+  if (autoMemory) {
     sections.push(
       `${buildAutoMemoryInstruction()}\nGroup rule: only save moments genuinely important to YOU personally (promises, deep feelings, key plans, new preferences), written strictly from ${selfName}'s own subjective perspective with tag "群聊"; omit for ordinary chatter.`
     );
@@ -673,7 +677,10 @@ export async function streamGroupChat(
             total: speakerIds.length
           });
 
-          const systemPrompt = buildGroupMemberSystemPrompt(member, group, members, config);
+          const autoMemory = resolveAutoMemoryPermission(
+            member.vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
+          ).effectiveEnabled;
+          const systemPrompt = buildGroupMemberSystemPrompt(member, group, members, config, body.autoMemoryEnabled);
           const upstreamMessages = buildGroupUpstreamMessages(
             systemPrompt,
             pid,
@@ -683,7 +690,7 @@ export async function streamGroupChat(
           const stickerItems = extractStickerCatalog(member.vault.assets);
           const stickerCatalog = new Map(stickerItems.map((s) => [s.id, s]));
           const stickerAliasMap = new Map(stickerItems.map((s) => [s.code.toLowerCase(), s.id]));
-          const memoryFilter = new MemoryTagFilter();
+          const memoryFilter = new MemoryTagFilter(autoMemory);
           const stickerFilter = new StickerTagFilter({
             allowedIds: stickerCatalog.keys(),
             aliasMap: stickerAliasMap
@@ -727,7 +734,7 @@ export async function streamGroupChat(
               const emitClean = (rawChunk: string) => {
                 const afterMem = memoryFilter.feed(rawChunk);
                 for (const p of memoryFilter.takeProposals()) {
-                  collectedProposals.push(p);
+                  if (autoMemory) collectedProposals.push(p);
                 }
                 if (!afterMem) return;
                 const safe = stickerFilter.feed(afterMem);
@@ -776,7 +783,7 @@ export async function streamGroupChat(
               }
               const memTail = memoryFilter.flush();
               for (const p of memoryFilter.takeProposals()) {
-                collectedProposals.push(p);
+                if (autoMemory) collectedProposals.push(p);
               }
               if (memTail) {
                 const safeFromTail = stickerFilter.feed(memTail);
@@ -816,7 +823,7 @@ export async function streamGroupChat(
           const autoMemories: PwaGroupAutoMemoryRef[] = [];
           if (
             options?.onAutoSaveMemory &&
-            member.vault.persona.memoryPolicy?.autoMemoryEnabled !== false &&
+            autoMemory &&
             collectedProposals.length > 0
           ) {
             for (const prop of collectedProposals.slice(0, 2)) {
@@ -838,7 +845,10 @@ export async function streamGroupChat(
                     memory: ref
                   });
                 }
-              } catch {
+              } catch (error) {
+                if ((error as { code?: string })?.code === "USER_MEMORY_PROTECTED") {
+                  send({ type: "memory_proposal", personaId: pid, messageId: msgId, proposal: prop, needsProposal: true });
+                }
                 // Never disrupt group chat stream on best-effort memory archive
               }
             }
@@ -918,7 +928,7 @@ export async function generateGroupRollingSummary(
   chunk: PwaGroupMessage[],
   fetchImpl: typeof fetch = globalThis.fetch
 ): Promise<string | null> {
-  const ep = pickLightEndpoint(config);
+  const ep = pickLightEndpoint(config, "group_summary");
   if (!ep || chunk.length === 0) return null;
   const transcript = chunk
     .map((m) => `${m.role === "user" ? "用户" : m.speakerName || m.speakerPersonaId || "成员"}：${m.content.slice(0, 180)}`)
@@ -936,7 +946,9 @@ export async function generateGroupRollingSummary(
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+    await reserveBackgroundCall(config, "group_summary", ep.id);
     const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+      redirect: "error",
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -977,7 +989,7 @@ export async function summarizeGroupToMemoryDraft(
     mood: "热闹开心",
     tags: ["群聊", group.name.slice(0, 16)]
   };
-  const ep = pickLightEndpoint(config);
+  const ep = pickLightEndpoint(config, "group_summary");
   if (!ep || recent.length === 0) return fallback;
 
   const controller = new AbortController();
@@ -985,7 +997,9 @@ export async function summarizeGroupToMemoryDraft(
   try {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+    await reserveBackgroundCall(config, "group_summary", ep.id);
     const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+      redirect: "error",
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -1131,7 +1145,8 @@ export async function evolveGroupSocialGraphs(
   if (members.length < 2 || group.messages.length < 2) {
     return { updatedPersonas: [], updates: [] };
   }
-  const ep = pickLightEndpoint(config);
+  const ep = pickLightEndpoint(config, "social_evolution");
+  if (!ep) return { updatedPersonas: [], updates: [] };
   const validIds = new Set(members.map((m) => m.personaId));
   const recent = group.messages.slice(-16);
   const transcript = recent
@@ -1168,7 +1183,9 @@ export async function evolveGroupSocialGraphs(
     try {
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
+      await reserveBackgroundCall(config, "social_evolution", ep.id);
       const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+        redirect: "error",
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1198,7 +1215,8 @@ export async function evolveGroupSocialGraphs(
         const data = (await resp.json()) as unknown;
         updates = parseAutoSocialUpdates(extractMessageContent(data), validIds);
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof BackgroundPolicyError) return { updatedPersonas: [], updates: [] };
       // Fall through to heuristic fallback when focusPersonaId requested
     } finally {
       clearTimeout(timer);

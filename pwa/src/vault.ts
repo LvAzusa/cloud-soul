@@ -1,3 +1,5 @@
+import { resolveAutoMemoryPermission, memoryTitleKey } from "../../src/types.ts";
+export { resolveAutoMemoryPermission };
 import {
   PWA_APPROVALS_PREFIX,
   PWA_APPROVAL_ACTIONS,
@@ -29,6 +31,9 @@ export interface PersonaCard {
   anchorSummary: string;
   avatarAssetId?: string;
   tags: string[];
+  autoMemory?: import("../../src/types.ts").PersonaAutoMemoryConfig;
+  relationshipPolicy?: { enabled: boolean };
+  relationshipHistory?: Array<{ before?: PersonaRelationship; after: PersonaRelationship }>;
   relationship?: PersonaRelationship;
   memoryPolicy?: {
     autoMemoryEnabled?: boolean;
@@ -437,7 +442,7 @@ export async function loadPersonaCard(
   if (!profileObj) return null;
   try {
     const persona = (await profileObj.json()) as PersonaCard;
-    return persona && !persona.deleted ? persona : null;
+    return persona && persona.id === personaId && !persona.deleted ? persona : null;
   } catch {
     return null;
   }
@@ -661,6 +666,7 @@ async function appendVaultEvent(
 export interface SaveMemoryInput {
   personaId: string;
   deviceId: string;
+  confirmCore?: boolean;
   /** When present, edits the existing memory while preserving createdAt. */
   id?: string;
   layer?: string;
@@ -689,7 +695,8 @@ export interface SaveMemoryResult {
 export async function saveMemory(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
-  input: SaveMemoryInput
+  input: SaveMemoryInput,
+  permission?: { globalEnabled: boolean; requestEnabled?: boolean }
 ): Promise<SaveMemoryResult> {
   if (input.archived === true || input.archived === "true" || input.archived === 1) {
     throw new VaultError("归档必须提交给桌面端二次确认，手机端不能直接归档记忆", 400, "ARCHIVE_REQUIRES_APPROVAL");
@@ -728,6 +735,21 @@ export async function saveMemory(
   const layer: MemoryLayer =
     rawLayer === "core" || rawLayer === "topic" || rawLayer === "journal" ? rawLayer : "journal";
 
+  if (input.source === "auto") {
+    if (layer === "core" || existing?.layer === "core") throw new VaultError("禁止自动写入核心记忆", 403, "CORE_FORBIDDEN");
+    if (!resolveAutoMemoryPermission(vault.persona, permission?.globalEnabled === true, permission?.requestEnabled).effectiveEnabled) {
+      throw new VaultError("自动记忆未授权", 403, "AUTO_MEMORY_DISABLED");
+    }
+    if (existing?.source === "user" || vault.memories.some((m) =>
+      m.source === "user" && memoryTitleKey(m.title) === memoryTitleKey(title.slice(0, 300)))) {
+      throw new VaultError("未覆写人工记忆，请手动确认提案", 409, "USER_MEMORY_PROTECTED");
+    }
+  }
+
+  if ((layer === "core" || existing?.layer === "core") && input.confirmCore === false) {
+    throw new VaultError("请明确确认核心记忆修改", 403, "CORE_CONFIRMATION_REQUIRED");
+  }
+
   const tagsProvided = input.tags !== undefined;
   let tags = tagsProvided ? parseTagsInput(input.tags, 16) : existing?.tags ?? [];
   if (!existing && !tagsProvided) tags = ["手机端"];
@@ -757,10 +779,7 @@ export async function saveMemory(
     tags,
     linkedAssetIds,
     importance,
-    source:
-      input.source === "auto" || input.source === "user"
-        ? input.source
-        : existing?.source ?? ("user" as const),
+    source: input.source ?? "user",
     ...(moodValue ? { mood: moodValue.slice(0, 80) } : {}),
     createdAt: existing?.createdAt ?? nowIso,
     updatedAt: nowIso,

@@ -1,3 +1,7 @@
+import { loadPwaRuntimeConfig } from "./pwa-config.js";
+import { isDeepStrictEqual } from "node:util";
+import { resolveAutoMemoryPermission } from "../types.js";
+import { ObjectStoragePreconditionError } from "./object-storage.js";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -100,6 +104,13 @@ export class CloudSyncEngine {
         }
       }
 
+      if (cfg.pwaConfigKey) {
+        // Mirror only the global veto, never the encrypted credentials, for offline MCP writes.
+        const runtime = await loadPwaRuntimeConfig(this.storage, cfg.pwaConfigKey).catch(() => undefined);
+        const allowed = runtime === undefined ? false : runtime === null
+          ? cfg.allowAutoMemoryCard : runtime.config.features?.allowAutoMemoryCard !== false;
+        if (allowed !== cfg.allowAutoMemoryCard) this.store.updateConfig({ allowAutoMemoryCard: allowed });
+      }
       await this.syncPersonas(remoteProfiles, state, report);
       await this.syncEvents(cfg.deviceId, remoteEvents, state, report);
       await this.syncHandoffs(remoteHandoffs, state);
@@ -220,6 +231,9 @@ export class CloudSyncEngine {
     report: SyncReport
   ): Promise<void> {
     const remoteEtags = state.remotePersonaEtags ?? {};
+    const digests = state.syncedPersonaDigests ??= {};
+    const digest = (card: PersonaCard) => sha256Buffer(Buffer.from(JSON.stringify(card)));
+    const content = ({ version, updatedAt, updatedByDevice, ...fields }: PersonaCard) => fields;
     const remoteMetaById = new Map<string, RemoteObjectSummary>();
     for (const obj of remoteProfileObjs) {
       const m = obj.key.match(/^personas\/([^/]+)\/profile\.json$/);
@@ -233,20 +247,22 @@ export class CloudSyncEngine {
 
     const allIds = new Set<string>([...remoteMetaById.keys(), ...localMap.keys()]);
     for (const id of allIds) {
-      const local = localMap.get(id);
+      let local = localMap.get(id);
       const remoteObj = remoteMetaById.get(id);
       const baseVersion = state.remotePersonaVersions[id] ?? 0;
 
       if (local && !remoteObj) {
         const res = await this.pushPersona(local);
+        digests[id] = digest(local);
         state.remotePersonaVersions[id] = local.version;
         remoteEtags[id] = res.etag;
         report.pushedPersonas += 1;
         continue;
       }
 
-      // Fast path: remote ETag matches our cached ETag AND local version didn't advance -> skip GetObject!
-      if (local && remoteObj && remoteEtags[id] && remoteEtags[id] === remoteObj.etag && local.version === baseVersion) {
+      // Check same-version local edits too, including profiles written by earlier clients.
+      if (local && remoteObj && remoteEtags[id] && remoteEtags[id] === remoteObj.etag &&
+          local.version === baseVersion && digests[id] === digest(local)) {
         continue;
       }
 
@@ -256,66 +272,63 @@ export class CloudSyncEngine {
       const remote = JSON.parse(data.body.toString("utf8")) as PersonaCard;
       if (!remote || remote.id !== id || !isValidPersonaId(remote.id)) continue;
       const actualRemoteEtag = data.etag || remoteObj.etag;
+      // The Console and MCP process may edit the local file while a remote read is in flight.
+      local = this.store.getPersona(id) ?? undefined;
 
       if (!local) {
         this.store.writeRemotePersonaRaw(remote);
+        digests[id] = digest(remote);
         state.remotePersonaVersions[id] = remote.version;
         remoteEtags[id] = actualRemoteEtag;
         report.pulledPersonas += 1;
         continue;
       }
 
-      const localChanged = local.version > baseVersion;
-      const remoteChanged = remote.version > baseVersion;
-
-      if (remoteChanged && !localChanged) {
-        this.store.writePersonaSnapshot(local, "pre-pull");
+      const sameContent = isDeepStrictEqual(content(local), content(remote));
+      const remoteChanged = remote.version !== baseVersion || remoteEtags[id] !== actualRemoteEtag;
+      const localChanged = local.version !== baseVersion || digests[id] !== digest(local);
+      if (sameContent || (remoteChanged && !localChanged && remote.version > baseVersion)) {
+        if (!sameContent) this.store.writePersonaSnapshot(local, "pre-pull");
         this.store.writeRemotePersonaRaw(remote);
+        digests[id] = digest(remote);
         state.remotePersonaVersions[id] = remote.version;
         remoteEtags[id] = actualRemoteEtag;
         report.pulledPersonas += 1;
-      } else if (localChanged && !remoteChanged) {
-        await this.backupRemotePersona(remote);
-        const res = await this.pushPersona(local);
-        state.remotePersonaVersions[id] = local.version;
-        remoteEtags[id] = res.etag;
-        report.pushedPersonas += 1;
-      } else if (localChanged && remoteChanged) {
-        const sameContent =
-          local.systemPrompt === remote.systemPrompt &&
-          local.displayName === remote.displayName &&
-          Boolean(local.deleted) === Boolean(remote.deleted);
-
-        if (sameContent) {
-          const winner = local.version >= remote.version ? local : remote;
-          this.store.writeRemotePersonaRaw(winner);
-          state.remotePersonaVersions[id] = winner.version;
-          remoteEtags[id] = actualRemoteEtag;
-        } else if (remote.updatedAt >= local.updatedAt) {
-          const snapPath = this.store.writePersonaSnapshot(local, "conflict-local");
-          this.store.writeRemotePersonaRaw(remote);
-          state.remotePersonaVersions[id] = remote.version;
-          remoteEtags[id] = actualRemoteEtag;
-          report.pulledPersonas += 1;
-          report.conflicts.push({ personaId: id, conflictSnapshotPath: snapPath });
-        } else {
-          const snapPath = this.store.writePersonaSnapshot(remote, "conflict-remote");
-          await this.backupRemotePersona(remote);
-          const bumped: PersonaCard = {
-            ...local,
-            version: Math.max(local.version, remote.version) + 1
-          };
-          this.store.writeRemotePersonaRaw(bumped);
-          const res = await this.pushPersona(bumped);
-          state.remotePersonaVersions[id] = bumped.version;
-          remoteEtags[id] = res.etag;
-          report.pushedPersonas += 1;
-          report.conflicts.push({ personaId: id, conflictSnapshotPath: snapPath });
-        }
-      } else {
-        // Both unchanged relative to baseVersion; cache ETag for future zero-GET skips
-        remoteEtags[id] = actualRemoteEtag;
+        continue;
       }
+
+      let next = local;
+      if (remoteChanged || !digests[id]) {
+        // Concurrent changes, including same-version edits. Preserve both inputs and
+        // never grant an autonomous permission that either side has withheld.
+        const preferRemote = remote.updatedAt >= local.updatedAt;
+        const winner = preferRemote ? remote : local;
+        const other = preferRemote ? local : remote;
+        const snapPath = this.store.writePersonaSnapshot(other, preferRemote ? "conflict-local" : "conflict-remote");
+        report.conflicts.push({ personaId: id, conflictSnapshotPath: snapPath });
+        next = { ...winner, version: Math.max(local.version, remote.version) + 1 };
+        const winningGrant = resolveAutoMemoryPermission(winner);
+        const otherGrant = resolveAutoMemoryPermission(other);
+        if ((winningGrant.effectiveEnabled && !otherGrant.effectiveEnabled) ||
+            (winningGrant.needsConfirmation && (otherGrant.explicitlyDisabled || otherGrant.conflict))) {
+          next.autoMemory = other.autoMemory;
+          next.memoryPolicy = other.memoryPolicy;
+        }
+        if (winner.relationshipPolicy?.enabled && !other.relationshipPolicy?.enabled) {
+          next.relationshipPolicy = { enabled: false };
+        }
+        if (winner === local) this.store.writePersonaSnapshot(local, "pre-merge");
+      }
+      if (next === local && local.version <= baseVersion) next = { ...local, version: baseVersion + 1 };
+      await this.backupRemotePersona(remote);
+      if (!isDeepStrictEqual(this.store.getPersona(id), local)) throw new ObjectStoragePreconditionError(remoteObj.key);
+      const res = await this.pushPersona(next, actualRemoteEtag);
+      if (!isDeepStrictEqual(this.store.getPersona(id), local)) throw new ObjectStoragePreconditionError(remoteObj.key);
+      if (next !== local) this.store.writeRemotePersonaRaw(next);
+      digests[id] = digest(next);
+      state.remotePersonaVersions[id] = next.version;
+      remoteEtags[id] = res.etag;
+      report.pushedPersonas += 1;
     }
 
     state.remotePersonaEtags = remoteEtags;
@@ -329,12 +342,19 @@ export class CloudSyncEngine {
     }
   }
 
-  private async pushPersona(card: PersonaCard): Promise<{ etag: string }> {
+  private async pushPersona(card: PersonaCard, etag?: string): Promise<{ etag: string }> {
     return this.storage.putObject(
       `personas/${card.id}/profile.json`,
       JSON.stringify(card, null, 2),
-      "application/json"
-    );
+      "application/json",
+      etag ? { ifMatch: etag } : { ifNoneMatch: "*" }
+    ).catch((error) => {
+      if (error instanceof ObjectStoragePreconditionError) {
+        this.store.writePersonaSnapshot(card, "conditional-conflict");
+      }
+      // Do not advance the sync base. Next sync will re-read and reconcile.
+      throw error;
+    });
   }
 
   private async backupRemotePersona(remote: PersonaCard): Promise<void> {

@@ -1,3 +1,4 @@
+import { resolveAutoMemoryPermission } from "../../types.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -7,7 +8,7 @@ import type { ContextInjectMode, DeviceTonePreset, MemoryLayer, MemorySource, Pe
 import { decodePairingCode } from "../../storage/config.js";
 import { isValidPersonaId } from "../../storage/paths.js";
 import { VaultStore } from "../../storage/vault-store.js";
-import { S3ObjectStorage } from "../../sync/object-storage.js";
+import { ObjectStoragePreconditionError, S3ObjectStorage } from "../../sync/object-storage.js";
 import {
   PWA_CONFIG_REL_KEY,
   PwaConfigError,
@@ -439,6 +440,8 @@ async function getPwaConfigView(): Promise<Record<string, unknown>> {
         const loaded = await loadPwaRuntimeConfig(storage, cfg.pwaConfigKey);
         if (loaded) {
           runtime = loaded.config;
+          const allowed = runtime.features?.allowAutoMemoryCard !== false;
+          if (cfg.allowAutoMemoryCard !== allowed) store.updateConfig({ allowAutoMemoryCard: allowed });
           const remoteUrl = loaded.config.pwaUrl?.trim();
           if (remoteUrl && remoteUrl !== cfg.pwaUrl) {
             store.updateConfig({ pwaUrl: remoteUrl });
@@ -583,12 +586,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
   // ---- Personas ----
   if (method === "GET" && pathname === "/api/personas") {
+    const globalEnabled = store.getConfig().allowAutoMemoryCard !== false;
     return sendJson(res, 200, {
       ok: true,
       activePersonaId: store.getConfig().activePersonaId,
       workspaceBindings: store.getConfig().workspaceBindings,
       devicePersonaSettings: store.getConfig().devicePersonaSettings ?? {},
-      personas: store.listPersonas()
+      globalEnabled,
+      personas: store.listPersonas().map((p) => ({
+        ...p, permission: resolveAutoMemoryPermission(p, globalEnabled), granted: resolveAutoMemoryPermission(p).effectiveEnabled
+      }))
     });
   }
 
@@ -603,6 +610,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       avatarAssetId?: string;
       tags?: string[];
       autoMemory?: PersonaAutoMemoryConfig;
+      relationshipPolicy?: { enabled: boolean };
+      expectedVersion?: number;
     }>(req);
     if (!body.name || !body.systemPrompt) {
       return sendError(res, 400, "name and systemPrompt are required.");
@@ -612,6 +621,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         return sendError(res, 400, "Invalid id.");
       }
       if (body.id.trim() !== "") requireValidPersonaId(body.id, "id");
+    }
+    if (body.id && body.expectedVersion !== undefined && store.getPersona(body.id)?.version !== body.expectedVersion) {
+      return sendError(res, 409, "人设已更新，请刷新后重试");
     }
     const persona = store.savePersona(body);
     return sendJson(res, 200, { ok: true, persona });
@@ -634,6 +646,26 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       body.avatarAssetId === null ? null : (body.avatarAssetId || undefined);
     const persona = store.setPersonaAvatar(id, avatarAssetId);
     return sendJson(res, 200, { ok: true, persona });
+  }
+
+  if (method === "POST" && pathname === "/api/personas/confirm-memory") {
+    const { ids, enabled } = await readJsonBody<{ ids: string[]; enabled: boolean }>(req);
+    if (!Array.isArray(ids)) return sendError(res, 400, "请选择待确认人设");
+    if (typeof enabled !== "boolean") return sendError(res, 400, "请选择开启或保持关闭自动记忆");
+    const confirmed = [];
+    for (const id of ids) {
+      const card = store.getPersona(requireValidPersonaId(id));
+      if (!card || card.deleted || !resolveAutoMemoryPermission(card).needsConfirmation) continue;
+      store.savePersona({ ...card, autoMemory: { enabled, sensitivity: "balanced" } });
+      confirmed.push(card.id);
+    }
+    return sendJson(res, 200, { ok: true, confirmed });
+  }
+
+  if (method === "POST" && pathname === "/api/personas/undo-relationship") {
+    const { id, version } = await readJsonBody<{ id: string; version: number }>(req);
+    if (store.getPersona(requireValidPersonaId(id))?.version !== version) return sendError(res, 409, "请刷新人设后重试");
+    return sendJson(res, 200, { ok: true, persona: store.undoPersonaRelationship(id) });
   }
 
   const personaRelMatch = pathname.match(/^\/api\/personas\/([^/]+)\/relationship$/);
@@ -1358,6 +1390,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       PwaRuntimeConfigUpdate & {
         config?: PwaRuntimeConfigUpdate;
         runtimeConfig?: PwaRuntimeConfigUpdate;
+        expectedUpdatedAt?: string;
       }
     >(req);
     const update = body.config ?? body.runtimeConfig ?? body;
@@ -1370,9 +1403,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       deviceId: cfg.deviceId,
       pwaUrl: cfg.pwaUrl
     });
+    let etag: string | undefined;
     try {
       const loaded = await loadPwaRuntimeConfig(storage, masterKey);
-      if (loaded) existing = loaded.config;
+      if (loaded) {
+        existing = loaded.config;
+        etag = loaded.etag;
+        if (body.expectedUpdatedAt && body.expectedUpdatedAt !== existing.updatedAt) {
+          return sendError(res, 409, "云端配置已变化，请刷新后重新确认权限");
+        }
+      }
     } catch (err) {
       throw new PwaConfigError(
         `Cannot update PWA config: ${err instanceof Error ? err.message : String(err)}`,
@@ -1384,8 +1424,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       newPassword: typeof body.newPassword === "string" ? body.newPassword : update.newPassword,
       clearPassword: body.clearPassword === true || update.clearPassword === true
     });
-    await savePwaRuntimeConfig(storage, masterKey, updated);
-    store.updateConfig({ pwaUrl: updated.pwaUrl || undefined });
+    await savePwaRuntimeConfig(storage, masterKey, updated, etag ? { ifMatch: etag } : { ifNoneMatch: "*" });
+    store.updateConfig({ pwaUrl: updated.pwaUrl || undefined, allowAutoMemoryCard: updated.features.allowAutoMemoryCard });
     return sendJson(res, 200, { ok: true, ...(await getPwaConfigView()) });
   }
 
@@ -1409,7 +1449,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       updatedAt: new Date().toISOString(),
       updatedByDevice: cfg.deviceId
     };
-    await savePwaRuntimeConfig(storage, masterKey, updated);
+    await savePwaRuntimeConfig(storage, masterKey, updated, { ifMatch: loaded.etag });
     return sendJson(res, 200, { ok: true, config: redactPwaRuntimeConfig(updated) });
   }
 
@@ -1859,10 +1899,12 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }>(req);
     const cfg = store.getConfig();
     let savedConfig: PwaRuntimeConfig | null = null;
+    let savedEtag: string | undefined;
     if (cfg.s3 && cfg.pwaConfigKey?.trim()) {
       try {
-        savedConfig =
-          (await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey))?.config ?? null;
+        const loaded = await loadPwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey);
+        savedConfig = loaded?.config ?? null;
+        savedEtag = loaded?.etag;
       } catch {
         savedConfig = null;
       }
@@ -1940,7 +1982,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (
       body.saveToProfile &&
       linkedProfile &&
-      savedConfig &&
+      savedConfig && savedEtag &&
       cfg.s3 &&
       cfg.pwaConfigKey?.trim() &&
       result.liveCount > 0
@@ -1958,7 +2000,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         updatedAt: now,
         updatedByDevice: cfg.deviceName || cfg.deviceId
       };
-      await savePwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey, nextConfig);
+      await savePwaRuntimeConfig(new S3ObjectStorage(cfg.s3), cfg.pwaConfigKey, nextConfig, { ifMatch: savedEtag });
       updatedConfig = redactPwaRuntimeConfig(nextConfig);
     }
 
@@ -1982,7 +2024,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const migrated = importExistingApiProfilesFromConfig(loaded.config);
     if (migrated.importedCount > 0 || migrated.boundSlots > 0) {
       migrated.config.updatedByDevice = cfg.deviceName || cfg.deviceId;
-      await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, migrated.config);
+      await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, migrated.config, { ifMatch: loaded.etag });
     }
     return sendJson(res, 200, {
       ok: true,
@@ -2098,7 +2140,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       existing?.config ?? createDefaultPwaRuntimeConfig({ deviceId: cfg.deviceName || cfg.deviceId }),
       { deviceId: cfg.deviceName || cfg.deviceId }
     );
-    await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, updated);
+    await savePwaRuntimeConfig(storage, cfg.pwaConfigKey, updated, existing ? { ifMatch: existing.etag } : { ifNoneMatch: "*" });
     return sendJson(res, 200, {
       ok: true,
       config: redactPwaRuntimeConfig(updated),
@@ -2118,8 +2160,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return sendError(res, 400, "尚未在 R2 保存 PWA 加密运行时配置。");
     }
     const personas = store.listPersonas();
-    const activeId = body.personaId?.trim() || cfg.activePersonaId || personas[0]?.id;
-    const persona = personas.find((p) => p.id === activeId) || personas[0];
+    const activeId = body.personaId?.trim() || loaded.config.webPush?.activePersonaId || cfg.activePersonaId;
+    const persona = personas.find((p) => p.id === activeId);
+    if (!persona) return sendError(res, 404, "推送目标不存在或已删除");
     const title = persona?.displayName || persona?.name || "CloudSoul";
     const textBody =
       typeof body.message === "string" && body.message.trim()
@@ -2248,9 +2291,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname.startsWith("/api/")) {
-    handleApi(req, res, url).catch((err) =>
-      sendError(res, err instanceof PwaConfigError ? err.statusCode : 500, err)
-    );
+    handleApi(req, res, url).catch((err) => {
+      if (err instanceof ObjectStoragePreconditionError) {
+        return sendError(res, 409, "云端数据已被其他设备修改，请刷新后重试。");
+      }
+      sendError(res, err instanceof PwaConfigError ? err.statusCode : 500, err);
+    });
     return;
   }
 

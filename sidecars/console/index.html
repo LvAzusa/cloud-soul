@@ -815,6 +815,10 @@
                   </select>
                 </label>
               </div>
+              <details>
+                <summary>通知隐私与后台模型用途授权</summary>
+                <div class="policy-controls" id="policyControls"></div>
+              </details>
               <div id="pwaWebPushVapidState" class="info-bar">尚未生成 VAPID 推送密钥对。点击下方按钮一键生成并加密保存到 R2，然后在手机 PWA「我的」页开启订阅。</div>
               <div class="row" style="gap:6px;flex-wrap:wrap">
                 <button id="btnGenerateVapidKeys" type="button" class="btn-secondary btn-sm">一键生成 VAPID 密钥对</button>
@@ -1203,7 +1207,7 @@
           <label class="switch pwa-feature-switch">
             <input id="pwaAllowAutoMemory" type="checkbox" />
             <span class="switch-track"></span>
-            <span>允许手机端自主写入记忆卡</span>
+            <span>全局允许自动记忆（桌面与手机）</span>
           </label>
           <label class="switch pwa-feature-switch">
             <input id="pwaAllowImageUpload" type="checkbox" />

@@ -1,3 +1,6 @@
+import { BackgroundPolicyError, backgroundEndpoints, reserveBackgroundCall } from "./background-policy.ts";
+import type { BackgroundPurpose } from "./config.ts";
+import { resolveAutoMemoryPermission } from "./vault.ts";
 import {
   createDefaultPwaRetryPolicy,
   enabledLlmEndpoints,
@@ -706,7 +709,9 @@ export function buildStickerInstruction(
 }
 
 export function buildExpressionStyleSection(
-  expression?: PwaExpressionConfig | null
+  expression?: PwaExpressionConfig | null,
+  autoMemory = true,
+  preferences?: HydratedVault["persona"]["autoMemory"]
 ): string {
   if (!expression) return "";
   const lines: string[] = [];
@@ -719,14 +724,18 @@ export function buildExpressionStyleSection(
       "- Stage Directions: Use vivid, delicate parenthetical actions, expressions, and vocal tone cues so the companion feels lively and close."
     );
   }
-  if (expression.autoMemorySensitivity === "low") {
+  const sensitivity = preferences?.sensitivity ?? expression.autoMemorySensitivity;
+  if (autoMemory && sensitivity === "low") {
     lines.push(
       "- Auto Memory Threshold: Only emit <cloud_soul_memory> for major milestones, core preferences, or explicit promises."
     );
-  } else if (expression.autoMemorySensitivity === "medium") {
+  } else if (autoMemory && (sensitivity === "medium" || sensitivity === "balanced")) {
     lines.push(
       "- Auto Memory Threshold: Emit <cloud_soul_memory> for notable preferences, shared plans, or warm moments."
     );
+  }
+  if (autoMemory && preferences?.customCriteria?.trim()) {
+    lines.push("- Auto Memory Focus: " + preferences.customCriteria.trim().slice(0, 2000));
   }
   if (lines.length === 0) return "";
   return ["## Expression Preferences (internal)", ...lines].join("\n");
@@ -993,6 +1002,7 @@ export function parseMemoryProposal(input: unknown): MemoryProposal | null {
     }
   }
   if (!isRecord(raw)) return null;
+  if (raw.layer === "core") return null;
   const content = typeof raw.content === "string" ? raw.content.trim() : "";
   if (!content) return null;
   const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : `${localStamp()} 对话中的回忆`;
@@ -1025,6 +1035,11 @@ export function parseMemoryProposal(input: unknown): MemoryProposal | null {
  * tags never reach the displayed chat; completed blocks are collected as proposals.
  */
 export class MemoryTagFilter {
+  private readonly enabled: boolean;
+  constructor(enabled = true) {
+    this.enabled = enabled;
+  }
+
   private pending = "";
   private collecting = false;
   private dropping = false;
@@ -1091,7 +1106,8 @@ export class MemoryTagFilter {
       if (openIdx !== -1) {
         out += this.pending.slice(0, openIdx);
         this.pending = this.pending.slice(openIdx + MEMORY_OPEN_TAG.length);
-        this.collecting = true;
+        this.collecting = this.enabled;
+        this.dropping = !this.enabled;
         this.memoryBuffer = "";
         continue;
       }
@@ -1292,8 +1308,8 @@ export function orderCandidateEndpoints(
  * 3. Primary endpoint as last resort.
  * Healthy (non-cooling) endpoints are preferred ahead of cooling endpoints.
  */
-export function orderSummaryEndpoints(config: PwaRuntimeConfig): PwaLlmEndpoint[] {
-  const enabled = enabledLlmEndpoints(config);
+export function orderSummaryEndpoints(config: PwaRuntimeConfig, purpose: BackgroundPurpose = "rolling_summary"): PwaLlmEndpoint[] {
+  const enabled = backgroundEndpoints(config, purpose);
   const ordered: PwaLlmEndpoint[] = [];
   const add = (endpoint: PwaLlmEndpoint | undefined) => {
     if (endpoint && !ordered.some((e) => e.id === endpoint.id)) ordered.push(endpoint);
@@ -1326,6 +1342,7 @@ type AttemptOutcome =
   | { kind: "aborted" };
 
 interface AttemptContext {
+  autoMemory: boolean;
   endpoint: PwaLlmEndpoint;
   policy: PwaRetryPolicy;
   messages: Array<Record<string, unknown>>;
@@ -1426,7 +1443,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
         model: endpoint.model
       });
     };
-    const filter = new MemoryTagFilter();
+    const filter = new MemoryTagFilter(ctx.autoMemory);
     const stickerAliasMap = new Map<string, string>();
     if (ctx.stickerCatalog) {
       for (const item of ctx.stickerCatalog.values()) {
@@ -1464,6 +1481,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
     const collectedProposals: MemoryProposal[] = [];
     const emitProposals = () => {
       for (const proposal of filter.takeProposals()) {
+        if (!ctx.autoMemory) continue;
         if (ctx.onAutoSaveMemory) {
           collectedProposals.push(proposal);
         } else {
@@ -1573,8 +1591,9 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
             } else {
               send({ type: "memory_proposal", proposal });
             }
-          } catch {
-            send({ type: "memory_proposal", proposal });
+          } catch (error) {
+            const needsProposal = (error as { code?: string })?.code === "USER_MEMORY_PROTECTED";
+            send({ type: "memory_proposal", proposal, needsProposal });
           }
         }
       }
@@ -1703,7 +1722,6 @@ export async function streamCompatibleChat(
       : fullIncomingHistory.slice(-MAX_CONTEXT_WINDOW_MESSAGES);
 
   const expression = resolveExpressionConfig(config);
-  const expressionSection = buildExpressionStyleSection(expression);
   const stickerList = extractStickerCatalog(vault.assets);
   const stickerCatalog = new Map(stickerList.map((item) => [item.id, item]));
   const outfitSection = buildOutfitPromptSection(options?.outfit, vault.assets);
@@ -1712,17 +1730,16 @@ export async function streamCompatibleChat(
   const recentGroupsSection = buildRecentGroupDigestsSection(options?.recentGroupDigests);
   const stickerSection = buildStickerInstruction(stickerList, expression.stickerProbability);
 
-  const autoMemory =
-    config.features.allowAutoMemoryCard !== false &&
-    body.autoMemoryEnabled !== false &&
-    vault.persona.memoryPolicy?.autoMemoryEnabled !== false;
+  const autoMemory = resolveAutoMemoryPermission(
+    vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
+  ).effectiveEnabled;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
   // Static-first ordering maximizes automatic prefix prompt caching across turns.
   const systemPrompt = [
     buildPersonaSystemPrompt(vault),
     socialLinksSection,
-    expressionSection,
+    buildExpressionStyleSection(expression, autoMemory, vault.persona.autoMemory),
     stickerSection,
     autoMemory ? buildAutoMemoryInstruction() : "",
     outfitSection,
@@ -1792,6 +1809,7 @@ export async function streamCompatibleChat(
               runSignal: runAbort.signal,
               stream: true,
               stickerCatalog,
+              autoMemory,
               onAutoSaveMemory: autoMemory ? options?.onAutoSaveMemory : undefined,
               buildDoneExtras: (finalText) => {
                 if (!options?.onCompleted || !finalText.trim()) return undefined;
@@ -1803,7 +1821,7 @@ export async function streamCompatibleChat(
                 };
                 completedHistory = [...fullIncomingHistory, assistantMsg];
                 plannedAfterTurn = planRollingSummary(completedHistory, effectiveSummaryInput);
-                return plannedAfterTurn.shouldSummarize
+                return plannedAfterTurn.shouldSummarize && backgroundEndpoints(config, "rolling_summary").length > 0
                   ? { rollingSummaryScheduled: true }
                   : undefined;
               }
@@ -1917,7 +1935,7 @@ export async function streamCompatibleChat(
 async function requestCompletionText(
   config: PwaRuntimeConfig,
   messages: Array<Record<string, unknown>>,
-  options?: { endpoints?: PwaLlmEndpoint[] }
+  options?: { endpoints?: PwaLlmEndpoint[]; purpose?: BackgroundPurpose }
 ): Promise<{ content: string; endpoint: PwaLlmEndpoint }> {
   const policy = clampRetryPolicy(config.llm.retryPolicy);
   const candidates = options?.endpoints ?? orderCandidateEndpoints(config);
@@ -1927,6 +1945,7 @@ async function requestCompletionText(
   for (const endpoint of candidates) {
     let retryableFailure = false;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (options?.purpose) await reserveBackgroundCall(config, options.purpose, endpoint.id);
       const controller = new AbortController();
       let didTimeout = false;
       const timer = setTimeout(() => {
@@ -1935,6 +1954,7 @@ async function requestCompletionText(
       }, policy.requestTimeoutMs);
       try {
         const res = await fetch(buildCompletionsUrl(endpoint.baseUrl), {
+          ...(options?.purpose ? { redirect: "error" as const } : {}),
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -2458,7 +2478,7 @@ export async function generateRollingSummary(
     localTime
   );
   const { content, endpoint } = await requestCompletionText(config, promptMessages, {
-    endpoints: candidates
+    endpoints: candidates, purpose: "rolling_summary"
   });
   let cleaned = content.trim();
   const fenced = cleaned.match(/^```(?:\w+)?\s*([\s\S]*?)\s*```$/);
@@ -2572,14 +2592,14 @@ export async function generateDailyStatus(
     outfit?: PersonaOutfit | null;
   }
 ): Promise<PersonaDailyStatus> {
-  const candidates = orderSummaryEndpoints(config);
+  const candidates = orderSummaryEndpoints(config, "daily_status");
   if (candidates.length === 0) {
     return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
   }
 
   const persona = vault.persona;
   const personaName = persona.displayName || persona.name || "TA";
-  const recentJournals = [...vault.memories.filter((m) => !m.archived && m.layer === "journal")]
+  const recentJournals = config.backgroundPolicy?.allowJournalContext !== true ? "" : [...vault.memories.filter((m) => !m.archived && m.layer === "journal")]
     .sort((a, b) => {
       const ka = /^\d{4}-\d{2}-\d{2}/.test(a.title) ? a.title : a.createdAt;
       const kb = /^\d{4}-\d{2}-\d{2}/.test(b.title) ? b.title : b.createdAt;
@@ -2622,7 +2642,7 @@ export async function generateDailyStatus(
         { role: "system", content: system },
         { role: "user", content: user }
       ],
-      { endpoints: candidates }
+      { endpoints: candidates, purpose: "daily_status" }
     );
     const slots = parseDailyStatusSlots(content);
     if (!slots) {
@@ -2639,7 +2659,8 @@ export async function generateDailyStatus(
       endpointId: endpoint.id,
       model: endpoint.model
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof BackgroundPolicyError) throw err;
     return buildFallbackDailyStatus(vault, input.date, input.timezoneOffsetMinutes, input.outfit);
   }
 }
@@ -3058,14 +3079,14 @@ export async function generateProactivePushMessage(
   const dailyLine = options?.dailyStatus?.slots?.[slotKey]?.trim() || "";
   const personaName = vault.persona.displayName || vault.persona.name;
 
-  const recentJournals = vault.memories
+  const recentJournals = config.backgroundPolicy?.allowJournalContext !== true ? "" : vault.memories
     .filter((m) => !m.archived && m.layer === "journal")
     .slice(0, 3)
     .map((m) => `- ${m.title}: ${m.content.slice(0, 120)}`)
     .join("\n");
 
   const fallbackText = buildFallbackProactiveMessage(personaName, slotLabel, dailyLine);
-  const endpoints = orderSummaryEndpoints(config);
+  const endpoints = orderSummaryEndpoints(config, "proactive");
   if (endpoints.length === 0) {
     return { text: fallbackText, preview: fallbackText.slice(0, 110), source: "fallback" };
   }
@@ -3094,7 +3115,9 @@ export async function generateProactivePushMessage(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 14_000);
     try {
+      await reserveBackgroundCall(config, "proactive", ep.id);
       const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
+        redirect: "error",
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -3130,7 +3153,8 @@ export async function generateProactivePushMessage(
           model: ep.model
         };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof BackgroundPolicyError) throw err;
       // Try next candidate endpoint
     } finally {
       clearTimeout(timer);

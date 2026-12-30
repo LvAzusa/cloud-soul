@@ -3158,8 +3158,7 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
         ...(endpointOverride || state.endpointChoice
           ? { endpointId: endpointOverride || state.endpointChoice }
           : {}),
-        localTime: new Date().toLocaleString("zh-CN", { hour12: false }),
-        autoMemoryEnabled: true
+        localTime: new Date().toLocaleString("zh-CN", { hour12: false })
       })
     });
 
@@ -6210,6 +6209,7 @@ function renderPersonaHeader() {
 }
 
 function renderAll() {
+  renderPersonaPermissions();
   renderPersonaHeader();
   renderPersonaSelector();
   renderChatAll();
@@ -7128,6 +7128,8 @@ function setupEvents() {
       return;
     }
     if (memorySubmitInFlight) return;
+    const touchesCore = layer === "core" || state.vault?.memories?.some((m) => m.id === state.editingMemoryId && m.layer === "core");
+    if (touchesCore && !window.confirm("核心记忆属于高敏感内容，会长期影响人设回复并同步到其他设备。确认手动写入？")) return;
     memorySubmitInFlight = true;
     const submitBtn = document.getElementById("btnSubmitMemory");
     submitBtn.disabled = true;
@@ -7140,6 +7142,7 @@ function setupEvents() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           personaId: targetPid,
+          confirmCore: touchesCore,
           ...(state.editingMemoryId ? { id: state.editingMemoryId } : {}),
           title,
           content,
@@ -7995,6 +7998,128 @@ function isStandaloneMode() {
   );
 }
 
+function policyFields(policy = {}, endpoints, privacyMode) {
+  const purposes = {
+    proactive: "主动问候", daily_status: "每日状态", rolling_summary: "私聊滚动摘要",
+    group_director: "群聊发言调度", group_summary: "群聊摘要", social_evolution: "关系网总结", dreaming: "梦境"
+  };
+  const check = (id, label) => `<label><input id="${id}" type="checkbox" ${policy[id] === true ? "checked" : ""}>${label}</label>`;
+  return `<label>锁屏通知
+    <select id="privacyMode">
+      <option value="private">私密 · 仅显示 CloudSoul</option>
+      <option value="persona_only" ${privacyMode === "persona_only" ? "selected" : ""}>仅人设名</option>
+      <option value="preview" ${privacyMode === "preview" ? "selected" : ""}>显示人设名与正文预览</option>
+    </select></label>
+    <label><input id="backgroundEnabled" type="checkbox" ${policy.enabled === true ? "checked" : ""}>允许后台调用模型</label>
+    ${check("allowJournalContext", "允许主动问候和每日状态引用私人手记")}
+    ${check("allowGroupContext", "允许后台处理群聊内容")}
+    <label>每天最多调用 <input type="number" min="0" max="10000" id="maxDailyCalls" value="${Number(policy.maxDailyCalls ?? 50)}"> 次</label>
+    <small>按 UTC 日期计数，含重试。每项仅允许勾选的端点，留空即暂停。</small>
+    ${Object.entries(purposes).map(([purpose, label]) => `<fieldset data-purpose="${purpose}"><legend>${label}</legend>
+      ${endpoints.map((ep) => `<label><input type="checkbox" value="${escapeHtml(ep.id)}"
+        ${policy.allowedEndpointIds?.[purpose]?.includes(ep.id) ? "checked" : ""}>
+        ${escapeHtml(ep.name)} · ${escapeHtml(ep.model || ep.id)}${ep.enabled === false ? "（已停用）" : ""}</label>`).join("")}
+    </fieldset>`).join("")}`;
+}
+
+function readPolicyFields(root) {
+  const allowedEndpointIds = {};
+  for (const field of root.querySelectorAll("[data-purpose]")) {
+    allowedEndpointIds[field.dataset.purpose] = Array.from(field.querySelectorAll("input:checked"), (el) => el.value);
+  }
+  return {
+    enabled: root.querySelector("#backgroundEnabled").checked,
+    allowJournalContext: root.querySelector("#allowJournalContext").checked,
+    allowGroupContext: root.querySelector("#allowGroupContext").checked,
+    maxDailyCalls: Number(root.querySelector("#maxDailyCalls").value),
+    allowedEndpointIds
+  };
+}
+
+function renderPersonaPermissions() {
+  const root = document.getElementById("personaPermissions");
+  if (!root) return;
+  const pending = state.personas.filter((p) => p.permission?.needsConfirmation);
+  root.innerHTML = `<small>人设授权由桌面审批并同步后生效。关系更新每次最多调整 5 点亲密度，可在桌面查看并撤销。</small>
+    ${pushUiState.server?.globalEnabled === false ? "<strong>手机全局自动记忆已关闭</strong>" : ""}
+    ${pending.length ? `<button type="button" class="btn-secondary btn-sm" data-policy="batch">批量申请开启自动记忆（${pending.length} 位待确认）</button>` : ""}
+    ${state.personas.map((p, index) => {
+      const conflict = p.permission?.conflict;
+      const granted = !conflict && (p.autoMemory?.enabled ?? p.legacyEnabled) === true;
+      const status = p.permission?.needsConfirmation ? "暂停 · 待确认" : conflict ? "新旧权限冲突 · 已禁止" :
+        p.permission?.effectiveEnabled ? "生效中" : "已关闭";
+      return `<fieldset><legend>${escapeHtml(p.displayName || p.name)}</legend>
+        <span>自动记忆 · ${status}</span>
+        <button class="btn-secondary btn-sm" type="button" data-policy="autoMemory" data-index="${index}" data-enabled="${!granted}">
+          ${granted ? "申请关闭" : "确认并申请开启"}自动记忆</button>
+        <span>自主关系更新 · ${p.relationshipPolicy?.enabled ? "开启" : "关闭"}</span>
+        <button class="btn-secondary btn-sm" type="button" data-policy="relationshipPolicy" data-index="${index}" data-enabled="${!p.relationshipPolicy?.enabled}">
+          申请${p.relationshipPolicy?.enabled ? "关闭" : "开启"}自主关系更新</button>
+      </fieldset>`;
+    }).join("")}`;
+  root.onclick = async (event) => {
+    const btn = event.target.closest("[data-policy]");
+    if (!btn || btn.disabled) return;
+    const batch = btn.dataset.policy === "batch";
+    const targets = batch ? pending : [state.personas[Number(btn.dataset.index)]];
+    if (!window.confirm(`向桌面提交 ${targets.length} 位人设的权限修改申请？`)) return;
+    btn.disabled = true;
+    let submitted = 0;
+    let pendingCount = 0;
+    try {
+      for (const p of targets) {
+        const field = batch ? "autoMemory" : btn.dataset.policy;
+        const enabled = batch || btn.dataset.enabled === "true";
+        const res = await api("/api/approvals", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ personaId: p.id, action: "persona.update", targetId: p.id, payload: { [field]: { enabled } } })
+        });
+        if (!res.ok) throw new Error(await errorText(res, "申请失败"));
+        if ((await res.json()).deduped) pendingCount++;
+        else submitted++;
+      }
+      showToast(`已提交 ${submitted} 项，等待桌面审批` + (pendingCount ? `，另有 ${pendingCount} 位已有待审修改，请先处理` : ""));
+    } catch (err) { showToast(`已提交 ${submitted} 项，${err.message}`); }
+    finally { btn.disabled = false; }
+  };
+}
+
+function renderMobilePolicies(srv) {
+  const root = document.getElementById("policyControls");
+  if (!root) return;
+  const devices = (Array.isArray(srv.devices) ? srv.devices : []).map((d) => {
+    const p = state.personas.find((item) => item.id === d.personaId);
+    return `<div>${escapeHtml(d.deviceLabel)} · ${escapeHtml(p?.displayName || d.personaId || "未绑定，需重新确认")}</div>`;
+  }).join("");
+  root.innerHTML = `<strong>已订阅设备与人设</strong>${devices || "<small>暂无订阅</small>"}
+    <button class="btn-secondary btn-sm" type="button" id="rebindPush">将本机绑定到当前人设</button>
+    ${policyFields(srv.backgroundPolicy, Array.isArray(srv.endpoints) ? srv.endpoints : [], srv.privacyMode)}
+    ${srv.canEditPolicies ? '<button class="btn-secondary" type="button" id="saveMobilePolicies">加密保存通知与后台权限</button>' :
+      "<small>请从桌面启用 PWA 登录保护后再修改，或直接在桌面配置。</small>"}`;
+  const rebind = root.querySelector("#rebindPush");
+  rebind.disabled = !srv.vapidPublicKey || !("serviceWorker" in navigator && "PushManager" in window && "Notification" in window);
+  rebind.onclick = () => toggleWebPushSubscription(true);
+  if (!srv.canEditPolicies) {
+    root.querySelectorAll("input, select").forEach((el) => { el.disabled = true; });
+    return;
+  }
+  root.querySelector("#saveMobilePolicies").onclick = async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/config/policies", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ updatedAt: srv.updatedAt, privacyMode: root.querySelector("#privacyMode").value,
+          backgroundPolicy: readPolicyFields(root) })
+      });
+      if (!res.ok) throw new Error(await errorText(res, "保存失败"));
+      await loadPushStatus();
+      showToast("通知与后台权限已加密保存");
+    } catch (err) { showToast(err.message); }
+    finally { btn.disabled = false; }
+  };
+}
+
 function renderPushSettingsUi() {
   const pill = document.getElementById("pushStatusPill");
   const statusText = document.getElementById("pushStatusText");
@@ -8075,6 +8200,8 @@ async function loadPushStatus() {
     const res = await api("/api/push/status");
     if (res.ok) {
       pushUiState.server = await res.json();
+      renderMobilePolicies(pushUiState.server);
+      renderPersonaPermissions();
     }
   } catch {
     // ignore transient error

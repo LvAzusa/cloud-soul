@@ -22,12 +22,24 @@ export interface RemoteObjectData {
   contentType?: string;
 }
 
+export interface ObjectWriteConditions {
+  ifMatch?: string;
+  ifNoneMatch?: string;
+}
+
+export class ObjectStoragePreconditionError extends Error {
+  constructor(readonly key: string) {
+    super("Object changed during write: " + key);
+    this.name = "ObjectStoragePreconditionError";
+  }
+}
+
 export interface ObjectStorageAdapter {
   testConnection(): Promise<{ ok: boolean; latencyMs: number; message: string }>;
   listObjects(subPrefix: string): Promise<RemoteObjectSummary[]>;
   headObject(relKey: string): Promise<{ exists: boolean; etag?: string; size?: number }>;
   getObject(relKey: string): Promise<RemoteObjectData | null>;
-  putObject(relKey: string, body: Buffer | string, contentType?: string): Promise<{ etag: string }>;
+  putObject(relKey: string, body: Buffer | string, contentType?: string, conditions?: ObjectWriteConditions): Promise<{ etag: string }>;
   deleteObject(relKey: string): Promise<void>;
 }
 
@@ -179,16 +191,24 @@ export class S3ObjectStorage implements ObjectStorageAdapter {
     }
   }
 
-  async putObject(relKey: string, body: Buffer | string, contentType?: string): Promise<{ etag: string }> {
+  async putObject(relKey: string, body: Buffer | string, contentType?: string, conditions?: ObjectWriteConditions): Promise<{ etag: string }> {
     const buffer = typeof body === "string" ? Buffer.from(body, "utf8") : body;
     const resp = await this.client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
         Key: this.fullKey(relKey),
         Body: buffer,
-        ContentType: contentType
+        ContentType: contentType,
+        IfMatch: conditions?.ifMatch ? '"' + stripQuotes(conditions.ifMatch) + '"' : undefined,
+        IfNoneMatch: conditions?.ifNoneMatch
       })
-    );
+    ).catch((error) => {
+      if ([409, 412].includes(error?.$metadata?.httpStatusCode) ||
+          ["PreconditionFailed", "ConditionalRequestConflict"].includes(error?.name)) {
+        throw new ObjectStoragePreconditionError(relKey);
+      }
+      throw error;
+    });
     return { etag: stripQuotes(resp.ETag) };
   }
 

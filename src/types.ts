@@ -73,6 +73,7 @@ export interface LocalConfig {
   theme?: ThemeSettings;
   pwaConfigKey?: string;
   pwaUrl?: string;
+  allowAutoMemoryCard?: boolean;
 }
 
 export interface PersonaCard {
@@ -85,6 +86,9 @@ export interface PersonaCard {
   avatarAssetId?: string;
   tags: string[];
   autoMemory?: PersonaAutoMemoryConfig;
+  memoryPolicy?: { autoMemoryEnabled?: boolean; sensitivity?: string; notes?: string };
+  relationshipPolicy?: { enabled: boolean };
+  relationshipHistory?: Array<{ before?: PersonaRelationship; after: PersonaRelationship }>;
   relationship?: PersonaRelationship;
   version: number;
   updatedAt: string;
@@ -205,6 +209,7 @@ export interface SyncState {
   vaultManifestSynced?: boolean;
   remoteEventEtags: Record<string, string>;
   remotePersonaEtags?: Record<string, string>;
+  syncedPersonaDigests?: Record<string, string>;
   remoteHandoffEtags?: Record<string, string>;
   remoteGalleryConfigEtags?: Record<string, string>;
   remoteSocialGraphEtags?: Record<string, string>;
@@ -231,4 +236,96 @@ export interface PairingBundle {
   s3: S3Config;
   pwaConfigKey?: string;
   pwaUrl?: string;
+}
+
+/** Shared by the desktop and Worker. Only explicit profile grants can enable a write. */
+export function resolveAutoMemoryPermission(
+  persona: Pick<PersonaCard, "autoMemory" | "memoryPolicy" | "deleted">,
+  globalEnabled = true,
+  requestEnabled?: boolean
+) {
+  const current = persona.autoMemory?.enabled;
+  const legacy = persona.memoryPolicy?.autoMemoryEnabled;
+  const conflict = (current === true && legacy === false) || (current === false && legacy === true);
+  const explicitlyDisabled = current === false || legacy === false;
+  const needsConfirmation = !explicitlyDisabled && current !== true && legacy !== true;
+  return {
+    effectiveEnabled: !persona.deleted && globalEnabled === true && requestEnabled !== false && !explicitlyDisabled && !needsConfirmation,
+    explicitlyDisabled,
+    needsConfirmation,
+    conflict
+  };
+}
+
+export function memoryTitleKey(title: string): string {
+  return title.trim().replace(/^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?\s+/, "").trim().toLowerCase();
+}
+
+export type PushPrivacyMode = "private" | "persona_only" | "preview";
+export function pushPrivacyMode(value: unknown): PushPrivacyMode {
+  return value === "preview" || value === "persona_only" ? value : "private";
+}
+
+export function buildPushPayload(
+  mode: unknown,
+  message: { title: string; body: string; url: string; personaId?: string; sessionId?: string; tag?: string }
+) {
+  const privacyMode = pushPrivacyMode(mode);
+  if (privacyMode === "preview") return { ...message, privacyMode };
+  return {
+    privacyMode,
+    title: privacyMode === "persona_only" ? message.title : "CloudSoul",
+    body: "有一条新的陪伴消息。",
+    url: "/"
+  };
+}
+
+export function selectPushTargets<T extends { personaId?: string }>(all: T[], personaId?: string) {
+  return {
+    targets: all.filter((s) => Boolean(personaId) && s.personaId === personaId),
+    needsRebind: all.filter((s) => !s.personaId).length
+  };
+}
+
+export const backgroundPurposes = [
+  "proactive", "daily_status", "rolling_summary", "group_director", "group_summary", "social_evolution", "dreaming"
+] as const;
+export type BackgroundPurpose = typeof backgroundPurposes[number];
+export interface BackgroundModelPolicy {
+  enabled: boolean;
+  allowedEndpointIds: Partial<Record<BackgroundPurpose, string[]>>;
+  allowJournalContext: boolean;
+  allowGroupContext: boolean;
+  maxDailyCalls: number;
+}
+
+export function normalizeBackgroundPolicy(raw?: Partial<BackgroundModelPolicy>): BackgroundModelPolicy {
+  const allowedEndpointIds: BackgroundModelPolicy["allowedEndpointIds"] = {};
+  for (const purpose of backgroundPurposes) {
+    const ids = raw?.allowedEndpointIds?.[purpose];
+    if (Array.isArray(ids)) {
+      allowedEndpointIds[purpose] = [...new Set(ids.filter((id) => typeof id === "string" && id.trim() && id.length <= 128))];
+    }
+  }
+  return {
+    enabled: raw?.enabled === true,
+    allowedEndpointIds,
+    allowJournalContext: raw?.allowJournalContext === true,
+    allowGroupContext: raw?.allowGroupContext === true,
+    maxDailyCalls: raw?.maxDailyCalls === undefined ? 50 :
+      Number.isSafeInteger(raw.maxDailyCalls) ? Math.min(10000, Math.max(0, raw.maxDailyCalls)) : 0
+  };
+}
+
+/** A delayed Gone response must not delete a refreshed or rebound subscription. */
+export function sameSubscription(a: SubscriptionIdentity, b: SubscriptionIdentity) {
+  return a.id === b.id && a.endpoint === b.endpoint && a.personaId === b.personaId &&
+    a.updatedAt === b.updatedAt && a.keys?.p256dh === b.keys?.p256dh && a.keys?.auth === b.keys?.auth;
+}
+interface SubscriptionIdentity {
+  id: string;
+  endpoint: string;
+  personaId?: string;
+  updatedAt?: string;
+  keys: { p256dh: string; auth: string };
 }

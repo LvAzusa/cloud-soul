@@ -1,3 +1,5 @@
+import { ObjectStoragePreconditionError } from "./object-storage.js";
+import { buildPushPayload, selectPushTargets, sameSubscription } from "../types.js";
 /**
  * Pure WebCrypto RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) Web Push sender for Desktop Sidecar.
  * Allows Desktop Console to send real test pushes directly via R2 `pwa/push-subscriptions.json`
@@ -24,6 +26,7 @@ export interface DesktopStoredPushSubscription {
 }
 
 export interface DesktopPushTestSummary {
+  needsRebind?: number;
   ok: boolean;
   total: number;
   delivered: number;
@@ -188,32 +191,36 @@ async function encryptPayload(
   return concatBytes(header, ciphertext);
 }
 
+function parsePushObject(body: Buffer): unknown {
+  try {
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function subscriptionEntries(body: Buffer): unknown[] {
+  const parsed = parsePushObject(body);
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === "object" && "subscriptions" in parsed && Array.isArray(parsed.subscriptions)) {
+    return parsed.subscriptions;
+  }
+  return [];
+}
+
+function isStoredSubscription(item: unknown): item is DesktopStoredPushSubscription {
+  if (!item || typeof item !== "object") return false;
+  const r = item as Record<string, unknown>;
+  const k = r.keys as Record<string, unknown> | undefined;
+  return typeof r.id === "string" && typeof r.endpoint === "string" &&
+    typeof k?.p256dh === "string" && typeof k?.auth === "string";
+}
+
 export async function listDesktopPushSubscriptions(
   storage: ObjectStorageAdapter
 ): Promise<DesktopStoredPushSubscription[]> {
   const data = await storage.getObject(PUSH_SUBSCRIPTIONS_REL_KEY);
-  if (!data) return [];
-  try {
-    const parsed = JSON.parse(data.body.toString("utf8")) as { subscriptions?: unknown };
-    const rawList = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed?.subscriptions)
-        ? parsed.subscriptions
-        : [];
-    return rawList.filter((item): item is DesktopStoredPushSubscription => {
-      if (!item || typeof item !== "object") return false;
-      const r = item as Record<string, unknown>;
-      const k = r.keys as Record<string, unknown> | undefined;
-      return (
-        typeof r.id === "string" &&
-        typeof r.endpoint === "string" &&
-        typeof k?.p256dh === "string" &&
-        typeof k?.auth === "string"
-      );
-    });
-  } catch {
-    return [];
-  }
+  return data ? subscriptionEntries(data.body).filter(isStoredSubscription) : [];
 }
 
 export async function sendDesktopTestWebPush(
@@ -233,29 +240,32 @@ export async function sendDesktopTestWebPush(
       results: []
     };
   }
-  const subs = await listDesktopPushSubscriptions(storage);
-  if (subs.length === 0) {
+  const { targets: subs, needsRebind } = selectPushTargets(await listDesktopPushSubscriptions(storage), payload.personaId);
+  const id = payload.personaId;
+  const profile = id && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)
+    ? await storage.getObject("personas/" + id + "/profile.json") : null;
+  const card = profile ? parsePushObject(profile.body) : null;
+  if (!card || typeof card !== "object" || !("id" in card) || card.id !== id ||
+      ("deleted" in card && card.deleted) || !subs.length) {
     return {
+      needsRebind,
       ok: false,
       total: 0,
       delivered: 0,
       removedGone: 0,
-      error: "当前还没有已订阅推送的手机设备。请先在手机独立 PWA 的「我的」页开启主动消息推送。",
+      error: "目标人设已失效或没有匹配的设备，请在手机端重新绑定人设。",
       results: []
     };
   }
 
   const notifBody = encoder.encode(
-    JSON.stringify({
+    JSON.stringify(buildPushPayload(wp.privacyMode, {
       title: payload.title,
       body: payload.body,
       url: payload.url || (payload.personaId ? `/?personaId=${encodeURIComponent(payload.personaId)}` : "/"),
       personaId: payload.personaId,
-      tag: "cloudsoul-test",
-      icon: "/icons/icon-192.png",
-      ts: new Date().toISOString(),
-      kind: "test"
-    })
+      tag: "cloudsoul-test"
+    }))
   );
 
   const results = await Promise.all(
@@ -314,21 +324,34 @@ export async function sendDesktopTestWebPush(
     })
   );
 
-  const goneIds = new Set(results.filter((r) => r.gone).map((r) => r.subscriptionId));
-  if (goneIds.size > 0) {
-    const remaining = subs.filter((s) => !goneIds.has(s.id));
-    await storage.putObject(
-      PUSH_SUBSCRIPTIONS_REL_KEY,
-      JSON.stringify({ schemaVersion: 1, subscriptions: remaining, updatedAt: new Date().toISOString() }, null, 2),
-      "application/json; charset=utf-8"
-    );
+  const gone = subs.filter((_, index) => results[index].gone);
+  let removedGone = 0;
+  for (let attempt = 0; gone.length && attempt < 6; attempt++) {
+    const latest = await storage.getObject(PUSH_SUBSCRIPTIONS_REL_KEY);
+    if (!latest?.etag) break;
+    const current = subscriptionEntries(latest.body);
+    const remaining = current.filter((s) => !isStoredSubscription(s) || !gone.some((old) => sameSubscription(old, s)));
+    if (remaining.length === current.length) break;
+    try {
+      await storage.putObject(
+        PUSH_SUBSCRIPTIONS_REL_KEY,
+        JSON.stringify({ schemaVersion: 1, subscriptions: remaining, updatedAt: new Date().toISOString() }),
+        "application/json; charset=utf-8",
+        { ifMatch: latest.etag }
+      );
+      removedGone = current.length - remaining.length;
+      break;
+    } catch (error) {
+      if (!(error instanceof ObjectStoragePreconditionError) || attempt === 5) throw error;
+    }
   }
   const delivered = results.filter((r) => r.ok).length;
   return {
     ok: delivered > 0,
     total: subs.length,
     delivered,
-    removedGone: goneIds.size,
+    removedGone,
+    needsRebind,
     ...(delivered === 0 ? { error: results[0]?.error || "推送未成功送达" } : {}),
     results
   };

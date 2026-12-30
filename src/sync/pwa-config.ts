@@ -1,3 +1,5 @@
+import { normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../types.js";
+export type { BackgroundModelPolicy, BackgroundPurpose } from "../types.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -188,6 +190,7 @@ export interface PwaWebPushPrivateKeyJwk {
 }
 
 export interface PwaWebPushConfig {
+  privacyMode?: PushPrivacyMode;
   enabled: boolean;
   subject: string;
   vapidPublicKey: string;
@@ -213,6 +216,7 @@ export interface PwaRuntimeConfig {
   tts?: PwaTtsConfig;
   stt?: PwaSttConfig;
   expression?: PwaExpressionConfig;
+  backgroundPolicy?: BackgroundModelPolicy;
   webPush?: PwaWebPushConfig;
   updatedAt: string;
   updatedByDevice: string;
@@ -297,6 +301,7 @@ export interface PwaSttUpdate {
 export type PwaExpressionUpdate = Partial<PwaExpressionConfig>;
 
 export interface PwaWebPushUpdate {
+  privacyMode?: PushPrivacyMode;
   enabled?: boolean;
   subject?: string | null;
   vapidPublicKey?: string | null;
@@ -323,6 +328,7 @@ export interface PwaRuntimeConfigUpdate {
   tts?: PwaTtsUpdate;
   stt?: PwaSttUpdate;
   expression?: PwaExpressionUpdate;
+  backgroundPolicy?: Partial<BackgroundModelPolicy>;
   webPush?: PwaWebPushUpdate;
   newPassword?: string;
   clearPassword?: boolean;
@@ -403,7 +409,9 @@ export interface RedactedPwaRuntimeConfig {
     endpointId: string;
   };
   expression: PwaExpressionConfig;
+  backgroundPolicy: BackgroundModelPolicy;
   webPush: {
+    privacyMode: PushPrivacyMode;
     enabled: boolean;
     subject: string;
     vapidPublicKey: string;
@@ -590,6 +598,7 @@ export function createDefaultPwaExpressionConfig(): PwaExpressionConfig {
 export function createDefaultPwaWebPushConfig(): PwaWebPushConfig {
   return {
     enabled: false,
+    privacyMode: "private",
     subject: "mailto:notifications@cloudsoul.app",
     vapidPublicKey: "",
     cooldownMinutes: 300,
@@ -669,6 +678,7 @@ export function createDefaultPwaRuntimeConfig(options?: {
     },
     tts: createDefaultPwaTtsConfig(),
     stt: createDefaultPwaSttConfig(),
+    backgroundPolicy: normalizeBackgroundPolicy(),
     expression: createDefaultPwaExpressionConfig(),
     updatedAt: now,
     updatedByDevice: options?.deviceId?.trim() || "local-desktop"
@@ -828,7 +838,7 @@ export function decryptPwaRuntimeConfig(
 export async function loadPwaRuntimeConfig(
   storage: ObjectStorageAdapter,
   masterKey: string
-): Promise<{ config: PwaRuntimeConfig; envelope: PwaEncryptedConfigEnvelope } | null> {
+): Promise<{ config: PwaRuntimeConfig; envelope: PwaEncryptedConfigEnvelope; etag: string } | null> {
   const stored = await storage.getObject(PWA_CONFIG_REL_KEY);
   if (!stored) return null;
   let parsed: unknown;
@@ -839,19 +849,20 @@ export async function loadPwaRuntimeConfig(
   }
   const envelope = parsePwaEncryptedEnvelope(parsed);
   const config = decryptPwaRuntimeConfig(envelope, masterKey);
-  return { config, envelope };
+  return { config, envelope, etag: stored.etag };
 }
 
 export async function savePwaRuntimeConfig(
   storage: ObjectStorageAdapter,
   masterKey: string,
-  config: PwaRuntimeConfig
+  config: PwaRuntimeConfig,
+  conditions?: { ifMatch?: string; ifNoneMatch?: string }
 ): Promise<PwaEncryptedConfigEnvelope> {
   const envelope = encryptPwaRuntimeConfig(config, masterKey);
   await storage.putObject(
     PWA_CONFIG_REL_KEY,
     JSON.stringify(envelope, null, 2) + "\n",
-    "application/json"
+    "application/json", conditions
   );
   return envelope;
 }
@@ -1687,6 +1698,7 @@ export function buildUpdatedPwaRuntimeConfig(
       ? optionalText(updatePush.activePersonaId, 64)
       : optionalText(existingPush.activePersonaId, 64);
   const webPush: PwaWebPushConfig = {
+    privacyMode: pushPrivacyMode(updatePush?.privacyMode ?? existingPush.privacyMode),
     enabled:
       typeof updatePush?.enabled === "boolean"
         ? updatePush.enabled
@@ -1731,6 +1743,7 @@ export function buildUpdatedPwaRuntimeConfig(
     tts,
     stt,
     expression,
+    backgroundPolicy: normalizeBackgroundPolicy({ ...existing.backgroundPolicy, ...(update as PwaRuntimeConfigUpdate).backgroundPolicy }),
     webPush,
     updatedAt: now,
     updatedByDevice: ctx.deviceId?.trim() || existing.updatedByDevice || "local-desktop"
@@ -1927,10 +1940,12 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
             : def.quietHoursEnd
       };
     })(),
+    backgroundPolicy: normalizeBackgroundPolicy(config.backgroundPolicy),
     webPush: (() => {
       const def = createDefaultPwaWebPushConfig();
       const raw = config.webPush;
       return {
+        privacyMode: pushPrivacyMode(raw?.privacyMode),
         enabled: Boolean(raw?.enabled),
         subject: normalizeVapidSubject(raw?.subject, def.subject),
         vapidPublicKey: cleanString(raw?.vapidPublicKey),
@@ -2111,7 +2126,6 @@ function personaUpdateFields(
       : existing.anchorSummary,
     avatarAssetId: existing.avatarAssetId,
     tags: existing.tags,
-    autoMemory: existing.autoMemory,
     relationship: existing.relationship
   };
 
@@ -2126,20 +2140,22 @@ function personaUpdateFields(
       new Set(input.tags.map((tag) => cleanString(tag).replace(/^#+/, "")).filter(Boolean))
     );
   }
-  if (isRecord(input.autoMemory)) {
+  if (isRecord(input.autoMemory) && typeof input.autoMemory.enabled === "boolean") {
     const base: PersonaAutoMemoryConfig = existing.autoMemory ?? {
-      enabled: true,
+      enabled: false,
       sensitivity: "balanced"
     };
     const sensitivity = ["low", "balanced", "high"].includes(String(input.autoMemory.sensitivity))
       ? (input.autoMemory.sensitivity as PersonaAutoMemoryConfig["sensitivity"])
       : base.sensitivity;
     next.autoMemory = {
-      enabled:
-        typeof input.autoMemory.enabled === "boolean" ? input.autoMemory.enabled : base.enabled,
+      enabled: input.autoMemory.enabled,
       sensitivity,
       customCriteria: optionalText(input.autoMemory.customCriteria) ?? base.customCriteria
     };
+  }
+  if (isRecord(input.relationshipPolicy) && typeof input.relationshipPolicy.enabled === "boolean") {
+    next.relationshipPolicy = { enabled: input.relationshipPolicy.enabled };
   }
   if (hasOwn(input, "relationship") && (input.relationship === null || isRecord(input.relationship))) {
     if (input.relationship === null) {

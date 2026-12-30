@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -860,7 +861,7 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v33";'));
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v34";'));
   assert.equal(sw.includes("cloud-soul-shell-v32"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
@@ -1013,5 +1014,43 @@ test("social-links.json syncs bidirectionally per persona and tts.personaVoices 
     storeB.close();
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("T19 service worker masks legacy and private push data before displaying notifications", () => {
+  let push: (event: unknown) => void;
+  let notification: unknown;
+  const self = {
+    addEventListener(name: string, handler: typeof push) { if (name === "push") push = handler; },
+    registration: { showNotification(title: string, options: unknown) { notification = { title, options }; } }
+  };
+  vm.runInNewContext(fs.readFileSync("pwa/public/sw.js", "utf8"), { self });
+  for (const privacyMode of ["private", undefined, "invalid"]) {
+    push!({ data: { json: () => ({ title: "SECRET", body: "SECRET", tag: "SECRET", personaId: "SECRET",
+      url: "/?personaId=SECRET", privacyMode }) }, waitUntil() {} });
+    assert.doesNotMatch(JSON.stringify(notification), /SECRET/);
+    assert.match(JSON.stringify(notification), /有一条新的陪伴消息。/);
+  }
+});
+
+test("Console renderMemoryCardInner smoke renders manual and automatic cards without persona state", () => {
+  const app = fs.readFileSync("sidecars/console/app.js", "utf8");
+  const start = app.indexOf("function renderMemoryCardInner(");
+  const end = app.indexOf("\nfunction renderMemories(", start);
+  assert.ok(start >= 0 && end > start);
+  const render = vm.runInNewContext(app.slice(start, end) + "\nrenderMemoryCardInner", {
+    renderStarsSvg: () => "",
+    getMemoryDisplayTime: () => ({ label: "今天" }),
+    formatLocalDateTime: () => "12:00",
+    getLinkedAssetsForMemory: () => [],
+    uiIcon: () => "",
+    esc: String
+  });
+  for (const source of ["user", "auto"]) {
+    const html = render({ id: "m1", source, title: "卡片标题", content: "记忆正文", layer: "journal", tags: ["标签"], mood: "开心" });
+    assert.match(html, /卡片标题/);
+    assert.match(html, /记忆正文/);
+    assert.equal(html.includes("自主回忆"), source === "auto");
+    assert.doesNotMatch(html, /data-p-act|自主关系更新/);
   }
 });

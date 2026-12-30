@@ -1,3 +1,4 @@
+import { buildPushPayload, selectPushTargets, sameSubscription } from "../../src/types.ts";
 /**
  * Pure Web Crypto Web Push engine (RFC 8291 aes128gcm + RFC 8292 VAPID ES256)
  * plus R2 subscription/state management and proactive push gating.
@@ -7,12 +8,13 @@
 
 import {
   normalizePrefix,
+  isRuntimeConfigCurrent,
   resolveExpressionConfig,
   resolveWebPushConfig,
   type PwaRuntimeConfig,
   type PwaWebPushPrivateKeyJwk
 } from "./config.ts";
-import { formatDateAtOffset } from "./vault.ts";
+import { casWriteObject, loadPersonaCard, formatDateAtOffset } from "./vault.ts";
 
 export const PUSH_SUBSCRIPTIONS_REL_KEY = "pwa/push-subscriptions.json";
 export const PUSH_STATE_REL_KEY = "pwa/push-state.json";
@@ -67,6 +69,7 @@ export interface PushSendResult {
 }
 
 export interface PushBroadcastSummary {
+  needsRebind: number;
   total: number;
   delivered: number;
   removedGone: number;
@@ -509,7 +512,7 @@ export async function listPushSubscriptions(
         ...(typeof r.userAgent === "string" && r.userAgent ? { userAgent: r.userAgent } : {}),
         ...(typeof r.personaId === "string" && r.personaId ? { personaId: r.personaId } : {}),
         createdAt: typeof r.createdAt === "string" ? r.createdAt : new Date().toISOString(),
-        updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : new Date().toISOString()
+        updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : ""
       });
     }
     return out;
@@ -518,17 +521,21 @@ export async function listPushSubscriptions(
   }
 }
 
-export async function savePushSubscriptions(
+function mutateSubscriptions<T>(
   bucket: R2Bucket,
   prefix: string | undefined,
-  subscriptions: StoredPushSubscription[]
-): Promise<void> {
-  const trimmed = subscriptions.slice(0, MAX_STORED_SUBSCRIPTIONS);
-  await bucket.put(
-    pushSubscriptionsKey(prefix),
-    JSON.stringify({ schemaVersion: 1, subscriptions: trimmed, updatedAt: new Date().toISOString() }, null, 2),
-    { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-  );
+  mutate: (current: StoredPushSubscription[]) => { subscriptions: StoredPushSubscription[]; result: T }
+): Promise<T> {
+  return casWriteObject(bucket, pushSubscriptionsKey(prefix), (text) => {
+    const data = text === null ? [] : JSON.parse(text);
+    const current = Array.isArray(data) ? data : data?.subscriptions;
+    if (!Array.isArray(current)) throw new PushError("订阅数据无效，已停止写入");
+    const { subscriptions, result } = mutate(current);
+    return {
+      body: JSON.stringify({ schemaVersion: 1, subscriptions, updatedAt: new Date().toISOString() }),
+      result
+    };
+  }, { contentType: "application/json; charset=utf-8" });
 }
 
 export async function upsertPushSubscription(
@@ -542,26 +549,26 @@ export async function upsertPushSubscription(
     personaId?: string;
   }
 ): Promise<{ subscription: StoredPushSubscription; total: number }> {
-  const existing = await listPushSubscriptions(bucket, prefix);
   const id = await subscriptionIdForEndpoint(input.endpoint);
   const now = new Date().toISOString();
-  const prev = existing.find((item) => item.id === id || item.endpoint === input.endpoint);
-  const record: StoredPushSubscription = {
-    id,
-    endpoint: input.endpoint,
-    keys: input.keys,
-    ...(input.deviceLabel ? { deviceLabel: input.deviceLabel } : prev?.deviceLabel ? { deviceLabel: prev.deviceLabel } : {}),
-    ...(input.userAgent ? { userAgent: input.userAgent.slice(0, 180) } : prev?.userAgent ? { userAgent: prev.userAgent } : {}),
-    ...(input.personaId ? { personaId: input.personaId } : prev?.personaId ? { personaId: prev.personaId } : {}),
-    createdAt: prev?.createdAt || now,
-    updatedAt: now
-  };
-  const next = [record, ...existing.filter((item) => item.id !== id && item.endpoint !== input.endpoint)].slice(
-    0,
-    MAX_STORED_SUBSCRIPTIONS
-  );
-  await savePushSubscriptions(bucket, prefix, next);
-  return { subscription: record, total: next.length };
+  return mutateSubscriptions(bucket, prefix, (existing) => {
+    const prev = existing.find((item) => item.id === id || item.endpoint === input.endpoint);
+    const record: StoredPushSubscription = {
+      id,
+      endpoint: input.endpoint,
+      keys: input.keys,
+      ...(input.deviceLabel ? { deviceLabel: input.deviceLabel } : prev?.deviceLabel ? { deviceLabel: prev.deviceLabel } : {}),
+      ...(input.userAgent ? { userAgent: input.userAgent.slice(0, 180) } : prev?.userAgent ? { userAgent: prev.userAgent } : {}),
+      ...(input.personaId ? { personaId: input.personaId } : prev?.personaId ? { personaId: prev.personaId } : {}),
+      createdAt: prev?.createdAt || now,
+      updatedAt: now
+    };
+    const next = [record, ...existing.filter((item) => item.id !== id && item.endpoint !== input.endpoint)].slice(
+      0,
+      MAX_STORED_SUBSCRIPTIONS
+    );
+    return { subscriptions: next, result: { subscription: record, total: next.length } };
+  });
 }
 
 export async function removePushSubscription(
@@ -570,13 +577,10 @@ export async function removePushSubscription(
   endpointOrId: string
 ): Promise<{ removed: boolean; total: number }> {
   const clean = endpointOrId.trim();
-  const existing = await listPushSubscriptions(bucket, prefix);
-  const next = existing.filter((item) => item.endpoint !== clean && item.id !== clean);
-  if (next.length !== existing.length) {
-    await savePushSubscriptions(bucket, prefix, next);
-    return { removed: true, total: next.length };
-  }
-  return { removed: false, total: existing.length };
+  return mutateSubscriptions(bucket, prefix, (existing) => {
+    const next = existing.filter((item) => item.endpoint !== clean && item.id !== clean);
+    return { subscriptions: next, result: { removed: next.length !== existing.length, total: next.length } };
+  });
 }
 
 export async function readPushDeliveryState(
@@ -727,16 +731,17 @@ export async function broadcastWebPush(
   if (!webPush.vapidPublicKey || !webPush.vapidPrivateKeyJwk) {
     throw new PushError("请先在桌面端 CloudSoul 控制台生成并保存 VAPID 推送密钥对", 400, "VAPID_NOT_CONFIGURED");
   }
-  const subscriptions = await listPushSubscriptions(bucket, prefix);
-  if (subscriptions.length === 0) {
-    return { total: 0, delivered: 0, removedGone: 0, results: [] };
+  const { targets: subscriptions, needsRebind } = selectPushTargets(await listPushSubscriptions(bucket, prefix), payload.personaId);
+  if (!subscriptions.length || !payload.personaId || !(await loadPersonaCard(bucket, prefix, payload.personaId)) ||
+      !await isRuntimeConfigCurrent(config)) {
+    return { needsRebind, total: 0, delivered: 0, removedGone: 0, results: [] };
   }
 
   const results = await Promise.all(
     subscriptions.map((sub) =>
       sendWebPushNotification(
         sub,
-        payload,
+        buildPushPayload(webPush.privacyMode, payload),
         {
           subject: webPush.subject,
           vapidPublicKey: webPush.vapidPublicKey,
@@ -747,16 +752,16 @@ export async function broadcastWebPush(
     )
   );
 
-  const goneIds = new Set(results.filter((r) => r.gone).map((r) => r.subscriptionId));
-  if (goneIds.size > 0) {
-    const remaining = subscriptions.filter((sub) => !goneIds.has(sub.id));
-    await savePushSubscriptions(bucket, prefix, remaining);
-  }
-
+  const gone = subscriptions.filter((_, index) => results[index].gone);
+  const removedGone = !gone.length ? 0 : await mutateSubscriptions(bucket, prefix, (current) => {
+    const remaining = current.filter((s) => !gone.some((old) => sameSubscription(old, { ...s, updatedAt: s.updatedAt || "" })));
+    return { subscriptions: remaining, result: current.length - remaining.length };
+  });
   return {
+    needsRebind,
     total: subscriptions.length,
     delivered: results.filter((r) => r.ok).length,
-    removedGone: goneIds.size,
+    removedGone,
     results
   };
 }

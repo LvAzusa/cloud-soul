@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { VaultStore } from "../storage/vault-store.js";
 
 interface HttpResult {
   status: number;
@@ -549,3 +550,84 @@ test(
     }
   }
 );
+
+test("Console maps a failed S3 conditional write to HTTP 409 with a refresh prompt", { timeout: 20000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-sidecar-cas-"));
+  let child: ChildProcess | null = null;
+  let condition: string | undefined;
+  const s3 = http.createServer((req, res) => {
+    req.resume();
+    const write = req.method === "PUT";
+    if (write) condition = req.headers["if-none-match"];
+    res.writeHead(write ? 412 : 404, { "Content-Type": "application/xml" });
+    res.end(write ? "<Error><Code>PreconditionFailed</Code></Error>" : "<Error><Code>NoSuchKey</Code></Error>");
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      s3.once("error", reject);
+      s3.listen(0, "127.0.0.1", resolve);
+    });
+    const address = s3.address();
+    assert.ok(address && typeof address !== "string");
+    const store = new VaultStore(dir);
+    try {
+      store.updateConfig({
+        s3: {
+          endpoint: "http://127.0.0.1:" + address.port, bucket: "test", region: "us-east-1", prefix: "cloud-soul",
+          accessKeyId: "test", secretAccessKey: "test", forcePathStyle: true
+        },
+        pwaConfigKey: "test-only-key", autoSyncOnStart: false, autoSyncIntervalMinutes: 0
+      });
+    } finally {
+      store.close();
+    }
+    const port = await freePort();
+    const token = "sidecar-cas-test-token";
+    child = (await startSidecar(port, dir, token)).child;
+    const result = await request(port, {
+      method: "POST", path: "/api/pwa/config", body: "{}",
+      headers: { "x-sidecar-token": token, "content-type": "application/json", origin: "http://127.0.0.1:" + port }
+    });
+    assert.equal(result.status, 409, result.body);
+    assert.equal(condition, "*");
+    assert.match(JSON.parse(result.body).error, /刷新后重试/);
+  } finally {
+    await stopSidecar(child);
+    s3.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Console can keep pending memory disabled and a stale batch cannot re-enable it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-sidecar-consent-"));
+  let child: ChildProcess | null = null;
+  try {
+    const store = new VaultStore(dir);
+    try {
+      for (const id of ["luna", "sol"]) {
+        store.savePersona({ id, name: id, systemPrompt: "sys" }, { allowAutoMemoryGrant: false });
+      }
+    } finally {
+      store.close();
+    }
+    const port = await freePort();
+    const token = "sidecar-consent-test-token";
+    child = (await startSidecar(port, dir, token)).child;
+    const headers = { "x-sidecar-token": token, "content-type": "application/json", origin: "http://127.0.0.1:" + port };
+    const confirm = (ids: string[], enabled?: boolean) => request(port, {
+      method: "POST", path: "/api/personas/confirm-memory", headers, body: JSON.stringify({ ids, enabled })
+    });
+    assert.equal((await confirm(["luna"])).status, 400);
+    assert.deepEqual(JSON.parse((await confirm(["luna"], false)).body).confirmed, ["luna"]);
+    assert.deepEqual(JSON.parse((await confirm(["luna", "sol"], true)).body).confirmed, ["sol"]);
+    const result = await request(port, { path: "/api/personas", headers });
+    const { personas } = JSON.parse(result.body);
+    assert.deepEqual(personas.find((p: { id: string }) => p.id === "luna").permission, {
+      explicitlyDisabled: true, conflict: false, needsConfirmation: false, effectiveEnabled: false
+    });
+    assert.equal(personas.find((p: { id: string }) => p.id === "sol").autoMemory.enabled, true);
+  } finally {
+    await stopSidecar(child);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

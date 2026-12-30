@@ -1,3 +1,6 @@
+import { selectPushTargets } from "../../src/types.ts";
+import { BackgroundPolicyError, backgroundEndpoints } from "./background-policy.ts";
+import { resolveAutoMemoryPermission } from "./vault.ts";
 import {
   clearSessionCookie,
   createSessionCookie,
@@ -27,6 +30,8 @@ import {
   isLlmConfigured,
   listEndpointSummaries,
   loadRuntimeConfig,
+  isRuntimeConfigCurrent,
+  saveMobilePolicies,
   resolveExpressionConfig,
   resolvePersonaTtsConfig,
   resolveWebPushConfig,
@@ -144,6 +149,9 @@ function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response
 }
 
 function errorResponse(err: unknown): Response {
+  if (err instanceof BackgroundPolicyError) {
+    return json({ ok: false, code: "BACKGROUND_PAUSED", error: err.message }, 403);
+  }
   if (err instanceof VaultError) {
     return json({ ok: false, error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
   }
@@ -281,6 +289,9 @@ function sanitizePersonaPayload(raw: Record<string, unknown>): Record<string, un
       if (typeof rel[key] === "string") out[key] = (rel[key] as string).slice(0, key === "impression" ? 4000 : 200);
     }
     if (Object.keys(out).length > 0) payload.relationship = out;
+  }
+  if (isRecord(raw.relationshipPolicy) && typeof raw.relationshipPolicy.enabled === "boolean") {
+    payload.relationshipPolicy = { enabled: raw.relationshipPolicy.enabled };
   }
   if (isRecord(raw.autoMemory)) {
     const auto = raw.autoMemory;
@@ -501,10 +512,27 @@ async function handleRequest(
         const prefix = env.VAULT_PREFIX;
         const deviceId = deviceIdOf(env);
 
+        if (pathname === "/api/config/policies" && request.method === "POST") {
+          const body = await parseJsonObject(request, 64 * 1024);
+          const current = await loadRuntimeConfig(env, { forceRefresh: true });
+          if (current.source !== "r2" || !current.config.auth.enabled || !await isRequestAuthenticated(request, env)) {
+            return json({ ok: false, error: "请先启用并登录 PWA，或从桌面设置权限" }, 403);
+          }
+          if (!body || !await saveMobilePolicies(env, body, deviceId)) {
+            return json({ ok: false, error: "设置已变更，请刷新后重试" }, 409);
+          }
+          return json({ ok: true });
+        }
+
         // GET /api/personas
         if (pathname === "/api/personas" && request.method === "GET") {
           const personas = await listPersonas(bucket, prefix);
+          const { config } = await loadRuntimeConfig(env);
           const summaries = personas.map((p) => ({
+            permission: resolveAutoMemoryPermission(p, config.features.allowAutoMemoryCard),
+            relationshipPolicy: p.relationshipPolicy,
+            autoMemory: p.autoMemory ? { enabled: p.autoMemory.enabled } : undefined,
+            legacyEnabled: p.memoryPolicy?.autoMemoryEnabled,
             id: p.id,
             name: p.name,
             displayName: p.displayName,
@@ -754,7 +782,7 @@ async function handleRequest(
           if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
           const [group, resolved] = await Promise.all([
             loadGroupSession(bucket, prefix, groupId),
-            loadRuntimeConfig(env)
+            loadRuntimeConfig(env, { forceRefresh: true })
           ]);
           if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
 
@@ -786,6 +814,9 @@ async function handleRequest(
           return streamGroupChat(resolved.config, group, members, groupChatBody, {
             signal: request.signal,
             onAutoSaveMemory: async (speakerPid, proposal) => {
+              const speaker = members.find((m) => m.personaId === speakerPid);
+              const globalEnabled = (await loadRuntimeConfig(env, { forceRefresh: true })).config.features.allowAutoMemoryCard;
+              if (!speaker || !resolveAutoMemoryPermission(speaker.vault.persona, globalEnabled, groupChatBody.autoMemoryEnabled).effectiveEnabled) return null;
               const extraTags = Array.from(new Set(["群聊", group.name.slice(0, 18), ...(proposal.tags || [])])).slice(
                 0,
                 8
@@ -800,7 +831,7 @@ async function handleRequest(
                 mood: proposal.mood,
                 tags: extraTags,
                 importance: proposal.importance
-              });
+              }, { globalEnabled, requestEnabled: groupChatBody.autoMemoryEnabled });
               return res.memory;
             },
             onCompleted: async (turn) => {
@@ -877,7 +908,7 @@ async function handleRequest(
           }
           const [group, resolved] = await Promise.all([
             loadGroupSession(bucket, prefix, groupId),
-            loadRuntimeConfig(env)
+            loadRuntimeConfig(env, { forceRefresh: true })
           ]);
           if (!group) return json({ ok: false, error: "云端未找到该群聊" }, 404);
           const draft = await summarizeGroupToMemoryDraft(resolved.config, group);
@@ -1005,6 +1036,9 @@ async function handleRequest(
             return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
           }
 
+          if (!backgroundEndpoints(resolved.config, "daily_status").length) {
+            return json({ ok: false, error: "每日状态未授权" }, 403);
+          }
           const generated = await generateDailyStatus(resolved.config, vault, {
             date: today,
             timezoneOffsetMinutes: tzOffset,
@@ -1173,7 +1207,7 @@ async function handleRequest(
             readSocialGraph(bucket, prefix, persona.id),
             loadRecentGroupDigestsForPersona(bucket, prefix, persona.id),
             listPersonas(bucket, prefix),
-            loadRuntimeConfig(env)
+            loadRuntimeConfig(env, { forceRefresh: true })
           ]);
           if (!vault) {
             return json({ ok: false, error: `Persona "${persona.id}" not found in R2` }, 404);
@@ -1193,6 +1227,8 @@ async function handleRequest(
             socialGraph,
             personaNameMap,
             onAutoSaveMemory: async (proposal) => {
+              const globalEnabled = (await loadRuntimeConfig(env, { forceRefresh: true })).config.features.allowAutoMemoryCard;
+              if (!resolveAutoMemoryPermission(vault.persona, globalEnabled, chatBody.autoMemoryEnabled).effectiveEnabled) return null;
               const res = await saveMemory(bucket, prefix, {
                 personaId: persona.id,
                 deviceId,
@@ -1203,12 +1239,12 @@ async function handleRequest(
                 mood: proposal.mood,
                 tags: proposal.tags.length > 0 ? proposal.tags : ["自主回忆", "手机端"],
                 importance: proposal.importance
-              });
+              }, { globalEnabled, requestEnabled: chatBody.autoMemoryEnabled });
               return res.memory;
             },
             onCompleted: sessionId
               ? (turn) => {
-                  if (!turn.rollingSummaryPlan.shouldSummarize) return;
+                  if (!turn.rollingSummaryPlan.shouldSummarize || !backgroundEndpoints(resolved.config, "rolling_summary").length) return;
                   const task = (async () => {
                     try {
                       const generated = await generateRollingSummary(resolved.config, vault, {
@@ -1311,6 +1347,8 @@ async function handleRequest(
             const result = await saveMemory(bucket, prefix, {
               personaId: persona.id,
               deviceId,
+              source: body.source === "auto" ? "auto" : "user",
+              confirmCore: body.confirmCore === true,
               id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : undefined,
               layer: typeof body.layer === "string" ? body.layer : undefined,
               topic: typeof body.topic === "string" ? body.topic : undefined,
@@ -1821,6 +1859,13 @@ async function handleRequest(
             enabled: Boolean(webPush.enabled && vapidReady),
             configured: vapidReady,
             vapidPublicKey: vapidReady ? webPush.vapidPublicKey : null,
+            privacyMode: webPush.privacyMode,
+            canEditPolicies: resolved.source === "r2" && resolved.config.auth.enabled,
+            backgroundPolicy: resolved.config.backgroundPolicy,
+            updatedAt: resolved.config.updatedAt,
+            endpoints: listEndpointSummaries(resolved.config),
+            globalEnabled: resolved.config.features.allowAutoMemoryCard,
+            needsRebind: subs.filter((s) => !s.personaId).length,
             subscriptionCount: subs.length,
             devices: subs.map((s) => ({
               id: s.id,
@@ -1835,7 +1880,7 @@ async function handleRequest(
             cooldownMinutes: webPush.cooldownMinutes,
             timezoneOffsetMinutes: webPush.timezoneOffsetMinutes,
             lastPushAt: deliveryState.lastPushAt || null,
-            lastPreview: deliveryState.lastPreview || null
+            lastPreview: webPush.privacyMode === "preview" ? deliveryState.lastPreview || null : null
           });
         }
 
@@ -1845,6 +1890,9 @@ async function handleRequest(
           if (!body) return json({ ok: false, error: "无效的 JSON 请求体" }, 400);
           try {
             const validated = validatePushSubscriptionInput(body);
+            if (!validated.personaId || !(await loadPersonaCard(bucket, prefix, validated.personaId))) {
+              return json({ ok: false, error: "请选择有效人设后绑定推送" }, 400);
+            }
             const ua = request.headers.get("user-agent") || undefined;
             const { subscription, total } = await upsertPushSubscription(bucket, prefix, {
               ...validated,
@@ -1887,13 +1935,13 @@ async function handleRequest(
           const resolved = await loadRuntimeConfig(env, { forceRefresh: true });
           const webPush = resolveWebPushConfig(resolved.config);
           try {
-            const personas = await listPersonas(bucket, prefix);
-            const targetPersona =
-              (requestedPersonaId ? personas.find((p) => p.id === requestedPersonaId) : null) ||
-              (webPush.activePersonaId ? personas.find((p) => p.id === webPush.activePersonaId) : null) ||
-              personas[0];
-            if (!targetPersona) {
-              return json({ ok: false, error: "R2 金库中尚未同步任何人设卡" }, 404);
+            const id = requestedPersonaId || webPush.activePersonaId;
+            const targetPersona = id ? await loadPersonaCard(bucket, prefix, id) : null;
+            if (!targetPersona) return json({ ok: false, error: "推送目标不存在或已删除" }, 404);
+            const { targets, needsRebind } = selectPushTargets(await listPushSubscriptions(bucket, prefix), id);
+            if (!targets.length) return json({ ok: false, total: 0, delivered: 0, needsRebind, error: "没有匹配设备，请重新绑定人设" });
+            if (mode === "ai" && !backgroundEndpoints(resolved.config, "proactive").length) {
+              return json({ ok: false, error: "主动消息模型未授权" }, 403);
             }
             const displayName = targetPersona.displayName || targetPersona.name;
             let bodyText = "推送通道已打通！锁屏通知正常送达，点击即可直达对话。";
@@ -1903,24 +1951,26 @@ async function handleRequest(
 
             if (mode === "ai") {
               const vault = await loadPersonaVault(bucket, prefix, targetPersona.id);
-              if (vault) {
-                const dailyStatus = await readDailyStatus(bucket, prefix, targetPersona.id);
-                const generated = await generateProactivePushMessage(resolved.config, vault, {
-                  dailyStatus,
-                  timezoneOffsetMinutes: webPush.timezoneOffsetMinutes
-                });
-                bodyText = generated.text;
-                previewText = generated.preview;
-                source = generated.source;
-                const appended = await appendProactiveMessageToSession(
-                  bucket,
-                  prefix,
-                  targetPersona.id,
-                  bodyText,
-                  generated.model
-                );
-                sessionId = appended.sessionId;
+              if (!vault) return json({ ok: false, error: "推送目标已失效" }, 404);
+              const dailyStatus = await readDailyStatus(bucket, prefix, targetPersona.id);
+              const generated = await generateProactivePushMessage(resolved.config, vault, {
+                dailyStatus,
+                timezoneOffsetMinutes: webPush.timezoneOffsetMinutes
+              });
+              if (!await isRuntimeConfigCurrent(resolved.config)) {
+                return json({ ok: false, error: "授权已变化，请刷新后重试" }, 409);
               }
+              bodyText = generated.text;
+              previewText = generated.preview;
+              source = generated.source;
+              const appended = await appendProactiveMessageToSession(
+                bucket,
+                prefix,
+                targetPersona.id,
+                bodyText,
+                generated.model
+              );
+              sessionId = appended.sessionId;
             }
 
             const targetUrl = sessionId
@@ -1949,7 +1999,7 @@ async function handleRequest(
               source,
               personaId: targetPersona.id,
               sessionId: sessionId || null,
-              preview: previewText,
+              ...(webPush.privacyMode === "preview" ? { preview: previewText } : {}),
               ...summary,
               ...(summary.total === 0
                 ? { error: "尚未有已订阅设备，请先在当前设备开启推送开关" }
@@ -2028,6 +2078,7 @@ async function appendProactiveMessageToSession(
 }
 
 export interface ProactiveCronRunResult {
+  needsRebind?: number;
   sent: boolean;
   reason?: string;
   personaId?: string;
@@ -2051,6 +2102,7 @@ export async function runProactivePushCron(
   const prefix = env.VAULT_PREFIX || "cloud-soul";
 
   const resolved = await loadRuntimeConfig(env, { forceRefresh: true });
+  if (resolved.source !== "r2") return { sent: false, reason: "config_unavailable" };
   const webPush = resolveWebPushConfig(resolved.config);
   const subscriptions = await listPushSubscriptions(bucket, prefix);
   const deliveryState = await readPushDeliveryState(
@@ -2060,14 +2112,12 @@ export async function runProactivePushCron(
     nowMs
   );
 
-  // Pick target persona before cooldown check so we can inspect its latest chat session activity.
-  const personas = await listPersonas(bucket, prefix);
-  if (personas.length === 0) return { sent: false, reason: "no_personas" };
-  const preferredId =
-    webPush.activePersonaId ||
-    subscriptions.find((s) => s.personaId)?.personaId ||
-    personas[0].id;
-  const targetPersona = personas.find((p) => p.id === preferredId) || personas[0];
+  const preferredId = webPush.activePersonaId || subscriptions.find((s) => s.personaId)?.personaId;
+  const { targets, needsRebind } = selectPushTargets(subscriptions, preferredId);
+  if (!preferredId || !targets.length) return { sent: false, reason: "no_matching_subscriptions", needsRebind };
+  const targetPersona = await loadPersonaCard(bucket, prefix, preferredId);
+  if (!targetPersona) return { sent: false, reason: "persona_unavailable", needsRebind };
+  if (!backgroundEndpoints(resolved.config, "proactive").length) return { sent: false, reason: "proactive_unauthorized" };
 
   let lastActivityAtMs: number | null = null;
   try {
@@ -2083,7 +2133,7 @@ export async function runProactivePushCron(
 
   const gate = evaluateProactivePushGate({
     config: resolved.config,
-    subscriptionsCount: subscriptions.length,
+    subscriptionsCount: targets.length,
     deliveryState,
     lastActivityAtMs,
     nowMs
@@ -2100,8 +2150,13 @@ export async function runProactivePushCron(
     timezoneOffsetMinutes: webPush.timezoneOffsetMinutes,
     nowMs,
     fetchImpl: options?.fetchImpl
+  }).catch((err) => {
+    if (err instanceof BackgroundPolicyError) return null;
+    throw err;
   });
+  if (!generated) return { sent: false, reason: "background_paused" };
 
+  if (!await isRuntimeConfigCurrent(resolved.config)) return { sent: false, reason: "config_changed" };
   const appended = await appendProactiveMessageToSession(
     bucket,
     prefix,
@@ -2138,7 +2193,7 @@ export async function runProactivePushCron(
     lastPushAt: new Date(nowMs).toISOString(),
     lastPersonaId: targetPersona.id,
     lastSessionId: appended.sessionId,
-    lastPreview: generated.preview,
+    ...(webPush.privacyMode === "preview" ? { lastPreview: generated.preview } : {}),
     ...(summary.delivered === 0 && summary.results[0]?.error ? { lastError: summary.results[0].error } : {})
   });
 
@@ -2148,7 +2203,8 @@ export async function runProactivePushCron(
     sessionId: appended.sessionId,
     delivered: summary.delivered,
     total: summary.total,
-    preview: generated.preview,
+    needsRebind,
+    ...(webPush.privacyMode === "preview" ? { preview: generated.preview } : {}),
     ...(summary.delivered === 0 ? { reason: "delivery_failed" } : {})
   };
 }

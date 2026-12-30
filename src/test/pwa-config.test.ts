@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { decodePairingCode, encodePairingCode } from "../storage/config.js";
 import { VaultStore } from "../storage/vault-store.js";
+import { ObjectStoragePreconditionError, type ObjectWriteConditions } from "../sync/object-storage.js";
 import type { ObjectStorageAdapter, RemoteObjectData, RemoteObjectSummary } from "../sync/object-storage.js";
 import {
   PWA_APPROVALS_PREFIX,
@@ -78,7 +79,10 @@ class InMemoryObjectStorage implements ObjectStorageAdapter {
     return { body: Buffer.from(hit.body), etag: hit.etag, contentType: hit.contentType };
   }
 
-  async putObject(relKey: string, body: Buffer | string, contentType?: string) {
+  async putObject(relKey: string, body: Buffer | string, contentType?: string, conditions?: ObjectWriteConditions) {
+    if (conditions?.ifMatch && conditions.ifMatch !== this.objects.get(relKey)?.etag) {
+      throw new ObjectStoragePreconditionError(relKey);
+    }
     const buf = typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body);
     const etag = sha256Buffer(buf).slice(0, 16);
     this.objects.set(relKey.replace(/^\/+/, ""), { body: buf, etag, contentType });
@@ -1304,7 +1308,7 @@ test("expression probability config round-trips with clamping and analyzeReferen
   assert.equal(fallbackAnalysis.recommendedPrebuilt, "Zephyr");
 });
 
-test("webPush VAPID key generation, encrypted config redaction, and desktop RFC 8291 test push + 410 cleanup", async () => {
+test("T16 desktop webPush VAPID key generation, encrypted config redaction, and desktop RFC 8291 test push + 410 cleanup", async () => {
   const pair = await generateVapidKeyPair();
   assert.equal(Buffer.from(pair.vapidPublicKey, "base64url").byteLength, 65);
   assert.equal(pair.vapidPrivateKeyJwk.kty, "EC");
@@ -1349,16 +1353,33 @@ test("webPush VAPID key generation, encrypted config redaction, and desktop RFC 
   const uaPub = Buffer.from(await webcrypto.subtle.exportKey("raw", uaPair.publicKey)).toString("base64url");
   const auth = Buffer.from(webcrypto.getRandomValues(new Uint8Array(16))).toString("base64url");
   await storage.putObject(
+    "personas/baizhouyue/profile.json", JSON.stringify({ id: "baizhouyue" })
+  );
+  await storage.putObject(
     PUSH_SUBSCRIPTIONS_REL_KEY,
     JSON.stringify({
       schemaVersion: 1,
       subscriptions: [
-        { id: "dev-ok", endpoint: "https://web.push.apple.com/ok", keys: { p256dh: uaPub, auth } },
-        { id: "dev-gone", endpoint: "https://web.push.apple.com/gone", keys: { p256dh: uaPub, auth } }
+        { id: "dev-legacy", endpoint: "https://web.push.apple.com/legacy", keys: { p256dh: uaPub, auth } },
+        { id: "dev-other", personaId: "other", endpoint: "https://web.push.apple.com/other", keys: { p256dh: uaPub, auth } },
+        { id: "dev-ok", personaId: "baizhouyue", endpoint: "https://web.push.apple.com/ok", keys: { p256dh: uaPub, auth } },
+        { id: "dev-gone", personaId: "baizhouyue", endpoint: "https://web.push.apple.com/gone", keys: { p256dh: uaPub, auth } }
       ]
     })
   );
 
+  const put = storage.putObject.bind(storage);
+  let retried = false;
+  storage.putObject = async (key, body, contentType, conditions) => {
+    if (key === PUSH_SUBSCRIPTIONS_REL_KEY && !retried) {
+      assert.ok(conditions?.ifMatch);
+      retried = true;
+      const parsed = JSON.parse(storage.rawText(key));
+      parsed.subscriptions.push({ ...parsed.subscriptions[1], id: "new", endpoint: "https://web.push.apple.com/new" });
+      await put(key, JSON.stringify(parsed));
+    }
+    return put(key, body, contentType, conditions);
+  };
   const seenAuths: string[] = [];
   const res = await sendDesktopTestWebPush(
     storage,
@@ -1380,8 +1401,30 @@ test("webPush VAPID key generation, encrypted config redaction, and desktop RFC 
   assert.equal(seenAuths.length, 2);
 
   const remaining = await listDesktopPushSubscriptions(storage);
-  assert.equal(remaining.length, 1);
-  assert.equal(remaining[0].id, "dev-ok");
+  assert.equal(res.needsRebind, 1);
+  assert.equal(retried, true);
+  assert.deepEqual(remaining.map((s) => s.id), ["dev-legacy", "dev-other", "dev-ok", "new"]);
+  await storage.putObject("personas/baizhouyue/profile.json", JSON.stringify({ id: "baizhouyue", deleted: true }));
+  const skipped = await sendDesktopTestWebPush(storage, partial, { title: "test", body: "text", personaId: "baizhouyue" },
+    (async () => { throw new Error("deleted persona"); }) as typeof fetch);
+  assert.equal(skipped.total, 0);
+
+  const payload = { title: "test", body: "text", personaId: "baizhouyue" };
+  let calls = 0;
+  const gone = async () => {
+    calls++;
+    await put(PUSH_SUBSCRIPTIONS_REL_KEY, "{broken");
+    return new Response("", { status: 410 });
+  };
+  await put("personas/baizhouyue/profile.json", "{broken");
+  assert.equal((await sendDesktopTestWebPush(storage, partial, payload, gone)).total, 0);
+  assert.equal(calls, 0);
+  await put("personas/baizhouyue/profile.json", JSON.stringify({ id: "baizhouyue" }));
+  const corruptedDuringDelivery = await sendDesktopTestWebPush(storage, partial, payload, gone);
+  assert.equal(calls, 1);
+  assert.equal(corruptedDuringDelivery.removedGone, 0);
+  assert.equal(storage.rawText(PUSH_SUBSCRIPTIONS_REL_KEY), "{broken");
+  assert.deepEqual(await listDesktopPushSubscriptions(storage), []);
 });
 
 test("Qwen3-TTS DashScope provider supports config round-trip, VoiceDesign, Voice Cloning, list, and synthesis", async () => {
@@ -1724,4 +1767,25 @@ test("API Credential Vault profiles hydrate slots across domain switches, import
   assert.equal(qwenModels.liveCount, 2);
   assert.ok(qwenModels.models.some((m) => m.id === "qwen3-tts-flash" && m.group === "live"));
   assert.ok(qwenModels.models.some((m) => m.id === "qwen3-tts-instruct-flash" && m.group === "preset"));
+});
+
+test("T19 encrypted policy round trip, redaction and UTC zero survive partial updates and Console serialization", () => {
+  const initial = createDefaultPwaRuntimeConfig();
+  assert.equal(initial.backgroundPolicy?.allowJournalContext, false);
+  assert.equal(initial.backgroundPolicy?.allowGroupContext, false);
+  const updated = buildUpdatedPwaRuntimeConfig({
+    backgroundPolicy: { enabled: true, maxDailyCalls: 7, allowedEndpointIds: { proactive: ["primary"] } },
+    webPush: { timezoneOffsetMinutes: 0 }
+  }, initial, { deviceId: "test" });
+  const key = crypto.randomBytes(32).toString("base64url");
+  const envelope = encryptPwaRuntimeConfig(updated, key);
+  assert.ok(!JSON.stringify(envelope).includes("proactive"));
+  const decoded = decryptPwaRuntimeConfig(envelope, key);
+  const view = redactPwaRuntimeConfig(buildUpdatedPwaRuntimeConfig({}, decoded, { deviceId: "test" }));
+  assert.deepEqual(view.backgroundPolicy, updated.backgroundPolicy);
+  assert.equal(view.webPush.timezoneOffsetMinutes, 0);
+  assert.equal(view.webPush.privacyMode, "private");
+  const ui = fs.readFileSync("sidecars/console/app.js", "utf8");
+  assert.ok(ui.includes('Number($("pwaWebPushTimezone").value || "480")'));
+  assert.ok(ui.includes("Number(draft.webPush.timezoneOffsetMinutes ?? 480)"));
 });

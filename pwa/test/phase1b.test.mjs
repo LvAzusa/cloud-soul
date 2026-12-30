@@ -5,6 +5,11 @@
  * the Worker TypeScript modules directly, plus Node's native WebCrypto + node:crypto).
  */
 import test from "node:test";
+import { buildPushPayload } from "../../src/types.ts";
+import { backgroundEndpoints, reserveBackgroundCall } from "../src/background-policy.ts";
+import { resolveAutoMemoryPermission } from "../src/vault.ts";
+import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
+import { generateProactivePushMessage } from "../src/chat.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
@@ -233,6 +238,13 @@ function makePasswordAuth(password, authVersion = 1) {
 
 function makeConfig(overrides = {}) {
   const base = {
+    backgroundPolicy: {
+      enabled: true, allowJournalContext: false, allowGroupContext: true, maxDailyCalls: 50,
+      allowedEndpointIds: Object.fromEntries(
+        ["proactive", "daily_status", "rolling_summary", "group_director", "group_summary", "social_evolution"]
+          .map((p) => [p, ["primary", "fallback-1", "summary-fast"]])
+      )
+    },
     schemaVersion: 1,
     pwaUrl: "https://cloud-soul-pwa.example.test",
     auth: { ...makePasswordAuth("phase1b-password", 7) },
@@ -288,6 +300,7 @@ function makeVault(overrides = {}) {
       description: "一位温柔的旅伴",
       systemPrompt: "你是露娜，一位温柔而清醒的旅伴。",
       anchorSummary: "清晨相遇",
+      autoMemory: { enabled: true, sensitivity: "balanced" },
       tags: ["测试"],
       relationship: {
         intimacy: 62,
@@ -3181,7 +3194,7 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   assert.ok(styleSection.includes("major milestones"));
 });
 
-test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verification, quiet hours, API routes & Cron", async () => {
+test("T16 T19 Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verification, quiet hours, API routes & Cron", async () => {
   // 1. Generate real P-256 VAPID keypair + UA ECDH keypair
   const vapidPair = await crypto.webcrypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
@@ -3233,47 +3246,51 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
     { p256dh: bytesToBase64Url(uaPubRaw), auth: bytesToBase64Url(authSecret) },
     new TextEncoder().encode(originalJson)
   );
-  // Parse aes128gcm header: salt(16) || rs(4) || idlen(1) || asPub(65) || ciphertext
-  const salt = encrypted.subarray(0, 16);
-  const rs = new DataView(encrypted.buffer, encrypted.byteOffset + 16, 4).getUint32(0, false);
-  const keyLen = encrypted[20];
-  assert.equal(rs, 4096);
-  assert.equal(keyLen, 65);
-  const asPubRaw = encrypted.subarray(21, 86);
-  const ciphertext = encrypted.subarray(86);
+  async function decryptPush(encrypted) {
+    // Parse aes128gcm header: salt(16) || rs(4) || idlen(1) || asPub(65) || ciphertext
+    const salt = encrypted.subarray(0, 16);
+    const rs = new DataView(encrypted.buffer, encrypted.byteOffset + 16, 4).getUint32(0, false);
+    const keyLen = encrypted[20];
+    assert.equal(rs, 4096);
+    assert.equal(keyLen, 65);
+    const asPubRaw = encrypted.subarray(21, 86);
+    const ciphertext = encrypted.subarray(86);
 
-  const asPubKey = await crypto.webcrypto.subtle.importKey(
-    "raw",
-    asPubRaw,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    []
-  );
-  const sharedSecret = new Uint8Array(
-    await crypto.webcrypto.subtle.deriveBits({ name: "ECDH", public: asPubKey }, uaPair.privateKey, 256)
-  );
-  const hmac = async (k, d) => {
-    const key = await crypto.webcrypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    return new Uint8Array(await crypto.webcrypto.subtle.sign("HMAC", key, d));
-  };
-  const concat = (...arrs) => {
-    const out = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
-    let o = 0;
-    for (const a of arrs) { out.set(a, o); o += a.length; }
-    return out;
-  };
-  const enc = new TextEncoder();
-  const prkKey = await hmac(authSecret, sharedSecret);
-  const ikm = (await hmac(prkKey, concat(enc.encode("WebPush: info\0"), uaPubRaw, asPubRaw, new Uint8Array([1])))).subarray(0, 32);
-  const prk = await hmac(salt, ikm);
-  const cek = (await hmac(prk, concat(enc.encode("Content-Encoding: aes128gcm\0"), new Uint8Array([1])))).subarray(0, 16);
-  const nonce = (await hmac(prk, concat(enc.encode("Content-Encoding: nonce\0"), new Uint8Array([1])))).subarray(0, 12);
-  const aesKey = await crypto.webcrypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
-  const plainPadded = new Uint8Array(
-    await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, tagLength: 128 }, aesKey, ciphertext)
-  );
-  assert.equal(plainPadded[plainPadded.length - 1], 0x02);
-  const decryptedJson = new TextDecoder().decode(plainPadded.subarray(0, plainPadded.length - 1));
+    const asPubKey = await crypto.webcrypto.subtle.importKey(
+      "raw",
+      asPubRaw,
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      []
+    );
+    const sharedSecret = new Uint8Array(
+      await crypto.webcrypto.subtle.deriveBits({ name: "ECDH", public: asPubKey }, uaPair.privateKey, 256)
+    );
+    const hmac = async (k, d) => {
+      const key = await crypto.webcrypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      return new Uint8Array(await crypto.webcrypto.subtle.sign("HMAC", key, d));
+    };
+    const concat = (...arrs) => {
+      const out = new Uint8Array(arrs.reduce((s, a) => s + a.length, 0));
+      let o = 0;
+      for (const a of arrs) { out.set(a, o); o += a.length; }
+      return out;
+    };
+    const enc = new TextEncoder();
+    const prkKey = await hmac(authSecret, sharedSecret);
+    const ikm = (await hmac(prkKey, concat(enc.encode("WebPush: info\0"), uaPubRaw, asPubRaw, new Uint8Array([1])))).subarray(0, 32);
+    const prk = await hmac(salt, ikm);
+    const cek = (await hmac(prk, concat(enc.encode("Content-Encoding: aes128gcm\0"), new Uint8Array([1])))).subarray(0, 16);
+    const nonce = (await hmac(prk, concat(enc.encode("Content-Encoding: nonce\0"), new Uint8Array([1])))).subarray(0, 12);
+    const aesKey = await crypto.webcrypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["decrypt"]);
+    const plainPadded = new Uint8Array(
+      await crypto.webcrypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, tagLength: 128 }, aesKey, ciphertext)
+    );
+    assert.equal(plainPadded[plainPadded.length - 1], 0x02);
+    const decryptedJson = new TextDecoder().decode(plainPadded.subarray(0, plainPadded.length - 1));
+    return decryptedJson;
+  }
+  const decryptedJson = await decryptPush(encrypted);
   assert.equal(decryptedJson, originalJson);
 
   // 4. Quiet hours & proactive gate logic
@@ -3334,6 +3351,35 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
   assert.equal(statusRes.body.subscriptionCount, 1);
   assert.equal(statusRes.text.includes(vapidPrivateKeyJwk.d), false);
 
+  // T16: both AI and quick tests must stay within the explicit persona binding.
+  const bound = (await listPushSubscriptions(bucket, "cloud-soul"))[0];
+  const other = { ...bound, id: "other", personaId: "other", endpoint: "https://web.push.apple.com/other" };
+  const legacy = { ...bound, id: "legacy", personaId: undefined, endpoint: "https://web.push.apple.com/legacy" };
+  const subKey = "cloud-soul/pwa/push-subscriptions.json";
+  bucket.seed(subKey, JSON.stringify({ subscriptions: [bound, other, legacy] }));
+  seedPersona(bucket, { ...makeVault().persona, id: "other", deleted: true });
+  await withMockFetch(() => new Response("", { status: 201 }), async (calls) => {
+    for (const personaId of ["other", "missing"]) {
+      const blocked = await callWorker(env, "/api/push/test", jsonInit("POST", { mode: "ai", personaId }));
+      assert.equal(blocked.res.status, 404);
+    }
+    assert.equal(calls.length, 0);
+    const quick = await callWorker(env, "/api/push/test", jsonInit("POST", { mode: "quick", personaId: "luna" }));
+    assert.equal(quick.body.delivered, 1);
+    assert.equal(quick.body.needsRebind, 1);
+    assert.deepEqual(calls.map((c) => c.url), [bound.endpoint]);
+    const payload = JSON.parse(await decryptPush(new Uint8Array(calls[0].init.body)));
+    assert.deepEqual(payload, { privacyMode: "private", title: "CloudSoul", body: "有一条新的陪伴消息。", url: "/" });
+  });
+  const gone = await broadcastWebPush(bucket, "cloud-soul", pushCfg,
+    { title: "title", body: "body", url: "/", personaId: "luna" },
+    { fetchImpl: async () => {
+      await upsertPushSubscription(bucket, "cloud-soul", { ...bound, personaId: "other" });
+      return new Response("", { status: 410 });
+    } });
+  assert.equal(gone.removedGone, 0);
+  assert.equal((await listPushSubscriptions(bucket, "cloud-soul")).length, 3);
+  await upsertPushSubscription(bucket, "cloud-soul", bound);
   // Cron during quiet hours (00:00 Beijing) -> short-circuits with 0 fetch calls
   let fetchCount = 0;
   const quietRun = await runProactivePushCron(env, {
@@ -3368,7 +3414,8 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
   assert.equal(dayRun.sent, true);
   assert.equal(dayRun.delivered, 1);
   assert.ok(dayRun.sessionId);
-  assert.equal(dayRun.preview, "午后啦，记得起来喝口水歇歇眼睛哦～");
+  assert.equal(dayRun.preview, undefined);
+  assert.equal((await (await bucket.get("cloud-soul/pwa/push-state.json")).text()).includes("午后啦"), false);
   assert.equal(fetchCount, 2);
 
   const stateAfter = await readPushDeliveryState(bucket, "cloud-soul", 480, Date.parse("2026-12-27T06:05:00.000Z"));
@@ -3393,7 +3440,7 @@ test("Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verif
   );
   assert.equal(unsubRes.res.status, 200);
   assert.equal(unsubRes.body.removed, true);
-  assert.equal((await listPushSubscriptions(bucket, "cloud-soul")).length, 0);
+  assert.deepEqual((await listPushSubscriptions(bucket, "cloud-soul")).map((s) => s.id), ["other", "legacy"]);
 
   // Gate sanity check
   const gateDenied = evaluateProactivePushGate({
@@ -3801,7 +3848,7 @@ test("Auto-summarized Social Graph + User Bond, Auto-Saved Memories (DM & Group)
           mood: proposal.mood,
           tags: proposal.tags,
           importance: proposal.importance
-        });
+        }, { globalEnabled: true });
         savedAutoRecords.push({ pid, memory: res.memory });
         return res.memory;
       },
@@ -3933,4 +3980,167 @@ test("Auto-summarized Social Graph + User Bond, Auto-Saved Memories (DM & Group)
   assert.ok(Array.isArray(capturedGroupContent), "group user turn with image must emit multimodal parts");
   assert.ok(capturedGroupContent.some((p) => p.type === "image_url" && p.image_url.url === imgDataUrl));
   assert.ok(capturedGroupContent[0].text.includes("[发送了表情包：开心]"));
+});
+
+test("T01 T02 T03 T04 Worker rejects unauthorized model tags in private and group chat before saving", async () => {
+  for (const scenario of ["disabled", "conflict", "missing", "global", "request", "core"]) {
+    const bucket = new FakeBucket();
+    const env = makeWorkerEnv(bucket);
+    const config = makeConfig({ auth: { enabled: false }, features: { allowAutoMemoryCard: scenario !== "global" },
+      expression: { autoMemorySensitivity: scenario === "missing" ? "medium" : "low" },
+      backgroundPolicy: undefined });
+    bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+    const p = makeVault().persona;
+    if (scenario === "disabled") p.autoMemory.enabled = false;
+    if (scenario === "missing") delete p.autoMemory;
+    if (scenario === "conflict") p.memoryPolicy = { autoMemoryEnabled: false };
+    const requestEnabled = scenario !== "request";
+    assert.equal(resolveAutoMemoryPermission(p, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled, scenario === "core");
+    seedPersona(bucket, p);
+    seedPersona(bucket, { ...p, id: "other", name: "Other", displayName: "Other" });
+    const group = await callWorker(env, "/api/groups", jsonInit("POST", { name: "Group", memberPersonaIds: ["luna", "other"] }));
+    assert.equal(group.res.status, 201, group.text);
+    const tag = JSON.stringify({ title: "标题", content: "私密内容", layer: scenario === "core" ? "core" : "journal" });
+    await withMockFetch(() => sseResponse(["hello<cloud_soul_mem", "ory>" + tag + "</cloud_soul_memory>"]), async (calls) => {
+      const dm = await callWorker(env, "/api/chat", jsonInit("POST", { personaId: "luna", autoMemoryEnabled: requestEnabled,
+        messages: [{ role: "user", content: "hi" }] }));
+      const chat = await callWorker(env, "/api/groups/" + group.body.group.id + "/chat",
+        jsonInit("POST", { content: "@露娜 hi", autoMemoryEnabled: requestEnabled }));
+      for (const result of [dm, chat]) {
+        assert.equal(result.res.status, 200, result.text);
+        assert.match(result.text, /hello/);
+        assert.doesNotMatch(result.text, /cloud_soul_memory|memory_auto_saved|memory_proposal|私密内容/);
+      }
+      assert.ok(calls.length >= 2);
+      if (scenario !== "core") {
+        for (const call of calls) assert.doesNotMatch(call.body.messages[0].content, /cloud_soul_memory/);
+      }
+    });
+    assert.equal([...bucket.objects.keys()].some((key) => key.includes("/events/")), false, scenario);
+  }
+});
+
+test("T04 saveMemory rechecks grants, protects manual titles and rejects automatic core writes", async () => {
+  const bucket = new FakeBucket();
+  const p = makeVault().persona;
+  seedPersona(bucket, p);
+  const input = { deviceId: "test", personaId: "luna", title: "约定", content: "原文" };
+  const saved = await saveMemory(bucket, "cloud-soul", { ...input, source: "user", layer: "core" });
+  const attempt = (patch, permission = { globalEnabled: true }) =>
+    saveMemory(bucket, "cloud-soul", { ...input, source: "auto", content: "自动", ...patch }, permission);
+  await assert.rejects(attempt({ layer: "core" }), { code: "CORE_FORBIDDEN" });
+  await assert.rejects(attempt({ id: saved.memory.id, layer: "journal" }), { code: "CORE_FORBIDDEN" });
+  await assert.rejects(attempt({ title: "2026-12-30 09:00 约定" }), { code: "USER_MEMORY_PROTECTED" });
+  await assert.rejects(attempt({}, { globalEnabled: false }), { code: "AUTO_MEMORY_DISABLED" });
+  seedPersona(bucket, { ...p, autoMemory: { enabled: false } });
+  await assert.rejects(attempt({ title: "new" }), { code: "AUTO_MEMORY_DISABLED" });
+  const vault = await loadPersonaVault(bucket, "cloud-soul", p.id);
+  assert.deepEqual(vault.memories.map((m) => m.content), ["原文"]);
+});
+
+test("T16 concurrent CAS subscription additions and removal preserve unrelated bindings", async () => {
+  const bucket = new FakeBucket();
+  const add = (id) => upsertPushSubscription(bucket, "cloud-soul", {
+    endpoint: "https://example.test/" + id, keys: { p256dh: "abc", auth: "def" }, personaId: id
+  });
+  const first = await add("a");
+  await Promise.all([add("b"), add("c"), removePushSubscription(bucket, "cloud-soul", first.subscription.id)]);
+  assert.deepEqual((await listPushSubscriptions(bucket, "cloud-soul")).map((s) => s.personaId).sort(), ["b", "c"]);
+});
+
+test("T19 private push discards all names, previews, deep links and identifying tags", () => {
+  const message = { title: "SECRET_NAME", body: "SECRET_BODY", url: "/?personaId=SECRET",
+    tag: "SECRET_TAG", personaId: "SECRET_ID", sessionId: "SECRET_SESSION" };
+  for (const mode of [undefined, "private", "invalid"]) {
+    const safe = buildPushPayload(mode, message);
+    assert.doesNotMatch(JSON.stringify(safe), /SECRET/);
+    assert.equal(safe.title, "CloudSoul");
+    assert.equal(safe.body, "有一条新的陪伴消息。");
+  }
+  assert.equal(buildPushPayload("persona_only", message).title, message.title);
+  assert.equal(buildPushPayload("persona_only", message).body, "有一条新的陪伴消息。");
+  assert.equal(buildPushPayload("preview", message).body, message.body);
+});
+
+test("T20 only granted endpoints are attempted on failure; group data and journals require separate consent", async () => {
+  const policy = { enabled: true, maxDailyCalls: 10, allowGroupContext: false,
+    allowedEndpointIds: { proactive: ["primary"], group_summary: ["primary"], rolling_summary: ["fallback-1"] } };
+  const config = makeConfig({ backgroundPolicy: policy, summaryEndpointId: "primary" });
+  const vault = makeVault();
+  vault.memories = [{ layer: "journal", title: "PRIVATE_JOURNAL", content: "PRIVATE_BODY" }];
+  assert.deepEqual(backgroundEndpoints(config, "group_summary"), []);
+  assert.deepEqual(backgroundEndpoints(config, "dreaming"), []);
+  assert.deepEqual(orderSummaryEndpoints(config).map((e) => e.id), ["fallback-1"]);
+  await withMockFetch(() => new Response("error", { status: 503 }), async (calls) => {
+    await assert.rejects(generateRollingSummary(config, vault, { chunk: [{ role: "user", content: "hi", images: [] }] }));
+    assert.ok(calls.length > 0 && calls.every((c) => c.url.startsWith("https://fallback.test/")));
+    calls.length = 0;
+    await generateProactivePushMessage(config, vault);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].url, /^https:\/\/primary\.test/);
+    assert.doesNotMatch(calls[0].init.body, /PRIVATE/);
+    policy.allowJournalContext = true;
+    await generateProactivePushMessage(config, vault);
+    assert.match(calls[1].init.body, /PRIVATE_JOURNAL/);
+  });
+  const bucket = new FakeBucket();
+  bucket.seed(CONFIG_KEY, "broken");
+  const fallback = await loadRuntimeConfig(makeWorkerEnv(bucket, { LLM_BASE_URL: "https://example.test", LLM_MODEL: "m" }));
+  assert.equal(fallback.source, "env");
+  assert.deepEqual(orderSummaryEndpoints(fallback.config), []);
+  assert.equal(fallback.config.features.allowAutoMemoryCard, false);
+});
+
+test("T20 encrypted mobile policy edits preserve secrets, reject stale versions and share the UTC call budget", async () => {
+  const bucket = new FakeBucket();
+  const env = makeWorkerEnv(bucket);
+  const config = makeConfig();
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  const login = await callWorker(env, "/api/auth/login", jsonInit("POST", { password: "phase1b-password" }));
+  const init = jsonInit("POST", { privacyMode: "persona_only", updatedAt: config.updatedAt,
+    backgroundPolicy: { ...config.backgroundPolicy, allowedEndpointIds: { proactive: ["primary"] }, maxDailyCalls: 1 } });
+  init.headers.cookie = login.res.headers.get("set-cookie").split(";")[0];
+  const result = await callWorker(env, "/api/config/policies", init);
+  assert.equal(result.res.status, 200, result.text);
+  assert.equal((await callWorker(env, "/api/config/policies", init)).res.status, 409);
+  const current = (await loadRuntimeConfig(env)).config;
+  assert.equal(current.webPush.privacyMode, "persona_only");
+  assert.equal(current.llm.primary.apiKey, config.llm.primary.apiKey);
+  const other = (await loadRuntimeConfig(env, { forceRefresh: true })).config;
+  const outcomes = await Promise.allSettled([current, other].map((cfg) => reserveBackgroundCall(cfg, "proactive", "primary")));
+  assert.equal(outcomes.filter((x) => x.status === "fulfilled").length, 1);
+  bucket.seed(CONFIG_KEY, "broken");
+  await assert.rejects(reserveBackgroundCall(current, "proactive", "primary"), /授权已变化/);
+});
+
+test("T04 mobile HTTP manual core requires confirmation, automated requests cannot use confirmation", async () => {
+  const bucket = new FakeBucket();
+  const env = makeWorkerEnv(bucket);
+  seedPersona(bucket, makeVault().persona);
+  const post = (extra) => callWorker(env, "/api/memories", jsonInit("POST", {
+    personaId: "luna", title: "标题", content: "原文", layer: "core", ...extra
+  }));
+  assert.equal((await post({})).body.code, "CORE_CONFIRMATION_REQUIRED");
+  assert.equal((await post({ confirmCore: true, source: "auto" })).body.code, "CORE_FORBIDDEN");
+  assert.equal((await post({ confirmCore: true })).res.status, 201);
+});
+
+test("T01 Worker rechecks persona grant after the streaming response has started", async () => {
+  const bucket = new FakeBucket();
+  const env = makeWorkerEnv(bucket);
+  const p = makeVault().persona;
+  seedPersona(bucket, p);
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(makeConfig({ auth: { enabled: false } }), MASTER_KEY)));
+  await withMockFetch(() => {
+    seedPersona(bucket, { ...p, autoMemory: { enabled: false } });
+    return sseResponse(['reply<cloud_soul_memory>{"title":"标题","content":"内容"}</cloud_soul_memory>']);
+  }, async () => {
+    const chat = await callWorker(env, "/api/chat", jsonInit("POST", {
+      personaId: p.id, messages: [{ role: "user", content: "hi" }]
+    }));
+    assert.equal(chat.res.status, 200);
+    assert.match(chat.text, /reply/);
+    assert.doesNotMatch(chat.text, /memory_auto_saved/);
+    assert.equal([...bucket.objects.keys()].some((k) => k.includes("/events/")), false);
+  });
 });

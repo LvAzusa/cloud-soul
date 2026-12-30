@@ -113,7 +113,7 @@ server.tool(
     tags: z.array(z.string()).optional(),
     autoMemory: z
       .object({
-        enabled: z.boolean().default(true),
+        enabled: z.boolean(),
         sensitivity: z.enum(["low", "balanced", "high"]).default("balanced"),
         customCriteria: z.string().optional()
       })
@@ -122,7 +122,7 @@ server.tool(
   },
   async ({ sync, ...input }) => {
     try {
-      const card = store.savePersona(input);
+      const card = store.savePersona(input, { allowAutoMemoryGrant: false });
       const syncResult = sync ? await tryBackgroundSync() : { synced: false };
       return okJson({ persona: card, sync: syncResult });
     } catch (err) {
@@ -173,8 +173,8 @@ server.tool(
   {
     personaId: z.string().optional().describe("Defaults to active persona"),
     workspacePath: z.string().optional(),
-    intimacy: z.number().min(0).max(100).optional().describe("Absolute intimacy score 0-100"),
-    intimacyDelta: z.number().min(-15).max(15).optional().describe("Gentle relative change (-15 to +15)"),
+    intimacy: z.number().min(0).max(100).optional().describe("Absolute intimacy score 0-100, clamped to a 5 point change"),
+    intimacyDelta: z.number().min(-5).max(5).optional().describe("Requires independent consent. Maximum change is 5 points."),
     stage: z.string().optional().describe("Optional stage label (auto-derived from intimacy if omitted)"),
     relationshipLabel: z.string().optional().describe("How the persona perceives the current relationship"),
     userCallsign: z.string().optional().describe("Default callsign the persona uses for the user"),
@@ -251,7 +251,8 @@ server.tool(
   {
     personaId: z.string().optional(),
     workspacePath: z.string().optional(),
-    layer: z.enum(["core", "topic", "journal"]).optional().default("journal"),
+    autoMemoryEnabled: z.boolean().optional(),
+    layer: z.enum(["topic", "journal"]).optional().default("journal"),
     topic: z.string().optional(),
     title: z.string().min(1).describe("Concise memory title; for journal entries prefer 'YYYY-MM-DD HH:mm <summary>' (local time HH:mm is auto-filled if only today's date is supplied)"),
     content: z.string().min(1).describe("Memory content written naturally from the persona's perspective"),

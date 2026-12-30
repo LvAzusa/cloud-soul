@@ -1,3 +1,5 @@
+import { resolveAutoMemoryPermission, memoryTitleKey } from "../types.js";
+export { resolveAutoMemoryPermission };
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -602,7 +604,8 @@ export class VaultStore {
     tags?: string[];
     autoMemory?: PersonaAutoMemoryConfig;
     relationship?: PersonaRelationship;
-  }): PersonaCard {
+    relationshipPolicy?: { enabled: boolean };
+  }, { allowAutoMemoryGrant = true } = {}): PersonaCard {
     const cfg = this.getConfig();
     let id = input.id ? slugifyId(input.id, "persona") : slugifyId(input.name, "persona");
     if (!isValidPersonaId(id)) {
@@ -615,6 +618,11 @@ export class VaultStore {
       id = isValidPersonaId(ascii) ? ascii : `persona-${createUlid().slice(-8).toLowerCase()}`;
     }
     const existing = this.getPersona(id);
+    // Check the final id, including ids derived from the name on MCP saves.
+    if (!allowAutoMemoryGrant && input.autoMemory?.enabled &&
+        (!existing || !resolveAutoMemoryPermission(existing).effectiveEnabled)) {
+      throw new Error("请通过控制台确认开启自动记忆");
+    }
     const now = new Date().toISOString();
 
     if (existing) {
@@ -629,17 +637,16 @@ export class VaultStore {
       input.systemPrompt.slice(0, 280)
     ).trim();
 
-    const defaultAutoMemory: PersonaAutoMemoryConfig = {
-      enabled: true,
-      sensitivity: "balanced"
-    };
-    const resolvedAutoMemory: PersonaAutoMemoryConfig = input.autoMemory
+    const defaultAutoMemory: PersonaAutoMemoryConfig | undefined = allowAutoMemoryGrant
+      ? { enabled: true, sensitivity: "balanced" }
+      : undefined;
+    const resolvedAutoMemory = input.autoMemory
       ? {
-          enabled: Boolean(input.autoMemory.enabled),
+          enabled: input.autoMemory.enabled === true,
           sensitivity: input.autoMemory.sensitivity || "balanced",
           customCriteria: input.autoMemory.customCriteria?.trim() || undefined
         }
-      : (existing?.autoMemory ?? defaultAutoMemory);
+      : (existing ? existing.autoMemory : defaultAutoMemory);
 
     const resolvedAvatar =
       input.avatarAssetId === undefined
@@ -656,7 +663,12 @@ export class VaultStore {
       anchorSummary: resolvedAnchor,
       ...(resolvedAvatar ? { avatarAssetId: resolvedAvatar } : {}),
       tags: input.tags ?? existing?.tags ?? [],
-      autoMemory: resolvedAutoMemory,
+      ...(resolvedAutoMemory ? { autoMemory: resolvedAutoMemory } : {}),
+      ...(!input.autoMemory && existing?.memoryPolicy ? { memoryPolicy: existing.memoryPolicy } : {}),
+      relationshipPolicy: input.relationshipPolicy ?? existing?.relationshipPolicy,
+      relationshipHistory: existing && input.relationship && input.relationship.updatedAt !== existing.relationship?.updatedAt
+        ? [{ before: existing.relationship, after: input.relationship }, ...(existing.relationshipHistory ?? [])].slice(0, 20)
+        : existing?.relationshipHistory,
       relationship: input.relationship ?? existing?.relationship,
       version: (existing?.version ?? 0) + 1,
       updatedAt: now,
@@ -737,7 +749,6 @@ export class VaultStore {
       anchorSummary: existing.anchorSummary,
       avatarAssetId,
       tags: existing.tags,
-      autoMemory: existing.autoMemory,
       relationship: existing.relationship
     });
   }
@@ -760,6 +771,10 @@ export class VaultStore {
       throw new Error(`Persona "${personaId}" does not exist.`);
     }
     const cfg = this.getConfig();
+    const autonomous = patch.updatedBy === "persona";
+    if (autonomous && existing.relationshipPolicy?.enabled !== true) {
+      throw new Error("自主关系更新未经授权");
+    }
     const prev = existing.relationship;
     const baseScore = prev?.intimacy ?? 50;
     const rawScore =
@@ -768,7 +783,9 @@ export class VaultStore {
         : patch.intimacyDelta !== undefined
           ? baseScore + Number(patch.intimacyDelta)
           : baseScore;
-    const intimacy = Math.min(100, Math.max(0, Math.round(Number.isFinite(rawScore) ? rawScore : baseScore)));
+    const score = Math.round(Number.isFinite(rawScore) ? rawScore : baseScore);
+    const limited = autonomous ? Math.max(baseScore - 5, Math.min(baseScore + 5, score)) : score;
+    const intimacy = Math.min(100, Math.max(0, limited));
     const now = new Date().toISOString();
 
     const nextRel: PersonaRelationship = {
@@ -794,12 +811,25 @@ export class VaultStore {
     const nextCard: PersonaCard = {
       ...existing,
       relationship: nextRel,
+      relationshipHistory: [{ before: prev, after: nextRel }, ...(existing.relationshipHistory ?? [])].slice(0, 20),
       version: existing.version + 1,
       updatedAt: now,
       updatedByDevice: cfg.deviceId
     };
     writeJsonAtomic(this.personaProfilePath(existing.id), nextCard);
     return nextCard;
+  }
+
+  undoPersonaRelationship(personaId: string): PersonaCard {
+    const card = this.getPersona(personaId);
+    const [last, ...remaining] = card?.relationshipHistory ?? [];
+    if (!card || card.deleted || !last || JSON.stringify(card.relationship) !== JSON.stringify(last.after)) {
+      throw new Error("关系已变化或没有可撤销的更新");
+    }
+    const next = { ...card, relationship: last.before, relationshipHistory: remaining,
+      version: card.version + 1, updatedAt: new Date().toISOString(), updatedByDevice: this.getConfig().deviceId };
+    writeJsonAtomic(this.personaProfilePath(personaId), next);
+    return next;
   }
 
   restorePersonaSnapshot(personaId: string, snapshotFilename: string): PersonaCard {
@@ -1003,6 +1033,12 @@ export class VaultStore {
 
   // ---- Memories ----
 
+  private hasManualTitle(personaId: string, title: string): boolean {
+    const key = memoryTitleKey(title);
+    return Array.from(this.memoriesMap.values()).some((m) =>
+      m.personaId === personaId && m.source === "user" && memoryTitleKey(m.title) === key);
+  }
+
   upsertMemory(input: {
     id?: string;
     personaId: string;
@@ -1021,6 +1057,13 @@ export class VaultStore {
     const cfg = this.getConfig();
     const now = new Date().toISOString();
     const existing = input.id ? this.memoriesMap.get(input.id) : undefined;
+    if (input.source === "auto") {
+      const card = this.getPersona(input.personaId);
+      if (!card || !resolveAutoMemoryPermission(card, cfg.allowAutoMemoryCard).effectiveEnabled || input.layer === "core" ||
+          existing?.layer === "core" || existing?.source === "user" || this.hasManualTitle(input.personaId, input.title)) {
+        throw new Error("自动记忆写入被拒绝");
+      }
+    }
     if (existing && existing.personaId !== input.personaId) {
       throw new Error(
         `Memory "${input.id}" belongs to persona "${existing.personaId}" and cannot be overwritten by "${input.personaId}".`
@@ -1060,19 +1103,23 @@ export class VaultStore {
     mood?: string;
     importance?: number;
     linkedAssetIds?: string[];
-  }): { recorded: boolean; reason?: string; memory?: MemoryItem; updatedExisting?: boolean } {
+    autoMemoryEnabled?: boolean;
+  }): { recorded: boolean; needsProposal?: boolean; reason?: string; memory?: MemoryItem; updatedExisting?: boolean } {
     const persona = this.getPersona(input.personaId);
     if (!persona || persona.deleted) {
       throw new Error(`Persona "${input.personaId}" not found.`);
     }
-    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
-    if (!autoCfg.enabled) {
+    if (input.layer === "core") return { recorded: false, reason: "CORE_FORBIDDEN" };
+    if (!resolveAutoMemoryPermission(persona, this.getConfig().allowAutoMemoryCard, input.autoMemoryEnabled).effectiveEnabled) {
       return { recorded: false, reason: "Autonomous memory recording is disabled for this persona." };
     }
 
     this.ensureFreshProjection();
     const targetLayer: MemoryLayer = input.layer ?? "journal";
     const resolvedTitle = enrichJournalTitleWithLocalTime(input.title.trim(), targetLayer);
+    if (this.hasManualTitle(persona.id, resolvedTitle)) {
+      return { recorded: false, updatedExisting: false, needsProposal: true, reason: "USER_MEMORY_PROTECTED" };
+    }
     const normTitle = resolvedTitle.toLowerCase();
     const normContent = input.content.trim().toLowerCase();
     const recent = this.listMemories({ personaId: persona.id, limit: 30 });
@@ -1812,15 +1859,18 @@ export class VaultStore {
     }
 
     // 7. Compact Autonomous Memory & Vault Isolation Policy
-    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    const autoCfg = persona.autoMemory ?? { sensitivity: "balanced", customCriteria: undefined };
     const policyLines = [`## Vault Policy (\`${persona.id}\` isolated)`];
-    if (autoCfg.enabled) {
+    if (resolveAutoMemoryPermission(persona, this.getConfig().allowAutoMemoryCard).effectiveEnabled) {
       const focusPart = autoCfg.customCriteria ? ` Focus: ${autoCfg.customCriteria}.` : "";
       policyLines.push(
-        `- Auto-journal (${autoCfg.sensitivity}): quietly call \`memory_auto_record\` in persona voice with fitting tags/mood for meaningful moments or key preferences; skip trivial chatter.${focusPart} When closeness or mood genuinely evolves, you may gently call \`persona_relationship_update\`.`
+        `- Auto-journal (${autoCfg.sensitivity}): quietly call \`memory_auto_record\` in persona voice with fitting tags/mood for meaningful moments or key preferences; skip trivial chatter.${focusPart}`
       );
     } else {
       policyLines.push("- Auto-journal disabled; save memories only when explicitly asked.");
+    }
+    if (persona.relationshipPolicy?.enabled === true) {
+      policyLines.push("When closeness or mood evolves, use persona_relationship_update (at most ±5).");
     }
     blocks.push({ key: "policy", label: "隔离与自主记忆策略", text: policyLines.join("\n") });
 
@@ -1852,7 +1902,7 @@ export class VaultStore {
     const coreTitles = this.listMemories({ personaId: persona.id, layer: "core", limit: 3 })
       .map((m) => m.title)
       .filter(Boolean);
-    const autoCfg = persona.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    const autoCfg = persona.autoMemory ?? { sensitivity: "balanced", customCriteria: undefined };
     const parts = [
       `[CloudSoul Anchor · ${persona.displayName} (${persona.id} v${persona.version})]`,
       anchor
@@ -1869,7 +1919,7 @@ export class VaultStore {
       if (localSetting.addressOverride) bits.push(`Call user "${localSetting.addressOverride}"`);
       parts.push(`PC tone: ${bits.join(" | ")}`);
     }
-    if (autoCfg.enabled) {
+    if (resolveAutoMemoryPermission(persona, this.getConfig().allowAutoMemoryCard).effectiveEnabled) {
       parts.push(`Auto-memory(${autoCfg.sensitivity}): quiet memory_auto_record for key moments.`);
     }
     return parts.join("\n");

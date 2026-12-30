@@ -1,4 +1,4 @@
-const CACHE_NAME = "cloud-soul-shell-v33";
+const CACHE_NAME = "cloud-soul-shell-v34";
 const SHELL_ASSETS = [
   "/",
   "/styles.css",
@@ -66,14 +66,14 @@ self.addEventListener("push", (event) => {
       data = { body: event.data.text() };
     }
   }
-  const title = typeof data.title === "string" && data.title.trim() ? data.title.trim() : "CloudSoul";
-  const body =
-    typeof data.body === "string" && data.body.trim()
-      ? data.body.trim()
-      : "你有一条新的伴侣消息，点击查看。";
-  const url = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
-  const tag = typeof data.tag === "string" && data.tag ? data.tag : "cloudsoul-proactive";
-  const icon = typeof data.icon === "string" && data.icon ? data.icon : "/icons/icon-192.png";
+  const preview = data?.privacyMode === "preview";
+  const named = preview || data?.privacyMode === "persona_only";
+  const title = named && typeof data.title === "string" && data.title.trim() ? data.title.trim() : "CloudSoul";
+  const body = preview && typeof data.body === "string" && data.body.trim()
+    ? data.body.trim() : "有一条新的陪伴消息。";
+  const url = preview && typeof data.url === "string" && data.url.startsWith("/?") ? data.url : "/";
+  const tag = preview && typeof data.tag === "string" ? data.tag : "cloudsoul-proactive";
+  const icon = "/icons/icon-192.png";
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -84,8 +84,8 @@ self.addEventListener("push", (event) => {
       renotify: true,
       data: {
         url,
-        personaId: typeof data.personaId === "string" ? data.personaId : "",
-        sessionId: typeof data.sessionId === "string" ? data.sessionId : ""
+        personaId: preview && typeof data.personaId === "string" ? data.personaId : "",
+        sessionId: preview && typeof data.sessionId === "string" ? data.sessionId : ""
       }
     })
   );

@@ -1663,6 +1663,7 @@ $("btnContextTop").addEventListener("click", () => openContextPreviewModal());
 async function loadPersonas() {
   const data = await api("/api/personas");
   state.personas = data.personas;
+  state.globalMemoryEnabled = data.globalEnabled;
   state.activePersonaId = data.activePersonaId;
   state.workspaceBindings = data.workspaceBindings || {};
   state.devicePersonaSettings = data.devicePersonaSettings || {};
@@ -2275,14 +2276,18 @@ function renderPersonaList() {
     list.innerHTML = `<div class="empty-state">还没有人设卡，点击右上角「+ 新建人设卡」开始。</div>`;
     return;
   }
-  list.innerHTML = state.personas.map((p) => {
+  const pending = state.personas.filter((p) => p.permission?.needsConfirmation);
+  const bulk = pending.length ? `<button type="button" class="btn-secondary btn-sm" data-p-act="confirm-all">批量确认开启自动记忆（${pending.length} 位待确认）</button>` : "";
+  list.innerHTML = (state.globalMemoryEnabled === false ? '<div class="info-bar">全局自动记忆已暂停。可在 PWA 功能开关中恢复。</div>' : "") + bulk + state.personas.map((p) => {
     const isActive = p.id === state.activePersonaId;
     const counts = state.perPersonaCounts[p.id] || { memories: 0, autoMemories: 0, assets: 0 };
-    const autoCfg = p.autoMemory ?? { enabled: true, sensitivity: "balanced" };
+    const autoCfg = p.autoMemory ?? { sensitivity: "balanced" };
     const sensText = autoCfg.sensitivity === "low" ? "克制" : autoCfg.sensitivity === "high" ? "细腻" : "均衡";
-    const autoBadge = autoCfg.enabled
+    const autoBadge = p.permission?.effectiveEnabled
       ? `<span class="badge auto-mem">${uiIcon("sparkles", 11)} 自主记忆 · ${sensText}</span>`
-      : `<span class="badge">自主记忆已关</span>`;
+      : `<span class="badge">${p.permission?.needsConfirmation ? "暂停 · 等待确认" :
+          p.permission?.conflict
+          ? "权限冲突 · 已禁止自动记忆，请编辑确认" : "自主记忆已关闭"}</span>`;
     const tagsHtml = (p.tags || []).map((t) => `<span class="badge">#${esc(t)}</span>`).join("");
     return `
       <div class="item-card">
@@ -2298,6 +2303,9 @@ function renderPersonaList() {
           <span class="badge topic">${counts.memories} 条记忆</span>
           <span class="badge journal">${counts.assets} 份资源</span>
           ${autoBadge}
+          <span class="badge">自主关系更新 · ${p.relationshipPolicy?.enabled ? "开启" : "关闭"}</span>
+          ${p.permission?.needsConfirmation ? `<button class="btn-secondary btn-sm" data-p-act="confirm-memory" data-id="${esc(p.id)}">确认开启自动记忆</button>
+            <button class="btn-secondary btn-sm" data-p-act="keep-disabled" data-id="${esc(p.id)}">保持关闭</button>` : ""}
           ${tagsHtml}
         </div>
         <div class="row">
@@ -2305,6 +2313,7 @@ function renderPersonaList() {
             ? `<button class="btn-ghost btn-sm" data-p-act="deactivate" data-id="${esc(p.id)}">暂不启用</button>`
             : `<button class="btn-primary btn-sm" data-p-act="activate" data-id="${esc(p.id)}">设为默认</button>`}
           <button class="btn-secondary btn-sm" data-p-act="enterVault" data-id="${esc(p.id)}">进入独立库</button>
+          ${p.relationshipHistory?.length ? `<button class="btn-secondary btn-sm" data-p-act="history" data-id="${esc(p.id)}">关系历史与撤销</button>` : ""}
           <button class="btn-secondary btn-sm" data-p-act="social" data-id="${esc(p.id)}">关系网</button>
           <button class="btn-secondary btn-sm" data-p-act="edit" data-id="${esc(p.id)}">编辑</button>
           <button class="btn-secondary btn-sm" data-p-act="snaps" data-id="${esc(p.id)}">快照回滚</button>
@@ -2319,7 +2328,26 @@ function renderPersonaList() {
       const act = btn.dataset.pAct;
       const id = btn.dataset.id;
       const card = state.personas.find((x) => x.id === id);
-      if (act === "activate" || act === "deactivate") {
+      if (act === "confirm-all" || act === "confirm-memory" || act === "keep-disabled") {
+        const enabled = act !== "keep-disabled";
+        const ids = act === "confirm-all" ? pending.map((p) => p.id) : [id];
+        if (enabled && !await confirmModal({ title: "确认自动记忆", message: `允许这 ${ids.length} 位待确认人设自动记录手记和主题记忆？`, confirmLabel: "确认开启" })) return;
+        try {
+          await api("/api/personas/confirm-memory", { method: "POST", body: JSON.stringify({ ids, enabled }) });
+          await maybeAutoSync();
+          await refreshAll();
+        } catch (e) { toast(e.message, "err"); }
+      } else if (act === "history" && card) {
+        const describe = (rel) => rel ? [rel.intimacy, rel.relationshipLabel, rel.stage, rel.userCallsign, rel.mood, rel.impression].filter((x) => x != null).join(" · ") : "未设置";
+        const message = card.relationshipHistory.map(({ before, after }) =>
+          `${after.updatedAt} · ${after.updatedBy === "persona" ? "自主" : "手动"}\n${describe(before)} → ${describe(after)}`).join("\n\n");
+        if (!await confirmModal({ title: "最近关系变化", message, confirmLabel: "撤销最近一次" })) return;
+        try {
+          await api("/api/personas/undo-relationship", { method: "POST", body: JSON.stringify({ id, version: card.version }) });
+          await maybeAutoSync();
+          await refreshAll();
+        } catch (e) { toast(e.message, "err"); }
+      } else if (act === "activate" || act === "deactivate") {
         await api("/api/personas/active", {
           method: "POST",
           body: JSON.stringify({ personaId: act === "activate" ? id : null })
@@ -2521,7 +2549,7 @@ async function openWorkspaceBindModal(initialPath = "", initialPersonaId = null)
 $("btnAddWorkspaceBind").addEventListener("click", () => openWorkspaceBindModal());
 
 function openPersonaEditorModal(card = null) {
-  const autoCfg = card?.autoMemory ?? { enabled: true, sensitivity: "balanced", customCriteria: "" };
+  const autoCfg = { ...card?.autoMemory, enabled: !card || card.granted === true };
   openModal({
     title: card ? `编辑人设卡 · ${card.displayName}` : "新建人设卡",
     wide: true,
@@ -2543,6 +2571,10 @@ function openPersonaEditorModal(card = null) {
             <span>开启自主记录</span>
           </label>
         </div>
+        <label class="switch">
+          <input id="epRelationship" type="checkbox" ${card?.relationshipPolicy?.enabled ? "checked" : ""}>
+          <span class="switch-track"></span><span>允许自主更新关系、心情与印象（亲密度每次最多 5 点）</span>
+        </label>
         <div class="grid2">
           <label class="field">记录细腻度
             <select id="epAutoSens">
@@ -2585,13 +2617,15 @@ function openPersonaEditorModal(card = null) {
             method: "POST",
             body: JSON.stringify({
               id: card?.id || undefined,
+              expectedVersion: card?.version,
+              relationshipPolicy: { enabled: body.querySelector("#epRelationship").checked },
               name: body.querySelector("#epName").value,
               displayName: body.querySelector("#epDisplay").value || undefined,
               description: body.querySelector("#epDesc").value,
               tags: splitTags(body.querySelector("#epTags").value),
               anchorSummary: body.querySelector("#epAnchor").value || undefined,
               systemPrompt: promptEl.value,
-              autoMemory: {
+              autoMemory: card?.permission?.needsConfirmation && !body.querySelector("#epAutoEnabled").checked ? undefined : {
                 enabled: body.querySelector("#epAutoEnabled").checked,
                 sensitivity: body.querySelector("#epAutoSens").value,
                 customCriteria: body.querySelector("#epAutoCriteria").value.trim() || undefined
@@ -3264,7 +3298,7 @@ function openMemoryEditorModal(mem = null) {
               content: body.querySelector("#emContent").value,
               tags: splitTags(body.querySelector("#emTags").value),
               mood: body.querySelector("#emMood").value.trim() || undefined,
-              source: mem?.source || "user"
+              source: "user"
             })
           });
           closeModal();
@@ -5162,7 +5196,10 @@ function setPwaDraftFromPublic(config) {
       quietHoursStart: String(config?.expression?.quietHoursStart || "23:30"),
       quietHoursEnd: String(config?.expression?.quietHoursEnd || "08:30")
     },
+    backgroundPolicy: config?.backgroundPolicy || {},
+    expectedUpdatedAt: state.pwaInfo?.remoteExists ? config?.updatedAt : undefined,
     webPush: {
+      privacyMode: config?.webPush?.privacyMode || "private",
       enabled: Boolean(config?.webPush?.enabled),
       subject: String(config?.webPush?.subject || "mailto:cloudsoul@localhost"),
       vapidPublicKey: String(config?.webPush?.vapidPublicKey || ""),
@@ -5604,6 +5641,11 @@ function capturePwaForm() {
     if ($("exprQuietEnd")?.value) draft.expression.quietHoursEnd = $("exprQuietEnd").value;
   }
   if (draft.webPush) {
+    if ($("backgroundEnabled")) {
+      draft.backgroundPolicy = readPolicyFields($("policyControls"));
+      draft.webPush.privacyMode = $("privacyMode").value;
+      draft.webPush.activePersonaId = $("pushTarget").value;
+    }
     if ($("pwaWebPushEnabled")) draft.webPush.enabled = Boolean($("pwaWebPushEnabled").checked);
     if ($("pwaWebPushCooldown")) {
       draft.webPush.cooldownMinutes = Math.max(
@@ -5614,7 +5656,7 @@ function capturePwaForm() {
     if ($("pwaWebPushTimezone")) {
       draft.webPush.timezoneOffsetMinutes = Math.max(
         -720,
-        Math.min(840, Math.round(Number($("pwaWebPushTimezone").value) || 480))
+        Math.min(840, Math.round(Number($("pwaWebPushTimezone").value || "480")))
       );
     }
   }
@@ -5917,6 +5959,16 @@ function renderPwaConfig() {
   $("pwaAllowModelSwitch").checked = Boolean(draft.llm.allowClientModelSwitch);
   renderPwaSummaryEndpointOptions();
   renderPwaVoiceEndpointOptions();
+  const policyEndpoints = [draft.llm.primary, ...draft.llm.fallbacks]
+    .filter((ep) => typeof ep?.id === "string" && ep.id.trim().length > 0);
+  const target = draft.webPush.activePersonaId;
+  const controls = $("policyControls");
+  controls.innerHTML = `<label>主动推送目标<select id="pushTarget">
+    <option value="">最近绑定的人设</option>
+    ${target && !state.personas.some((p) => p.id === target) ? `<option selected value="${esc(target)}">目标不可用，暂停发送</option>` : ""}
+    ${state.personas.map((p) => `<option value="${esc(p.id)}" ${p.id === target ? "selected" : ""}>${esc(p.displayName)}</option>`).join("")}
+    </select></label>` + policyFields(draft.backgroundPolicy, policyEndpoints, draft.webPush.privacyMode);
+  controls.onchange = markPwaDirty;
   $("pwaAllowAutoMemory").checked = Boolean(draft.features.allowAutoMemoryCard);
   $("pwaAllowImageUpload").checked = Boolean(draft.features.allowImageUpload);
   $("pwaAllowHandoffWrite").checked = Boolean(draft.features.allowHandoffWrite);
@@ -6565,6 +6617,8 @@ async function savePwaConfigFromForm() {
     modelsFetchedAt: profile.modelsFetchedAt || null
   });
   const payload = {
+    expectedUpdatedAt: draft.expectedUpdatedAt,
+    backgroundPolicy: draft.backgroundPolicy,
     pwaUrl: draft.pwaUrl.trim(),
     summaryEndpointId: String(draft.summaryEndpointId || "").trim() || null,
     apiProfiles: Array.isArray(draft.apiProfiles) ? draft.apiProfiles.map(profilePayload) : [],
@@ -6659,11 +6713,12 @@ async function savePwaConfigFromForm() {
     ...(draft.webPush
       ? {
           webPush: {
+            privacyMode: draft.webPush.privacyMode,
             enabled: Boolean(draft.webPush.enabled),
             subject: draft.webPush.subject || "mailto:cloudsoul@localhost",
             cooldownMinutes: Math.max(30, Math.min(1440, Math.round(Number(draft.webPush.cooldownMinutes) || 300))),
-            timezoneOffsetMinutes: Math.max(-720, Math.min(840, Math.round(Number(draft.webPush.timezoneOffsetMinutes) || 480))),
-            ...(draft.webPush.activePersonaId ? { activePersonaId: draft.webPush.activePersonaId } : {})
+            timezoneOffsetMinutes: Math.max(-720, Math.min(840, Math.round(Number(draft.webPush.timezoneOffsetMinutes ?? 480)))),
+            activePersonaId: draft.webPush.activePersonaId || ""
           }
         }
       : {})
@@ -6684,6 +6739,7 @@ async function savePwaConfigFromForm() {
       setPwaDraftFromPublic(data.config);
       renderPwaConfig();
       toast("PWA 运行时配置已加密保存到 R2", "ok");
+      await loadPersonas();
     } catch (err) {
       toast("保存 PWA 配置失败：" + err.message, "err");
     }
@@ -6711,6 +6767,7 @@ async function forcePwaMobileLogout() {
           updatedAt: data.config.updatedAt,
           updatedByDevice: data.config.updatedByDevice
         };
+        state.pwaDraft.expectedUpdatedAt = data.config.updatedAt;
         state.pwaDraft.auth.authVersion = data.config.auth.authVersion;
         renderPwaConfig();
       } else {
@@ -6895,6 +6952,8 @@ function pwaApprovalCardHtml(request) {
     ? `<div class="pwa-approval-thumb"><img class="pwa-approval-img" src="${esc(assetThumbUrl(thumbAssetId))}" alt="目标资源缩略图" loading="lazy" /></div>`
     : `<div class="pwa-approval-thumb">${uiIcon(request.action.startsWith("asset") ? "image" : request.action.startsWith("persona") ? "monitor" : "bookmark", 23)}</div>`;
   const metaParts = [];
+  if (request.payload?.autoMemory) metaParts.push("自动记忆 · " + (request.payload.autoMemory.enabled ? "开启" : "关闭"));
+  if (request.payload?.relationshipPolicy) metaParts.push("自主关系更新 · " + (request.payload.relationshipPolicy.enabled ? "开启" : "关闭"));
   if (request.targetMeta?.layer) metaParts.push(`层级 ${esc(request.targetMeta.layer)}`);
   if (request.targetMeta?.sha256) metaParts.push(`SHA-256 ${esc(request.targetMeta.sha256.slice(0, 12))}…`);
   const summary = request.targetMeta?.summary
@@ -7897,6 +7956,44 @@ function syncExpressionControlsFromDraft() {
   renderDesktopWebPushUi();
 }
 
+function policyFields(policy = {}, endpoints, privacyMode) {
+  const purposes = {
+    proactive: "主动问候", daily_status: "每日状态", rolling_summary: "私聊滚动摘要",
+    group_director: "群聊发言调度", group_summary: "群聊摘要", social_evolution: "关系网总结", dreaming: "梦境"
+  };
+  const check = (id, label) => `<label><input id="${id}" type="checkbox" ${policy[id] === true ? "checked" : ""}>${label}</label>`;
+  return `<label>锁屏通知
+    <select id="privacyMode">
+      <option value="private">私密 · 仅显示 CloudSoul</option>
+      <option value="persona_only" ${privacyMode === "persona_only" ? "selected" : ""}>仅人设名</option>
+      <option value="preview" ${privacyMode === "preview" ? "selected" : ""}>显示人设名与正文预览</option>
+    </select></label>
+    <label><input id="backgroundEnabled" type="checkbox" ${policy.enabled === true ? "checked" : ""}>允许后台调用模型</label>
+    ${check("allowJournalContext", "允许主动问候和每日状态引用私人手记")}
+    ${check("allowGroupContext", "允许后台处理群聊内容")}
+    <label>每天最多调用 <input type="number" min="0" max="10000" id="maxDailyCalls" value="${Number(policy.maxDailyCalls ?? 50)}"> 次</label>
+    <small>按 UTC 日期计数，含重试。每项仅允许勾选的端点，留空即暂停。</small>
+    ${Object.entries(purposes).map(([purpose, label]) => `<fieldset data-purpose="${purpose}"><legend>${label}</legend>
+      ${endpoints.map((ep) => `<label><input type="checkbox" value="${esc(ep.id)}"
+        ${policy.allowedEndpointIds?.[purpose]?.includes(ep.id) ? "checked" : ""}>
+        ${esc(ep.name)} · ${esc(ep.model || ep.id)}${ep.enabled === false ? "（已停用）" : ""}</label>`).join("")}
+    </fieldset>`).join("")}`;
+}
+
+function readPolicyFields(root) {
+  const allowedEndpointIds = {};
+  for (const field of root.querySelectorAll("[data-purpose]")) {
+    allowedEndpointIds[field.dataset.purpose] = Array.from(field.querySelectorAll("input:checked"), (el) => el.value);
+  }
+  return {
+    enabled: root.querySelector("#backgroundEnabled").checked,
+    allowJournalContext: root.querySelector("#allowJournalContext").checked,
+    allowGroupContext: root.querySelector("#allowGroupContext").checked,
+    maxDailyCalls: Number(root.querySelector("#maxDailyCalls").value),
+    allowedEndpointIds
+  };
+}
+
 function renderDesktopWebPushUi() {
   const wp = state.pwaDraft?.webPush;
   const ready = Boolean(wp?.vapidPublicKey && wp?.hasPrivateKey);
@@ -7925,8 +8022,7 @@ function renderDesktopWebPushUi() {
     } else {
       const pubPreview = `${wp.vapidPublicKey.slice(0, 14)}…${wp.vapidPublicKey.slice(-6)}`;
       const devList = (state.desktopPushStatus?.devices || [])
-        .slice(0, 3)
-        .map((d) => d.deviceLabel || "移动设备")
+        .map((d) => (d.deviceLabel || "移动设备") + " · " + (d.personaId || "未绑定，需重新确认"))
         .join("、");
       stateEl.textContent =
         `VAPID 公钥已就绪（${pubPreview}，私钥仅加密留存 R2）· 当前已订阅 ${subCount} 台设备` +
@@ -8786,10 +8882,10 @@ function initVoiceAndExpressionEvents() {
     const btn = $("btnTestDesktopWebPush");
     await withPwaButtonBusy(btn, "推送发送中…", async () => {
       try {
-        const activePersona = getActivePersonaForUi();
+        const activeId = $("pushTarget")?.value || state.activePersonaId;
         const data = await api("/api/pwa/push/test", {
           method: "POST",
-          body: JSON.stringify({ personaId: activePersona?.id || undefined })
+          body: JSON.stringify({ personaId: activeId || undefined })
         });
         const r = data.result || {};
         if (r.ok && r.delivered > 0) {
