@@ -34,6 +34,8 @@ import {
   extractStickerCatalog,
   formatCompactLocalTime,
   orderCandidateEndpoints,
+  type IncomingChatImage,
+  type IncomingChatSticker,
   type MemoryProposal
 } from "./chat.ts";
 import {
@@ -56,6 +58,7 @@ import {
   type PersonaOutfit,
   type PersonaSocialGraph,
   type PersonaSocialLink,
+  type PwaSessionImageRef,
   type PwaSessionStickerRef
 } from "./vault.ts";
 
@@ -69,12 +72,75 @@ export interface GroupMemberContext {
 
 export interface GroupChatRequestBody {
   content?: string;
+  images?: IncomingChatImage[];
+  stickers?: IncomingChatSticker[];
   quote?: PwaGroupMessageQuote;
   continueOnly?: boolean;
   /** Optional explicit speaker override (e.g. regenerate one specific member's reply). */
   targetSpeakerId?: string;
   endpointId?: string;
   localTime?: string;
+}
+
+interface TransientGroupImage extends PwaSessionImageRef {
+  dataUrl?: string;
+}
+
+interface RuntimeGroupMessage extends PwaGroupMessage {
+  transientImages?: TransientGroupImage[];
+}
+
+function sanitizeIncomingGroupImages(raw: unknown): TransientGroupImage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TransientGroupImage[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const dataUrl =
+      typeof rec.dataUrl === "string" &&
+      /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[a-zA-Z0-9+/=]+$/i.test(rec.dataUrl.trim()) &&
+      rec.dataUrl.trim().length <= 4 * 1024 * 1024
+        ? rec.dataUrl.trim()
+        : undefined;
+    const sha256 =
+      typeof rec.sha256 === "string" && /^[a-f0-9]{64}$/i.test(rec.sha256.trim())
+        ? rec.sha256.trim().toLowerCase()
+        : undefined;
+    const assetId = typeof rec.assetId === "string" && rec.assetId.trim() ? rec.assetId.trim().slice(0, 200) : undefined;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 180) : undefined;
+    const summary =
+      typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim().slice(0, 400) : undefined;
+    if (!dataUrl && !sha256 && !assetId) continue;
+    out.push({
+      ...(dataUrl ? { dataUrl } : {}),
+      ...(name ? { name } : {}),
+      ...(assetId ? { assetId } : {}),
+      ...(sha256 ? { sha256 } : {}),
+      ...(summary ? { summary } : {})
+    });
+  }
+  return out;
+}
+
+function sanitizeIncomingGroupStickers(raw: unknown): PwaSessionStickerRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PwaSessionStickerRef[] = [];
+  for (const item of raw.slice(0, 2)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const assetId = typeof rec.assetId === "string" ? rec.assetId.trim().slice(0, 200) : "";
+    if (!assetId) continue;
+    out.push({
+      assetId,
+      ...(typeof rec.sha256 === "string" && /^[a-f0-9]{64}$/i.test(rec.sha256.trim())
+        ? { sha256: rec.sha256.trim().toLowerCase() }
+        : {}),
+      ...(typeof rec.label === "string" && rec.label.trim()
+        ? { label: rec.label.trim().slice(0, 120) }
+        : {})
+    });
+  }
+  return out;
 }
 
 const SSE_HEADERS: HeadersInit = {
@@ -391,7 +457,7 @@ export function buildGroupMemberSystemPrompt(
 function buildGroupUpstreamMessages(
   systemPrompt: string,
   speakerId: string,
-  history: PwaGroupMessage[],
+  history: RuntimeGroupMessage[],
   localTime?: string
 ): Array<Record<string, unknown>> {
   const recent = history.slice(-20);
@@ -407,15 +473,41 @@ function buildGroupUpstreamMessages(
       messages.push({ role: "assistant", content: m.content });
     } else if (m.role === "user") {
       const timeTag = i === recent.length - 1 && compactTime ? `[${compactTime}] ` : "";
-      messages.push({
-        role: "user",
-        content: `${timeTag}${quotePrefix}[用户] ${m.content}`
-      });
+      const stickerNotes = (m.stickers || [])
+        .map((s) => `[发送了表情包：${s.label || "贴纸"}]`)
+        .join(" ");
+      const rawImgs = Array.isArray(m.transientImages)
+        ? m.transientImages.filter((img) => Boolean(img.dataUrl))
+        : [];
+      const persistedImgNotes =
+        rawImgs.length === 0 && Array.isArray(m.images) && m.images.length > 0
+          ? m.images.map((img) => `[附带图片：${img.summary || img.name || "图片"}]`).join(" ")
+          : "";
+      const textBody = [m.content, stickerNotes, persistedImgNotes].filter(Boolean).join("\n").trim();
+      const fullText = `${timeTag}${quotePrefix}[用户] ${textBody || "（发送了图片）"}`;
+      if (rawImgs.length > 0) {
+        messages.push({
+          role: "user",
+          content: [
+            { type: "text", text: fullText },
+            ...rawImgs.map((img) => ({
+              type: "image_url",
+              image_url: { url: img.dataUrl }
+            }))
+          ]
+        });
+      } else {
+        messages.push({ role: "user", content: fullText });
+      }
     } else {
       const otherName = m.speakerName || m.speakerPersonaId || "群友";
+      const stickerNotes = (m.stickers || [])
+        .map((s) => `[发送了表情包：${s.label || "贴纸"}]`)
+        .join(" ");
+      const textBody = [m.content, stickerNotes].filter(Boolean).join(" ").trim();
       messages.push({
         role: "user",
-        content: `[群成员 ${otherName}] ${m.content}`
+        content: `[群成员 ${otherName}] ${textBody}`
       });
     }
   }
@@ -460,21 +552,33 @@ export async function streamGroupChat(
 
   const continueOnly = body.continueOnly === true;
   const userContent = typeof body.content === "string" ? body.content.trim().slice(0, 12_000) : "";
-  if (!continueOnly && !userContent && !body.targetSpeakerId) {
+  const incomingImages = sanitizeIncomingGroupImages(body.images);
+  const incomingStickers = sanitizeIncomingGroupStickers(body.stickers);
+  const hasUserPayload = Boolean(userContent) || incomingImages.length > 0 || incomingStickers.length > 0;
+  if (!continueOnly && !hasUserPayload && !body.targetSpeakerId) {
     return jsonError(400, "消息不能为空", "EMPTY_MESSAGE");
   }
 
   const memberMap = new Map(members.map((m) => [m.personaId, m]));
-  const workingHistory: PwaGroupMessage[] = [...group.messages];
+  const workingHistory: RuntimeGroupMessage[] = [...group.messages];
   const createdMessages: PwaGroupMessage[] = [];
 
-  if (!continueOnly && userContent) {
+  if (!continueOnly && hasUserPayload) {
     const now = Date.now();
+    const persistedImages: PwaSessionImageRef[] = incomingImages.map((img) => ({
+      ...(img.name ? { name: img.name } : {}),
+      ...(img.assetId ? { assetId: img.assetId } : {}),
+      ...(img.sha256 ? { sha256: img.sha256 } : {}),
+      ...(img.summary ? { summary: img.summary } : {}),
+      ...(!img.assetId && !img.sha256 ? { omitted: true } : {})
+    }));
     const userMsg: PwaGroupMessage = {
       id: `gu-${createUlid(now).toLowerCase()}`,
       role: "user",
       content: userContent,
       ts: now,
+      ...(persistedImages.length > 0 ? { images: persistedImages } : {}),
+      ...(incomingStickers.length > 0 ? { stickers: incomingStickers } : {}),
       ...(body.quote?.excerpt
         ? {
             quote: {
@@ -485,9 +589,21 @@ export async function streamGroupChat(
           }
         : {})
     };
-    workingHistory.push(userMsg);
+    const runtimeUserMsg: RuntimeGroupMessage = {
+      ...userMsg,
+      ...(incomingImages.length > 0 ? { transientImages: incomingImages } : {})
+    };
+    workingHistory.push(runtimeUserMsg);
     createdMessages.push(userMsg);
   }
+
+  const directorHint =
+    userContent ||
+    (incomingStickers.length > 0
+      ? `[用户发送了表情包：${incomingStickers.map((s) => s.label || "贴纸").join("、")}]`
+      : incomingImages.length > 0
+        ? `[用户发送了 ${incomingImages.length} 张图片]`
+        : "");
 
   const speakerIds = await pickGroupSpeakers(
     config,
@@ -495,7 +611,7 @@ export async function streamGroupChat(
     members,
     group.messages,
     {
-      userContent,
+      userContent: directorHint,
       continueOnly,
       targetSpeakerId: body.targetSpeakerId,
       signal: options?.signal

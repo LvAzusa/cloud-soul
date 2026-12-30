@@ -3901,4 +3901,36 @@ test("Auto-summarized Social Graph + User Bond, Auto-Saved Memories (DM & Group)
   assert.equal(miaoGraphAfter.body.socialGraph.links.length, 1);
   assert.equal(miaoGraphAfter.body.socialGraph.links[0].callsign, "前辈");
   assert.equal(miaoGraphAfter.body.socialGraph.links[0].relationLabel, "傲娇前辈");
+
+  // 5. Group Chat supports multimodal image attachments & user stickers cleanly
+  let capturedGroupContent = null;
+  const imgDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  const mediaGrpRes = await streamGroupChat(
+    config,
+    clearAvRes.body.group,
+    members,
+    {
+      content: "",
+      images: [{ dataUrl: imgDataUrl, name: "cake.png" }],
+      stickers: [{ assetId: "ast-sticker-1", label: "开心" }],
+      targetSpeakerId: "luna",
+      localTime: "2026/12/30 18:30:00"
+    },
+    {
+      fetchImpl: async (_url, init) => {
+        const reqBody = JSON.parse(String(init.body));
+        capturedGroupContent = reqBody.messages[reqBody.messages.length - 1].content;
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "哇，这块蛋糕看着好好吃！" } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { "content-type": "text/event-stream" } }
+        );
+      }
+    }
+  );
+  assert.equal(mediaGrpRes.status, 200);
+  const mediaSse = await mediaGrpRes.text();
+  assert.ok(mediaSse.includes("蛋糕看着好好吃"));
+  assert.ok(Array.isArray(capturedGroupContent), "group user turn with image must emit multimodal parts");
+  assert.ok(capturedGroupContent.some((p) => p.type === "image_url" && p.image_url.url === imgDataUrl));
+  assert.ok(capturedGroupContent[0].text.includes("[发送了表情包：开心]"));
 });

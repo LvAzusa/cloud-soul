@@ -367,6 +367,9 @@
             <div class="chat-status-strip" id="chatStatusStrip" role="status" aria-live="polite" hidden>
               <span class="chat-status-dot" aria-hidden="true"></span>
               <span id="chatStatusText"></span>
+              <button type="button" class="banner-close chat-status-close" id="btnDismissChatStatus" aria-label="关闭提示">
+                <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+              </button>
             </div>
 
             <div class="handoff-notice-card" id="handoffNoticeCard" hidden></div>
@@ -434,7 +437,7 @@
                 <button type="button" id="btnComposerAdd" class="composer-icon-btn" aria-label="添加图片附件" aria-expanded="false" title="添加图片附件">
                   <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
                 </button>
-                <textarea id="chatInput" rows="1" placeholder="发一句话开始对话..." autocomplete="off" aria-label="消息输入框"></textarea>
+                <textarea id="chatInput" rows="1" placeholder="" autocomplete="off" aria-label="消息输入框"></textarea>
                 <button type="button" id="btnVoiceInput" class="composer-icon-btn voice-mic-btn" aria-label="语音输入" aria-pressed="false" title="点击或按住说话" hidden>
                   <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
                 </button>

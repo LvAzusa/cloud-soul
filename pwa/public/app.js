@@ -2309,7 +2309,6 @@ function renderVoiceCapsule(msg, visibleText) {
     <span class="voice-progress-wrap">
       <span class="voice-meta-row">
         <span data-voice-time>${escapeHtml(timeText)}</span>
-        <span data-voice-mood>${escapeHtml(moodTag)}</span>
       </span>
       <span class="voice-progress-track"><span class="voice-progress-fill" data-voice-fill style="width:${pct}%"></span></span>
     </span>
@@ -2339,10 +2338,6 @@ function updateVoiceCapsuleDom(msgId) {
         : prog.duration
           ? formatAudioSeconds(prog.duration)
           : "朗读";
-  }
-  const moodEl = el.querySelector("[data-voice-mood]");
-  if (moodEl) {
-    moodEl.textContent = prog.mood || (prog.track === "fallback" ? "备用声线" : "");
   }
   const fillEl = el.querySelector("[data-voice-fill]");
   if (fillEl) {
@@ -2941,8 +2936,11 @@ function renderChatAll() {
   }
   if (state.chatMode === "group") {
     renderGroupUtilityBar();
+    renderAttachmentBar();
     renderChatQuoteBar();
     renderGroupFeed();
+    const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+    document.getElementById("chkSaveAttachments").disabled = !allowUpload;
     return;
   }
   renderSessionMenu();
@@ -3038,7 +3036,7 @@ function handleChatEvent(ev, assistant, streamMeta) {
           `${ev.fromEndpointName || ev.fromEndpoint} → ${ev.toEndpointName || ev.toEndpoint}（${ev.model}）· ${ev.reason}`
         );
       } else if (ev.stage === "connected") {
-        setChatStatus("connected", `已连接 ${ev.endpointName} · ${ev.model}`);
+        hideChatStatus();
         assistant.endpointId = ev.endpointId;
         assistant.endpointName = ev.endpointName;
         assistant.model = ev.model;
@@ -3109,6 +3107,7 @@ function handleChatEvent(ev, assistant, streamMeta) {
     }
     case "done": {
       flushStreamingMessageDom();
+      hideChatStatus();
       if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
         assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
       }
@@ -3232,6 +3231,9 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
     if ((assistant.content || "").trim() && assistant.error && !assistant.partial) {
       assistant.partial = true;
     }
+    if (!assistant.error && !assistant.partial) {
+      hideChatStatus();
+    }
     state.streaming = null;
     setSendState(false);
     session.updatedAt = Date.now();
@@ -3269,8 +3271,7 @@ async function startNewAssistantTurn(session, opts = {}) {
 }
 
 async function sendStickerMessage(asset) {
-  if (!asset || state.streaming) return;
-  const session = ensureSession();
+  if (!asset || isAnyStreaming()) return;
   const input = document.getElementById("chatInput");
   const extraText = input ? input.value.trim() : "";
   if (input && extraText) {
@@ -3278,6 +3279,17 @@ async function sendStickerMessage(asset) {
     autoResizeChatInput();
   }
   const label = getStickerLabel(asset);
+  const stickerRef = {
+    assetId: asset.id,
+    ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
+    label
+  };
+  if (state.chatMode === "group") {
+    closeStickerTray();
+    await sendGroupChatMessage({ text: extraText, stickers: [stickerRef] });
+    return;
+  }
+  const session = ensureSession();
   if (session.messages.length === 0 && (!session.name || session.name === "新对话")) {
     session.name = truncate(extraText || `表情包 · ${label}`, 24);
   }
@@ -3286,13 +3298,7 @@ async function sendStickerMessage(asset) {
     role: "user",
     content: extraText,
     ts: Date.now(),
-    stickers: [
-      {
-        assetId: asset.id,
-        ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
-        label
-      }
-    ]
+    stickers: [stickerRef]
   };
   session.messages.push(userMsg);
   session.updatedAt = Date.now();
@@ -6385,8 +6391,12 @@ function updateEnvironmentInfo() {
 
 function autoResizeChatInput() {
   const input = document.getElementById("chatInput");
-  input.style.height = "auto";
-  input.style.height = `${Math.min(140, input.scrollHeight)}px`;
+  const form = document.getElementById("chatForm");
+  if (!input) return;
+  input.style.height = "40px";
+  const nextHeight = input.value ? Math.max(40, Math.min(140, input.scrollHeight)) : 40;
+  input.style.height = `${nextHeight}px`;
+  if (form) form.classList.toggle("is-multiline", nextHeight > 46);
 }
 
 function prefersReducedMotion() {
@@ -6838,12 +6848,14 @@ function setupEvents() {
       return;
     }
     const text = input.value.trim();
-    const hasAttachments = state.chatMode === "dm" && state.pendingAttachments.length > 0;
+    const hasAttachments = state.pendingAttachments.length > 0;
     if (!text && !hasAttachments) return;
     input.value = "";
     autoResizeChatInput();
     await sendChatMessage(text || "请查看这张图片。");
   });
+
+  document.getElementById("btnDismissChatStatus")?.addEventListener("click", hideChatStatus);
 
   document.getElementById("btnPickChatImage").addEventListener("click", () => {
     const picker = document.getElementById("chatImageInput");
@@ -8414,16 +8426,14 @@ function syncChatViewLayout() {
   if (roomView) roomView.hidden = isHub;
   if (dmBar) dmBar.hidden = isGroup;
   if (grpBar) grpBar.hidden = !isGroup;
-  if (syncBar && isGroup) syncBar.hidden = true;
+  if (syncBar) syncBar.hidden = true;
   if (handoffAuto && isGroup) handoffAuto.hidden = true;
   if (handoffNotice && isGroup) handoffNotice.hidden = true;
-  if (addBtn) addBtn.hidden = isGroup;
-  if (composerTools && isGroup) composerTools.hidden = true;
+  if (addBtn) addBtn.hidden = false;
   if (input) {
-    input.placeholder = isGroup
-      ? "在群里说句话，或点击上方 @成员 指定接话..."
-      : "发一句话开始对话...";
+    input.placeholder = "";
   }
+  autoResizeChatInput();
   updateTopBarForMode();
 }
 
@@ -8697,25 +8707,9 @@ function renderSocialHub() {
 function renderDmGroupSyncBar() {
   const bar = document.getElementById("dmGroupSyncBar");
   if (!bar) return;
-  if (state.chatMode !== "dm") {
-    bar.hidden = true;
-    bar.innerHTML = "";
-    return;
-  }
-  const digests = state.vault?.recentGroupDigests || [];
-  if (!Array.isArray(digests) || digests.length === 0) {
-    bar.hidden = true;
-    bar.innerHTML = "";
-    return;
-  }
-  const names = digests.map((d) => `「${d.groupName}」`).join("、");
-  const latest = digests[0];
-  bar.hidden = false;
-  bar.innerHTML = `<span class="dm-group-sync-copy" title="${escapeHtml(latest.summaryText || "")}">
-    ${svgIcon("users")}
-    <span>已记住近期群聊：${escapeHtml(names)}</span>
-  </span>
-  <button type="button" class="btn-ghost btn-xs" data-jump-group="${escapeHtml(latest.groupId)}">进群看看</button>`;
+  // Group->DM memory sync runs silently under the hood; keep the chat space clean without persistent green banners.
+  bar.hidden = true;
+  bar.innerHTML = "";
 }
 
 // ---------------------------------------------------------------------------
@@ -8762,11 +8756,20 @@ function groupMessageStickersHtml(msg) {
 function groupMessageHtml(msg) {
   if (msg.role === "user") {
     const quoteHtml = renderQuoteRefHtml(msg.quote);
+    const images = (msg.images || []).map(messageImageHtml).join("");
+    const stickers = messageStickersHtml(msg);
+    const hasBubbleBody = Boolean(images) || Boolean((msg.content || "").trim()) || Boolean(quoteHtml);
     return `<article class="msg msg-user" data-msg-id="${escapeHtml(msg.id)}">
-      <div class="msg-bubble user-bubble" data-msg-bubble="${escapeHtml(msg.id)}">
+      ${
+        hasBubbleBody
+          ? `<div class="msg-bubble user-bubble" data-msg-bubble="${escapeHtml(msg.id)}">
         ${quoteHtml}
-        <div class="msg-text">${escapeHtml(msg.content || "")}</div>
-      </div>
+        ${images ? `<div class="msg-attachments">${images}</div>` : ""}
+        ${msg.content ? `<div class="msg-text">${escapeHtml(msg.content || "")}</div>` : ""}
+      </div>`
+          : ""
+      }
+      ${stickers}
     </article>`;
   }
   const pid = msg.speakerPersonaId || "";
@@ -8839,25 +8842,50 @@ async function sendGroupChatMessage(opts = {}) {
   const continueOnly = opts.continueOnly === true;
   const targetSpeakerId = opts.targetSpeakerId || "";
   const text = typeof opts.text === "string" ? opts.text.trim() : "";
-  if (!continueOnly && !text && !targetSpeakerId) return;
+  const stickers = Array.isArray(opts.stickers) ? opts.stickers : [];
+  const attachments = !continueOnly
+    ? state.pendingAttachments.map((a) => ({
+        dataUrl: a.dataUrl,
+        name: a.name || "图片",
+        ...(a.assetId ? { assetId: a.assetId } : {}),
+        ...(a.sha256 ? { sha256: a.sha256 } : {}),
+        ...(a.summary ? { summary: a.summary } : {})
+      }))
+    : [];
+  const hasPayload = Boolean(text) || attachments.length > 0 || stickers.length > 0;
+  if (!continueOnly && !hasPayload && !targetSpeakerId) return;
 
   const quote = !continueOnly && state.quotedMessage ? { ...state.quotedMessage } : null;
   if (!continueOnly) {
     state.quotedMessage = null;
+    state.pendingAttachments = [];
+    renderAttachmentBar();
     renderChatQuoteBar();
   }
 
   let optimisticUserMsg = null;
-  if (!continueOnly && text) {
+  if (!continueOnly && hasPayload) {
     optimisticUserMsg = {
       id: uid("gu"),
       role: "user",
       content: text,
       ts: Date.now(),
+      ...(attachments.length > 0 ? { images: attachments } : {}),
+      ...(stickers.length > 0 ? { stickers } : {}),
       ...(quote ? { quote } : {})
     };
     group.messages.push(optimisticUserMsg);
     renderGroupFeed();
+    const saveToLibrary =
+      document.getElementById("chkSaveAttachments")?.checked &&
+      Boolean(state.vault?.features?.allowImageUpload);
+    if (attachments.length > 0 && saveToLibrary) {
+      uploadChatAttachments(attachments, null, optimisticUserMsg).catch((err) => {
+        if (!(err instanceof AuthRequiredError)) {
+          showToast(`图片存入资源库失败：${err && err.message ? err.message : err}`);
+        }
+      });
+    }
   }
 
   const controller = new AbortController();
@@ -8874,6 +8902,8 @@ async function sendGroupChatMessage(opts = {}) {
       signal: controller.signal,
       body: JSON.stringify({
         ...(text ? { content: text } : {}),
+        ...(attachments.length > 0 ? { images: attachments } : {}),
+        ...(stickers.length > 0 ? { stickers } : {}),
         ...(quote ? { quote } : {}),
         ...(continueOnly ? { continueOnly: true } : {}),
         ...(targetSpeakerId ? { targetSpeakerId } : {}),
@@ -8913,10 +8943,7 @@ async function sendGroupChatMessage(opts = {}) {
             optimisticUserMsg.id = ev.userMessage.id;
             optimisticUserMsg.ts = ev.userMessage.ts;
           }
-          const names = (ev.speakers || []).map((s) => s.displayName || personaDisplayName(s.personaId));
-          if (names.length > 0) {
-            setChatStatus("connected", `本轮发言顺序：${names.join(" → ")}`);
-          }
+          hideChatStatus();
         } else if (ev.type === "speaker_start") {
           flushStreamingMessageDom();
           const msgObj = {
@@ -8930,7 +8957,7 @@ async function sendGroupChatMessage(opts = {}) {
           activeMsgs.set(ev.messageId, msgObj);
           group.messages.push(msgObj);
           if (state.groupStreaming) state.groupStreaming.activeMessageId = ev.messageId;
-          setChatStatus("connected", `${msgObj.speakerName} 正在输入…`);
+          hideChatStatus();
           renderGroupFeed();
         } else if (ev.type === "delta") {
           const msgObj = activeMsgs.get(ev.messageId);
