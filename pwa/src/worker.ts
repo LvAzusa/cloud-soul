@@ -177,6 +177,14 @@ function errorResponse(err: unknown): Response {
   return json({ ok: false, error: "服务器内部错误" }, 500);
 }
 
+// Store only a verifier. Returning an approval must never disclose its cancellation credential.
+async function installationVerifier(request: Request, fallback?: unknown): Promise<string | undefined> {
+  const token = request.headers.get("x-cloudsoul-client-id") || (typeof fallback === "string" ? fallback : "");
+  if (!token.trim()) return undefined;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token.trim()));
+  return "sha256-" + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
 function deviceIdOf(env: Env): string {
   const raw = (env.PWA_DEVICE_ID || "mobile-pwa").trim();
   return isValidId(raw) ? raw : "mobile-pwa";
@@ -560,7 +568,6 @@ async function handleRequest(
             description: p.description,
             avatarAssetId: p.avatarAssetId,
             ...(p.avatarSha256 ? { avatarSha256: p.avatarSha256 } : {}),
-            relationship: p.relationship,
             tags: p.tags,
             version: p.version,
             updatedAt: p.updatedAt
@@ -918,13 +925,15 @@ async function handleRequest(
               ) {
                 const socialTask = (async () => {
                   try {
-                    const socialMembers = await Promise.all(
-                      memberDescriptors.map(async (d) => ({
-                        personaId: d.personaId,
-                        displayName: d.displayName,
-                        socialGraph: await readSocialGraph(bucket, prefix, d.personaId, true)
-                      }))
-                    );
+                    const socialMembers = (await Promise.all(
+                      memberDescriptors.map(async d => {
+                        const card = await loadPersonaCard(bucket, prefix, d.personaId);
+                        if (!card) return null;
+                        return { personaId: card.id, displayName: card.displayName || card.name,
+                          socialGraph: await readSocialGraph(bucket, prefix, card.id, true) };
+                      })
+                    )).filter(m => m !== null);
+                    if (socialMembers.length < 2) return;
                     const hasMissingLink = socialMembers.some((m) =>
                       socialMembers.some(
                         (other) =>
@@ -1137,7 +1146,7 @@ async function handleRequest(
         const sessionSummarizeMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/summarize$/);
         if (sessionSummarizeMatch && request.method === "POST") {
           const sessionId = decodePathSegment(sessionSummarizeMatch[1]);
-          if (sessionId === null || !isValidId(sessionId)) {
+          if (sessionId === null || sessionId === "index" || !isValidId(sessionId)) {
             return json({ ok: false, error: "无效的会话 ID" }, 400);
           }
           const body = (await parseJsonObject(request)) ?? {};
@@ -1176,14 +1185,15 @@ async function handleRequest(
           const updated = await applySessionRollingSummary(bucket, prefix, {
             personaId: persona.id,
             sessionId,
+            historyEpoch: session.historyEpoch,
             rollingSummary: generated.rollingSummary,
             summarizedCount: plan.nextSummarizedCount,
             summarizedUpToMessageId: plan.nextSummarizedUpToMessageId
           });
           return json({
             ok: true,
-            summarized: true,
-            session: updated ?? session,
+            summarized: !!updated,
+            session: updated ?? await loadSession(bucket, prefix, persona.id, sessionId),
             endpointId: generated.endpointId,
             endpointName: generated.endpointName,
             model: generated.model
@@ -1194,7 +1204,7 @@ async function handleRequest(
         const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
         if (sessionMatch) {
           const sessionId = decodePathSegment(sessionMatch[1]);
-          if (sessionId === null || !isValidId(sessionId)) {
+          if (sessionId === null || sessionId === "index" || !isValidId(sessionId)) {
             return json({ ok: false, error: "无效的会话 ID" }, 400);
           }
           if (request.method === "GET") {
@@ -1217,6 +1227,7 @@ async function handleRequest(
             );
             if ("response" in persona) return persona.response;
             try {
+              if ("mutation" in body && !isRecord(body.mutation)) return json({ ok: false, error: "无效的会话变更" }, 400);
               const result = isRecord(body.mutation)
                 ? await mutateSession(
                     bucket,
@@ -1260,6 +1271,7 @@ async function handleRequest(
           const body = await parseJsonObject(request);
           if (!body) return json({ ok: false, error: "Invalid JSON body" }, 400);
           const chatBody = body as ChatRequestBody;
+          if (typeof chatBody.sessionId === "string" && chatBody.sessionId.trim() === "index") return json({ ok: false, error: "无效的会话 ID" }, 400);
           const persona = await resolvePersonaId(bucket, prefix, chatBody.personaId);
           if ("response" in persona) return persona.response;
           const sessionId =
@@ -1323,6 +1335,7 @@ async function handleRequest(
                       await applySessionRollingSummary(bucket, prefix, {
                         personaId: persona.id,
                         sessionId,
+                        historyEpoch: existingSession?.historyEpoch ?? 0,
                         rollingSummary: generated.rollingSummary,
                         summarizedCount: turn.rollingSummaryPlan.nextSummarizedCount,
                         summarizedUpToMessageId: turn.rollingSummaryPlan.nextSummarizedUpToMessageId,
@@ -1876,6 +1889,10 @@ async function handleRequest(
                 if (!isRecord(body.payload)) {
                   throw new VaultError("缺少要提交修改的人设内容", 400);
                 }
+                if ("autoMemory" in body.payload && (!isRecord(body.payload.autoMemory) ||
+                    typeof body.payload.autoMemory.enabled !== "boolean")) {
+                  throw new VaultError("自动记忆修改必须包含 enabled", 400);
+                }
                 const payload = sanitizePersonaPayload(body.payload);
                 if (Object.keys(payload).length === 0) {
                   throw new VaultError("没有可提交的人设修改内容", 400);
@@ -1896,6 +1913,10 @@ async function handleRequest(
               }
             }
 
+            if ((action.startsWith("persona.") || action === "asset.set_avatar") && body.targetBaseVersion !== undefined &&
+                body.targetBaseVersion !== vault.persona.version) {
+              throw new VaultError("人设版本已变更，请重新加载", 409, "APPROVAL_TARGET_CONFLICT");
+            }
             const { approval, deduped } = await createApproval(bucket, prefix, {
               personaId: persona.id,
               action,
@@ -1906,12 +1927,9 @@ async function handleRequest(
               payload: approvalInput.payload,
               clientRequestId:
                 typeof body.clientRequestId === "string" ? body.clientRequestId : undefined,
-              clientInstallationId:
-                typeof body.clientInstallationId === "string"
-                  ? body.clientInstallationId
-                  : request.headers.get("x-cloudsoul-client-id") || undefined,
+              clientInstallationId: await installationVerifier(request, body.clientInstallationId),
               targetBaseVersion:
-                action === "persona.update" || action === "persona.delete"
+                action.startsWith("persona.") || action === "asset.set_avatar"
                   ? vault.persona.version
                   : undefined,
               deviceId
@@ -2108,7 +2126,8 @@ async function handleRequest(
               bucket,
               prefix,
               approvalId,
-              deviceId
+              deviceId,
+              await installationVerifier(request)
             );
             return json({ ok: true, approval });
           } catch (err) {

@@ -1018,14 +1018,13 @@ export async function loadSocialHubOverview(
         description: p.description || "",
         ...(avatarAssetId ? { avatarAssetId } : {}),
         ...(avatarSha256 ? { avatarSha256 } : {}),
-        ...(p.relationship ? { relationship: p.relationship } : {}),
         tags: p.tags || [],
         ...(dailyStatusText ? { dailyStatusText, dailyStatusSlotLabel: DAILY_SLOT_LABELS[currentSlot] } : {}),
         ...(overview.latestSessionId
           ? {
               lastSessionId: overview.latestSessionId,
-              lastSessionTitle: overview.latestSessionTitle || "新对话",
-              lastPreview: overview.latestSessionPreview || overview.latestSessionTitle || ""
+              lastSessionTitle: "新对话",
+              lastPreview: ""
             }
           : {}),
         lastUpdatedAt: overview.latestSessionAt || Date.parse(p.updatedAt || "") || 0,

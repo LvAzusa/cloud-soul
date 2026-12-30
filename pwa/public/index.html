@@ -1735,6 +1735,31 @@
       </form>
     </div>
 
+    <!-- ============================= PWA-Only Social Hub Friend Note Modal ============================= -->
+    <div id="hubNoteModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hubNoteModalTitle" hidden>
+      <form class="composer-card modal-surface sheet-panel" id="hubNoteForm">
+        <div class="sheet-handle-zone" aria-hidden="true"><span class="sheet-grip"></span></div>
+        <div class="lightbox-header sheet-swipe-header">
+          <strong id="hubNoteModalTitle">编辑星云大厅备注</strong>
+          <button id="btnCloseHubNote" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+        <div class="composer-body">
+          <p class="form-hint" id="hubNoteSubtitle">仅保存在当前手机端星云大厅展示，不会同步到桌面端或修改私聊记录。</p>
+          <label class="form-field">
+            <span>自定义备注</span>
+            <input id="hubNoteInput" type="text" maxlength="60" placeholder="写一句给她的专属备注（留空可清除）" autocomplete="off" />
+          </label>
+          <div class="composer-actions">
+            <button id="btnClearHubNote" class="btn-secondary btn-sm" type="button">清空备注</button>
+            <button id="btnCancelHubNote" class="btn-secondary" type="button">取消</button>
+            <button id="btnSaveHubNote" class="btn-primary" type="submit">保存备注</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script type="module" src="/app.js"></script>

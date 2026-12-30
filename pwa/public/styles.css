@@ -7812,6 +7812,51 @@ button.lb-tool:hover {
   white-space: nowrap;
 }
 
+.hub-row-preview-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hub-row-preview-line .hub-row-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hub-row-preview.is-placeholder {
+  color: var(--muted);
+}
+
+.hub-note-edit-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.hub-note-edit-btn:hover,
+.hub-note-edit-btn:focus-visible {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.28);
+  color: var(--accent-soft);
+}
+
+.hub-note-edit-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
 .hub-row-sub {
   display: flex;
   align-items: center;

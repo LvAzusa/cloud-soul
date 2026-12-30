@@ -30,6 +30,10 @@ const ACTION_LABELS = {
 
 const APPROVAL_STATUS = {
   pending: "待确认",
+  applying: "执行中",
+  local_applied: "本机已生效，待同步",
+  sync_pending: "待同步",
+  needs_review: "需复核",
   approved: "已批准",
   rejected: "已驳回",
   cancelled: "已撤回"
@@ -433,6 +437,12 @@ function showLogin() {
 
 /** fetch wrapper: surfaces 401 by showing the login modal and throwing AuthRequiredError. */
 async function api(url, options = {}) {
+  if (url.startsWith("/api/approvals") && ["POST", "DELETE"].includes(options.method)) {
+    const key = "cs_approval_installation";
+    const token = storageGet(key) || crypto.randomUUID();
+    storageSet(key, token);
+    options.headers = { ...options.headers, "x-cloudsoul-client-id": token };
+  }
   const res = await fetch(url, { cache: "no-store", ...options });
   if (res.status === 401) {
     showLogin();
@@ -670,7 +680,7 @@ function computeLastPreview(messages) {
 }
 
 function normalizeStoredSession(raw) {
-  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  if (!raw || typeof raw !== "object" || !raw.id || raw.id === "index") return null;
   const messages = Array.isArray(raw.messages) ? raw.messages : [];
   const handoffContext =
     raw.handoffContext &&
@@ -812,9 +822,6 @@ function serializeSessionForCloud(session) {
     revision: Number(session.revision) || 0,
     baseRevision: Number(session.revision) || 0,
     historyEpoch: Number(session.historyEpoch) || 0,
-    ...(Array.isArray(session.deletedMessageIds) && session.deletedMessageIds.length
-      ? { deletedMessageIds: session.deletedMessageIds }
-      : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     archived: Boolean(session.archived),
@@ -969,7 +976,7 @@ function applyCloudSessionToLocal(remote, existing) {
 }
 
 async function fetchCloudSessionDetail(personaId, sessionId, options = {}) {
-  if (!personaId || !sessionId) return null;
+  if (!personaId || !sessionId || sessionId === "index") return null;
   try {
     const res = await api(
       `/api/sessions/${encodeURIComponent(sessionId)}?personaId=${encodeURIComponent(personaId)}`
@@ -982,6 +989,8 @@ async function fetchCloudSessionDetail(personaId, sessionId, options = {}) {
       state.streaming && state.streaming.sessionId === sessionId;
     const idx = state.sessions.findIndex((s) => s.id === sessionId);
     const existing = idx >= 0 ? state.sessions[idx] : null;
+    if ((existing?.revision || 0) > (data.session.revision || 0)) return existing;
+    if (!options.afterConflict && sessionCloudPushQueue.has(JSON.stringify([personaId, sessionId]))) return existing;
     if (isCurrentlyStreamingThis) {
       // Only fold non-disruptive rollingSummary metadata while streaming.
       if (existing && data.session.rollingSummary) {
@@ -1014,6 +1023,50 @@ async function fetchCloudSessionDetail(personaId, sessionId, options = {}) {
   }
 }
 
+function enqueueSessionWrite(personaId, sessionId, task) {
+  if (!personaId || !sessionId || sessionId === "index") return Promise.reject(new Error("无效的会话 ID"));
+  const key = JSON.stringify([personaId, sessionId]);
+  const previous = sessionCloudPushQueue.get(key) || Promise.resolve();
+  const next = previous.catch(() => null).then(task).finally(() => {
+    if (sessionCloudPushQueue.get(key) === next) sessionCloudPushQueue.delete(key);
+  });
+  sessionCloudPushQueue.set(key, next);
+  return next;
+}
+
+// Reconcile only the snapshot acknowledged by the server. Preserve message objects
+// appended or still being streamed locally while this request was in flight.
+function absorbSessionWrite(target, sent, remote) {
+  if (remote.revision < (target.revision || 0)) return false;
+  const absorbed = applyCloudSessionToLocal(remote, target);
+  if (!absorbed) return false;
+  const before = new Map(sent.messages.map(m => [m.id, JSON.stringify(m)]));
+  const current = serializeSessionForCloud(target);
+  const changed = new Map();
+  current.messages.forEach((m, i) => {
+    if (before.get(m.id) !== JSON.stringify(m) || state.streaming?.messageId === m.id)
+      changed.set(m.id, target.messages[i]);
+  });
+  const deleted = new Set(remote.deletedMessageIds || []);
+  target.messages = absorbed.messages.map(m => {
+    const local = changed.get(m.id);
+    changed.delete(m.id);
+    return m.origin === "proactive" ? m : local || m;
+  });
+  for (const m of changed.values()) if (!deleted.has(m.id)) target.messages.push(m);
+  target.revision = remote.revision;
+  target.historyEpoch = remote.historyEpoch;
+  target.deletedMessageIds = [...deleted];
+  target.syncedAt = Number(remote.updatedAt) || Date.now();
+  target.updatedAt = Math.max(target.updatedAt || 0, target.syncedAt);
+  target.cloudLoaded = true;
+  target.messageCount = target.messages.length;
+  target.lastPreview = computeLastPreview(target.messages);
+  for (const field of ["rollingSummary", "rollingSummaryUpdatedAt", "summarizedCount", "summarizedUpToMessageId"])
+    target[field] = absorbed[field];
+  return true;
+}
+
 function queueSessionCloudSave(session) {
   const personaId = state.activePersonaId;
   if (!personaId || !session?.id) return Promise.resolve(null);
@@ -1022,20 +1075,17 @@ function queueSessionCloudSave(session) {
   if (session.messages.length === 0 && !session.handoffContext && !session.syncedAt && !session.archived) {
     return Promise.resolve(null);
   }
-  const queueKey = `${personaId}:${session.id}`;
-  const prev = sessionCloudPushQueue.get(queueKey) || Promise.resolve(null);
-  const next = prev
-    .catch(() => null)
-    .then(async () => {
-      const live = state.sessions.find((s) => s.id === session.id) || session;
-      if (state.activePersonaId !== personaId) return null;
+  return enqueueSessionWrite(personaId, session.id, async () => {
+      const live = state.sessions.find(s => s.id === session.id);
+      if (!live || state.activePersonaId !== personaId || state.sessionsPersonaId !== personaId) return null;
+      const sent = serializeSessionForCloud(live);
       try {
         const res = await api(`/api/sessions/${encodeURIComponent(live.id)}`, {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             personaId,
-            session: serializeSessionForCloud(live)
+            session: sent
           })
         });
         if (!res.ok) {
@@ -1045,43 +1095,11 @@ function queueSessionCloudSave(session) {
           return null;
         }
         const data = await res.json().catch(() => ({}));
-        const target = state.sessions.find((s) => s.id === live.id);
-        if (target && data.session) {
-          const isStreamingThis = state.streaming && state.streaming.sessionId === target.id;
-          target.revision = Number(data.session.revision) || target.revision || 0;
-          target.historyEpoch = Number(data.session.historyEpoch) || target.historyEpoch || 0;
-          target.deletedMessageIds = Array.isArray(data.session.deletedMessageIds)
-            ? data.session.deletedMessageIds
-            : target.deletedMessageIds || [];
-          target.syncedAt = Math.max(target.updatedAt || 0, Number(data.session.updatedAt) || Date.now());
-          target.cloudLoaded = true;
-          let messagesChanged = false;
-          if (!isStreamingThis && Array.isArray(data.session.messages)) {
-            const absorbed = applyCloudSessionToLocal(data.session, target);
-            if (absorbed) {
-              const prevIds = target.messages.map((m) => m.id).join(",");
-              const nextIds = absorbed.messages.map((m) => m.id).join(",");
-              if (prevIds !== nextIds) {
-                target.messages = absorbed.messages;
-                messagesChanged = true;
-              }
-            }
-          }
-          target.messageCount = target.messages.length;
-          target.lastPreview = computeLastPreview(target.messages);
-          if (data.session.rollingSummary) {
-            target.rollingSummary = data.session.rollingSummary;
-            target.rollingSummaryUpdatedAt = data.session.rollingSummaryUpdatedAt || "";
-            target.summarizedCount = data.session.summarizedCount || 0;
-            target.summarizedUpToMessageId = data.session.summarizedUpToMessageId || "";
-          } else if (target.rollingSummary && !data.session.rollingSummary) {
-            target.rollingSummary = "";
-            target.rollingSummaryUpdatedAt = "";
-            target.summarizedCount = 0;
-            target.summarizedUpToMessageId = "";
-          }
+        if (state.activePersonaId !== personaId || state.sessionsPersonaId !== personaId) return null;
+        const target = state.sessions.find(s => s.id === live.id);
+        if (target && data.session && absorbSessionWrite(target, sent, data.session)) {
           saveSessions();
-          if (messagesChanged && state.activeSessionId === target.id && state.chatMode !== "group") {
+          if (state.activeSessionId === target.id && state.chatMode !== "group") {
             renderChatFeed();
           }
         }
@@ -1097,8 +1115,6 @@ function queueSessionCloudSave(session) {
         return null;
       }
     });
-  sessionCloudPushQueue.set(queueKey, next);
-  return next;
 }
 
 function scheduleRollingSummaryRefresh(personaId, sessionId) {
@@ -1141,6 +1157,7 @@ async function syncSessionsFromCloud(personaId) {
     const needsFetchIds = new Set();
 
     for (const entry of remoteEntries) {
+      if (entry.id === "index") continue;
       const local = localById.get(entry.id);
       if (!local) {
         merged.push({
@@ -1165,6 +1182,7 @@ async function syncSessionsFromCloud(personaId) {
         needsFetchIds.add(entry.id);
       } else {
         const remoteNewer =
+          (entry.revision || 0) > (local.revision || 0) ||
           (entry.updatedAt || 0) > (local.updatedAt || 0) ||
           Boolean(
             entry.rollingSummaryUpdatedAt &&
@@ -1266,6 +1284,7 @@ function ensureSession() {
 }
 
 async function switchSession(id) {
+  if (id === "index") return;
   if (state.streaming) {
     showToast("模型正在生成，请先停止");
     return;
@@ -1398,6 +1417,7 @@ function toggleArchiveSession(id) {
 }
 
 async function deleteSession(id) {
+  if (id === "index") return;
   if (state.streaming) {
     showToast("模型正在生成，请先停止");
     return;
@@ -1421,10 +1441,13 @@ async function deleteSession(id) {
   hideChatStatus();
   if (personaId && state.health?.r2Bound) {
     try {
-      await api(
+      await enqueueSessionWrite(personaId, id, async () => {
+          const res = await api(
         `/api/sessions/${encodeURIComponent(id)}?personaId=${encodeURIComponent(personaId)}`,
         { method: "DELETE" }
-      );
+          );
+          if (!res.ok) throw new Error(String(res.status));
+        });
     } catch (err) {
       if (!(err instanceof AuthRequiredError)) {
         showToast(`云端删除失败：${err?.message || err}`);
@@ -2055,7 +2078,7 @@ function renderAttachmentBar() {
     )
     .join("");
   const saveBox = document.getElementById("chkSaveAttachments");
-  const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+  const allowUpload = Boolean(state.vault?.features?.allowImageUpload ?? state.health?.features?.allowImageUpload);
   saveBox.disabled = !allowUpload;
   document.getElementById("saveAttachmentsLabel").title = allowUpload
     ? "发送时把附件同时保存到资源库"
@@ -2981,7 +3004,7 @@ function renderChatAll() {
     renderAttachmentBar();
     renderChatQuoteBar();
     renderGroupFeed();
-    const allowUpload = Boolean(state.vault?.features?.allowImageUpload);
+    const allowUpload = Boolean(state.vault?.features?.allowImageUpload ?? state.health?.features?.allowImageUpload);
     document.getElementById("chkSaveAttachments").disabled = !allowUpload;
     return;
   }
@@ -3415,7 +3438,15 @@ async function sendChatMessage(text) {
 
 async function mutateCloudSession(session, mutation) {
   const personaId = state.activePersonaId;
-  if (!personaId || !session?.id || !state.health?.r2Bound || !session.syncedAt) return { ok: true, skipped: true };
+  if (!personaId || !session?.id || !state.health?.r2Bound) return { ok: true, skipped: true };
+  return enqueueSessionWrite(personaId, session.id, async () => {
+    if (personaId !== state.activePersonaId || currentSession() !== session || state.streaming) return { ok: false };
+    if (!session.syncedAt) return { ok: true, skipped: true };
+    const sent = serializeSessionForCloud(session);
+    if (mutation.baseRevision !== sent.baseRevision || mutation.historyEpoch !== sent.historyEpoch) {
+      showToast("会话已更新，请核对后重试");
+      return { ok: false };
+    }
   try {
     const res = await api(`/api/sessions/${encodeURIComponent(session.id)}`, {
       method: "PUT",
@@ -3423,8 +3454,9 @@ async function mutateCloudSession(session, mutation) {
       body: JSON.stringify({ personaId, mutation })
     });
     const data = await res.json().catch(() => ({}));
+    if (state.activePersonaId !== personaId || state.sessionsPersonaId !== personaId) return { ok: false };
     if (res.status === 409) {
-      await fetchCloudSessionDetail(personaId, session.id);
+      await fetchCloudSessionDetail(personaId, session.id, { afterConflict: true });
       showToast(data.error || "会话已有新消息，已自动同步最新记录");
       return { ok: false, conflict: true };
     }
@@ -3432,20 +3464,16 @@ async function mutateCloudSession(session, mutation) {
       showToast(data.error || `同步会话变更失败 (${res.status})`);
       return { ok: false };
     }
-    if (data.session) {
-      const idx = state.sessions.findIndex((s) => s.id === session.id);
-      const absorbed = applyCloudSessionToLocal(data.session, session);
-      if (absorbed && idx >= 0) {
-        state.sessions[idx] = absorbed;
-        saveSessions();
-      }
-    }
-    return { ok: true, session: data.session };
+    if (!data.session || !state.sessions.includes(session) || !absorbSessionWrite(session, sent, data.session))
+      return { ok: false };
+    saveSessions();
+    return { ok: currentSession() === session && !state.streaming, session: data.session };
   } catch (err) {
     if (err instanceof AuthRequiredError) return { ok: false };
     showToast(`会话变更同步失败：${err?.message || err}`);
     return { ok: false };
   }
+  });
 }
 
 async function regenerateMessage(messageId) {
@@ -3461,7 +3489,8 @@ async function regenerateMessage(messageId) {
     historyEpoch: Number(session.historyEpoch) || 0
   });
   if (!synced.ok) return;
-  const live = currentSession() || session;
+  if (currentSession() !== session || state.streaming) return;
+  const live = session;
   if (synced.skipped) {
     const cutIdx = live.messages.findIndex((m) => m.id === messageId);
     if (cutIdx >= 0) live.messages.splice(cutIdx);
@@ -3498,7 +3527,8 @@ async function editAndResend(messageId) {
     historyEpoch: Number(session.historyEpoch) || 0
   });
   if (!synced.ok) return;
-  const live = currentSession() || session;
+  if (currentSession() !== session || state.streaming) return;
+  const live = session;
   if (synced.skipped) {
     const cutIdx = live.messages.findIndex((m) => m.id === messageId);
     if (cutIdx >= 0) live.messages.splice(cutIdx);
@@ -4257,6 +4287,7 @@ async function handleChatImageFiles(files) {
 }
 
 async function uploadChatAttachments(attachments, session, userMsg) {
+  const uploadPersonaId = state.activePersonaId;
   let linkedAny = false;
   for (let i = 0; i < attachments.length; i += 1) {
     const attachment = attachments[i];
@@ -4268,7 +4299,7 @@ async function uploadChatAttachments(attachments, session, userMsg) {
       const form = new FormData();
       form.append("file", file);
       if (thumb) form.append("thumb", thumb, "thumb.webp");
-      form.append("personaId", state.activePersonaId);
+      form.append("personaId", uploadPersonaId);
       form.append("summary", `对话图片 · ${attachment.name || "图片"}`);
       form.append("tags", "聊天附图");
       form.append("filename", attachment.name || file.name);
@@ -4293,6 +4324,7 @@ async function uploadChatAttachments(attachments, session, userMsg) {
       return;
     }
   }
+  if (uploadPersonaId !== state.activePersonaId) return;
   if (linkedAny && session) {
     session.updatedAt = Date.now();
     saveSessions();
@@ -5909,7 +5941,7 @@ async function downloadLightboxAsset() {
 // ---------------------------------------------------------------------------
 
 function openApprovalModal(draft) {
-  state.approvalDraft = draft;
+  state.approvalDraft = { ...draft, personaId: state.activePersonaId, targetBaseVersion: state.vault?.persona?.version };
   document.getElementById("approvalTitle").textContent = draft.title || ACTION_LABELS[draft.action] || "申请桌面端确认";
   document.getElementById("approvalPrompt").textContent = draft.prompt || "";
   document.getElementById("approvalReason").value = "";
@@ -5925,6 +5957,7 @@ function closeApprovalModal() {
 function openPersonaEditModal() {
   const p = state.vault?.persona;
   if (!p) return;
+  state.personaEditBase = { id: p.id, version: p.version };
   document.getElementById("peDisplayName").value = p.displayName || "";
   document.getElementById("peDescription").value = p.description || "";
   document.getElementById("peRelLabel").value = p.relationship?.relationshipLabel || "";
@@ -6148,7 +6181,7 @@ function currentTabId() {
   return document.querySelector(".nav-btn.active")?.dataset.tab || "chat";
 }
 
-function switchTab(tabId) {
+function switchTab(tabId, direct = false) {
   const wasSameChatTab = state.currentTab === "chat" && tabId === "chat";
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
@@ -6158,7 +6191,7 @@ function switchTab(tabId) {
   });
   state.currentTab = tabId;
   closeBubbleActionMenu();
-  if (wasSameChatTab && state.chatMode !== "hub") {
+  if (!direct && wasSameChatTab && state.chatMode !== "hub") {
     enterSocialHub();
     return;
   }
@@ -6330,34 +6363,25 @@ function renderAll() {
 // ---------------------------------------------------------------------------
 
 async function refreshVault(opts = {}) {
-  if (!state.activePersonaId) return;
-  const includeArchived =
-    opts.includeArchived === true || state.memoryShowArchived || state.galleryShowArchived;
-  try {
-    const res = await api(
-      `/api/vault?personaId=${encodeURIComponent(state.activePersonaId)}&includeArchived=${includeArchived ? "1" : "0"}`
-    );
-    if (!res.ok) return;
-    const data = await res.json();
-    if (!data.vault) return;
-    state.vault = data.vault;
-    state.vaultArchivedLoaded = includeArchived;
-    maybeSeedEmptySessionWithHandoff();
-    renderAll();
-    if (state.lightboxAssetId && !document.getElementById("lightboxModal").hidden) {
-      const asset = findAsset(state.lightboxAssetId);
-      if (asset) openLightbox(asset);
-      else closeLightbox();
-    }
-  } catch (err) {
-    if (!(err instanceof AuthRequiredError)) console.error(err);
+  if (!state.activePersonaId) return false;
+  const includeArchived = Boolean(opts.includeArchived || state.memoryShowArchived || state.galleryShowArchived);
+  const query = `includeArchived=${includeArchived ? "1" : "0"}`;
+  const loaded = await ensureActiveVaultLoaded({ force: true, includeArchived, query, refresh: true });
+  if (loaded && state.lightboxAssetId && !document.getElementById("lightboxModal").hidden) {
+    const asset = findAsset(state.lightboxAssetId);
+    if (asset) openLightbox(asset);
+    else closeLightbox();
   }
+  return loaded;
 }
 
 async function ensureActiveVaultLoaded(opts = {}) {
   if (!state.activePersonaId) return false;
-  const needArchived =
-    opts.includeArchived === true || state.memoryShowArchived || state.galleryShowArchived;
+  const targetPersonaId = state.activePersonaId;
+  const pending = state.vaultLoadPromise;
+  const samePending = pending && state.vaultLoadPersonaId === targetPersonaId;
+  const needArchived = Boolean(opts.includeArchived || state.memoryShowArchived || state.galleryShowArchived ||
+    (samePending && state.vaultLoadArchived));
   if (
     !opts.force &&
     state.vault?.persona?.id === state.activePersonaId &&
@@ -6365,29 +6389,40 @@ async function ensureActiveVaultLoaded(opts = {}) {
   ) {
     return true;
   }
-  if (state.vaultLoadPromise && !opts.force) return state.vaultLoadPromise;
-  const targetPersonaId = state.activePersonaId;
+  if (samePending && !opts.force && (!needArchived || state.vaultLoadArchived)) return pending;
+  const generation = state.vaultGeneration = (state.vaultGeneration || 0) + 1;
+  state.vaultLoadPersonaId = targetPersonaId;
+  state.vaultLoadArchived = needArchived;
   const task = (async () => {
+    const query = opts.includeArchived === needArchived && opts.query
+      ? opts.query : `includeArchived=${needArchived ? "1" : "0"}`;
     const vaultRes = await api(
-      `/api/vault?personaId=${encodeURIComponent(targetPersonaId)}&includeArchived=${needArchived ? "1" : "0"}`
+      `/api/vault?personaId=${encodeURIComponent(targetPersonaId)}&${query}`
     );
     if (!vaultRes.ok) return false;
     const vaultData = await vaultRes.json();
     if (!vaultData.vault) return false;
-    if (state.activePersonaId !== targetPersonaId) return false;
+    if (state.activePersonaId !== targetPersonaId || state.vaultGeneration !== generation ||
+        vaultData.vault.persona?.id !== targetPersonaId) return false;
     state.vault = vaultData.vault;
     state.vaultArchivedLoaded = needArchived;
-    if (state.sessionsPersonaId !== targetPersonaId) {
+    const initialize = state.sessionsPersonaId !== targetPersonaId;
+    if (initialize) {
       state.pendingAttachments = [];
       loadSessions(targetPersonaId);
       hideChatStatus();
     }
     maybeSeedEmptySessionWithHandoff();
     renderAll();
-    syncSessionsFromCloud(targetPersonaId).catch(() => undefined);
-    ensureDailyStatus().catch(() => undefined);
+    if (initialize || !opts.refresh) {
+      syncSessionsFromCloud(targetPersonaId).catch(() => undefined);
+      ensureDailyStatus().catch(() => undefined);
+    }
     return true;
-  })().finally(() => {
+  })().catch(err => {
+    if (!(err instanceof AuthRequiredError)) console.error(err);
+    return false;
+  }).finally(() => {
     if (state.vaultLoadPromise === task) state.vaultLoadPromise = null;
   });
   state.vaultLoadPromise = task;
@@ -6468,6 +6503,10 @@ async function switchPersona(personaId) {
     renderPersonaSelector();
     return;
   }
+  state.vaultGeneration = (state.vaultGeneration || 0) + 1;
+  state.vault = null;
+  state.vaultArchivedLoaded = false;
+  state.vaultLoadPromise = null;
   state.activePersonaId = personaId;
   storageSet("cs_active_persona", personaId);
   state.endpointChoice = "";
@@ -7913,7 +7952,8 @@ function setupEvents() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          personaId: state.activePersonaId,
+          personaId: draft.personaId,
+          targetBaseVersion: draft.targetBaseVersion,
           action: draft.action,
           targetId: draft.targetId,
           ...(reason ? { reason } : {}),
@@ -7964,7 +8004,7 @@ function setupEvents() {
     e.preventDefault();
     const errEl = document.getElementById("personaEditError");
     errEl.hidden = true;
-    const p = state.vault?.persona;
+    const p = state.personaEditBase;
     if (!p) return;
     const displayName = document.getElementById("peDisplayName").value.trim();
     if (!displayName) {
@@ -7991,7 +8031,8 @@ function setupEvents() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          personaId: state.activePersonaId,
+          personaId: p.id,
+          targetBaseVersion: p.version,
           action: "persona.update",
           targetId: p.id,
           reason: document.getElementById("peReason").value.trim() || undefined,
@@ -8233,7 +8274,7 @@ function renderPersonaPermissions() {
         const enabled = batch || btn.dataset.enabled === "true";
         const res = await api("/api/approvals", {
           method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ personaId: p.id, action: "persona.update", targetId: p.id, payload: { [field]: { enabled } } })
+          body: JSON.stringify({ personaId: p.id, targetBaseVersion: p.version, action: "persona.update", targetId: p.id, payload: { [field]: { enabled } } })
         });
         if (!res.ok) throw new Error(await errorText(res, "申请失败"));
         if ((await res.json()).deduped) pendingCount++;
@@ -8466,14 +8507,14 @@ async function triggerPwaTestPush(mode) {
     }
     showToast(
       mode === "ai"
-        ? "AI 问候已写入云端会话并发送至锁屏通知"
+        ? data.appendedToSession ? "AI 问候已写入云端会话并发送至锁屏通知" : "已发送 AI 测试通知，未写入会话"
         : `测试通知已发往 ${data.delivered} 台设备`
     );
     if (mode === "ai" && data.sessionId && state.activePersonaId) {
       await syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
       const found = state.sessions.find((s) => s.id === data.sessionId);
       if (found) {
-        selectSession(found.id);
+        await switchSession(found.id);
       }
     }
   } catch (err) {
@@ -8492,19 +8533,25 @@ async function applyPendingPushDeepLink(override) {
   if (link.personaId && link.personaId !== state.activePersonaId && state.personas.some((p) => p.id === link.personaId)) {
     await switchPersona(link.personaId);
   }
+  if (link.personaId && link.personaId !== state.activePersonaId) return;
+  const targetPersonaId = state.activePersonaId;
+  if (!await ensureActiveVaultLoaded()) return;
   if (state.activePersonaId) {
     await syncSessionsFromCloud(state.activePersonaId).catch(() => undefined);
   }
-  if (link.sessionId) {
+  if (state.activePersonaId !== targetPersonaId) return;
+  if (link.sessionId && link.sessionId !== "index") {
     const match = state.sessions.find((s) => s.id === link.sessionId);
     if (match) {
-      selectSession(match.id);
+      await switchSession(match.id);
     }
   }
+  if (state.activePersonaId !== targetPersonaId) return;
   state.chatMode = "dm";
   state.activeGroupId = "";
   state.activeGroup = null;
-  switchTab("chat");
+  storageSet("cs_last_room", `dm:${state.activePersonaId}`);
+  switchTab("chat", true);
   renderChatAll();
   scrollFeedToBottom();
   try {
@@ -8847,6 +8894,53 @@ async function openGroupRoom(groupId, opts = {}) {
   }
 }
 
+const HUB_FRIEND_NOTES_STORAGE_KEY = "cs_hub_friend_notes_v1";
+
+function loadHubFriendNotes() {
+  try {
+    const raw = storageGet(HUB_FRIEND_NOTES_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getHubFriendNote(personaId) {
+  if (!personaId) return "";
+  const notes = loadHubFriendNotes();
+  return typeof notes[personaId] === "string" ? notes[personaId].trim().slice(0, 60) : "";
+}
+
+function setHubFriendNote(personaId, note) {
+  if (!personaId) return "";
+  const notes = loadHubFriendNotes();
+  const clean = String(note || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (clean) notes[personaId] = clean;
+  else delete notes[personaId];
+  storageSet(HUB_FRIEND_NOTES_STORAGE_KEY, JSON.stringify(notes));
+  return clean;
+}
+
+function openHubNoteModal(personaId) {
+  if (!personaId) return;
+  state.editingHubNotePersonaId = personaId;
+  const name = personaDisplayName(personaId);
+  const titleEl = document.getElementById("hubNoteModalTitle");
+  const subEl = document.getElementById("hubNoteSubtitle");
+  const input = document.getElementById("hubNoteInput");
+  if (titleEl) titleEl.textContent = `编辑备注 · ${name}`;
+  if (subEl) subEl.textContent = `仅在当前手机端星云大厅展示「${name}」的自定义备注，不会同步到桌面端或修改私聊记录。`;
+  if (input) input.value = getHubFriendNote(personaId);
+  openModal("hubNoteModal");
+  requestAnimationFrame(() => input?.focus());
+}
+
+function closeHubNoteModal() {
+  state.editingHubNotePersonaId = "";
+  closeModal("hubNoteModal");
+}
+
 function renderSocialHub() {
   const stripEl = document.getElementById("socialFriendStrip");
   const listEl = document.getElementById("socialHubList");
@@ -8920,7 +9014,8 @@ function renderSocialHub() {
 
   if (state.hubFilter === "all" || state.hubFilter === "dm") {
     for (const f of friends) {
-      const hay = `${f.displayName} ${f.name} ${f.lastPreview || ""} ${f.dailyStatusText || ""} ${f.description || ""}`.toLowerCase();
+      const customNote = getHubFriendNote(f.id);
+      const hay = `${f.displayName} ${f.name} ${customNote} ${f.dailyStatusText || ""} ${f.description || ""}`.toLowerCase();
       if (q && !hay.includes(q)) continue;
       rows.push({
         kind: "dm",
@@ -8972,8 +9067,9 @@ function renderSocialHub() {
       }
       const f = item.data;
       const bondText = f.relationship?.intimacy != null ? `${f.relationship.intimacy}` : "";
-      const preview = f.lastPreview || f.description || "点开开始私聊";
-      return `<button type="button" class="hub-row" data-open-dm="${escapeHtml(f.id)}">
+      const customNote = getHubFriendNote(f.id);
+      const noteText = customNote || "点击右侧添加自定义备注";
+      return `<div class="hub-row" role="button" tabindex="0" data-open-dm="${escapeHtml(f.id)}">
         <div class="hub-row-avatar">
           <span class="avatar-ring hub-avatar-single">${personaAvatarInnerHtml(f.id)}</span>
         </div>
@@ -8986,14 +9082,17 @@ function renderSocialHub() {
             </div>
             <span class="hub-row-time mono">${escapeHtml(formatHubTime(f.lastUpdatedAt))}</span>
           </div>
-          <div class="hub-row-preview">${escapeHtml(preview)}</div>
+          <div class="hub-row-preview-line">
+            <div class="hub-row-preview ${customNote ? "" : "is-placeholder"}">${escapeHtml(noteText)}</div>
+            <button type="button" class="hub-note-edit-btn" data-edit-hub-note="${escapeHtml(f.id)}" title="编辑自定义备注" aria-label="编辑自定义备注">${svgIcon("edit")}</button>
+          </div>
           ${
             f.dailyStatusText
               ? `<div class="hub-row-sub"><span class="hub-daily-chip">${escapeHtml(f.dailyStatusSlotLabel || "今日")} · ${escapeHtml(truncate(f.dailyStatusText, 28))}</span></div>`
               : ""
           }
         </div>
-      </button>`;
+      </div>`;
     })
     .join("");
 }
@@ -9172,7 +9271,7 @@ async function sendGroupChatMessage(opts = {}) {
     renderGroupFeed();
     const saveToLibrary =
       document.getElementById("chkSaveAttachments")?.checked &&
-      Boolean(state.vault?.features?.allowImageUpload);
+      Boolean(state.vault?.features?.allowImageUpload ?? state.health?.features?.allowImageUpload);
     if (attachments.length > 0 && saveToLibrary) {
       uploadChatAttachments(attachments, null, optimisticUserMsg).catch((err) => {
         if (!(err instanceof AuthRequiredError)) {
@@ -10146,6 +10245,12 @@ function setupSocialAndLongPressEvents() {
   });
 
   document.getElementById("socialHubList")?.addEventListener("click", (e) => {
+    const editNoteBtn = e.target.closest("[data-edit-hub-note]");
+    if (editNoteBtn) {
+      e.stopPropagation();
+      openHubNoteModal(editNoteBtn.dataset.editHubNote);
+      return;
+    }
     if (e.target.closest("[data-trigger-create-group]")) {
       openGroupModal(null);
       return;
@@ -10157,6 +10262,42 @@ function setupSocialAndLongPressEvents() {
     }
     const dmBtn = e.target.closest("[data-open-dm]");
     if (dmBtn) openFriendDm(dmBtn.dataset.openDm);
+  });
+
+  document.getElementById("socialHubList")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest("button")) return;
+    const dmBtn = e.target.closest("[data-open-dm]");
+    if (dmBtn) {
+      e.preventDefault();
+      openFriendDm(dmBtn.dataset.openDm);
+    }
+  });
+
+  document.getElementById("btnCloseHubNote")?.addEventListener("click", closeHubNoteModal);
+  document.getElementById("btnCancelHubNote")?.addEventListener("click", closeHubNoteModal);
+  document.getElementById("btnClearHubNote")?.addEventListener("click", () => {
+    const input = document.getElementById("hubNoteInput");
+    if (input) input.value = "";
+    if (state.editingHubNotePersonaId) {
+      setHubFriendNote(state.editingHubNotePersonaId, "");
+      closeHubNoteModal();
+      renderSocialHub();
+      showToast("已清空该好友备注");
+    }
+  });
+  document.getElementById("hubNoteModal")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeHubNoteModal();
+  });
+  document.getElementById("hubNoteForm")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pid = state.editingHubNotePersonaId;
+    if (!pid) return;
+    const input = document.getElementById("hubNoteInput");
+    const saved = setHubFriendNote(pid, input ? input.value : "");
+    closeHubNoteModal();
+    renderSocialHub();
+    showToast(saved ? "备注已更新（仅当前手机端展示）" : "已清空该好友备注");
   });
 
   document.getElementById("dmGroupSyncBar")?.addEventListener("click", (e) => {

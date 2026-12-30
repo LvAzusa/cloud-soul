@@ -956,3 +956,24 @@ test("Phase 1D desktop sync maintains persona directory, invalidates dirty overv
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Failed overview invalidation persists across sync engine restart", async () => {
+  const dir = makeTempDir("cloud-soul-dirty-");
+  const store = new VaultStore(dir);
+  const cloud = new InMemoryObjectStorage();
+  try {
+    store.updateConfig({ pwaUrl: "https://pwa.example.test" });
+    store.savePersona({ id: "luna", name: "Luna", systemPrompt: "private" });
+    const remove = cloud.deleteObject.bind(cloud);
+    cloud.deleteObject = async () => { throw new Error("offline"); };
+    await new CloudSyncEngine(store, cloud).syncAll();
+    assert.deepEqual(store.getSyncState().pendingProjectionPersonas, ["luna"]);
+    cloud.deleteObject = remove;
+    await new CloudSyncEngine(store, cloud).syncAll();
+    assert.deepEqual(store.getSyncState().pendingProjectionPersonas, []);
+    assert.equal(store.getSyncState().pendingDirectorySync, false);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

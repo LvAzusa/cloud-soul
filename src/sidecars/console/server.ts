@@ -1615,6 +1615,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       ok: true,
       storageReady: true,
       approvals,
+        deviceId: cfg.deviceId,
       pendingCount: approvals.filter((item) => item.status === "pending").length,
       inFlightCount: approvals.filter((item) =>
         item.status === "applying" || item.status === "local_applied" || item.status === "sync_pending"
@@ -1626,7 +1627,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   const pwaApprovalResolveMatch = pathname.match(/^\/api\/pwa\/approvals\/([^/]+)\/resolve$/);
   if (method === "POST" && pwaApprovalResolveMatch) {
     const requestId = decodePathSegment(pwaApprovalResolveMatch[1], "approval request id");
-    const body = await readJsonBody<{ decision?: string; note?: string; allowStaleReview?: boolean }>(req);
+    const body = await readJsonBody<{ decision?: string; note?: string; reviewedTargetVersion?: number }>(req);
     if (body.decision !== "approved" && body.decision !== "rejected") {
       return sendError(res, 400, "decision must be approved or rejected.");
     }
@@ -1639,7 +1640,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       deviceId: cfg.deviceId,
       store,
       sync: () => runSyncAfterMutation(),
-      allowStaleReview: body.allowStaleReview === true
+        reviewedTargetVersion: body.reviewedTargetVersion
     });
     return sendJson(res, 200, { ok: true, approval });
   }

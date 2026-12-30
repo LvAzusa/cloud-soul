@@ -681,6 +681,9 @@ export class VaultStore {
       updatedAt: now,
       updatedByDevice: cfg.deviceId,
       ...(input.operationId ? { lastOperationId: input.operationId } : {}),
+      appliedOperationIds: Array.from(new Set([
+        ...(existing?.appliedOperationIds ?? []), existing?.lastOperationId, input.operationId
+      ].filter((id): id is string => !!id))),
       deleted: false
     };
 
@@ -705,7 +708,8 @@ export class VaultStore {
       version: existing.version + 1,
       updatedAt: new Date().toISOString(),
       updatedByDevice: cfg.deviceId,
-      ...(operationId ? { lastOperationId: operationId } : {})
+      ...(operationId ? { lastOperationId: operationId,
+        appliedOperationIds: [...(existing.appliedOperationIds ?? []), operationId] } : {})
     };
     writeJsonAtomic(this.personaProfilePath(personaId), next);
     if (cfg.activePersonaId === personaId) {

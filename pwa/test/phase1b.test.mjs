@@ -5,6 +5,10 @@
  * the Worker TypeScript modules directly, plus Node's native WebCrypto + node:crypto).
  */
 import test from "node:test";
+import vm from "node:vm";
+import fs from "node:fs";
+import { deleteSession, applySessionRollingSummary, patchPersonaOverviewSocialCount,
+  patchPersonaOverviewDailyStatus } from "../src/vault.ts";
 import { buildPushPayload } from "../../src/types.ts";
 import { backgroundEndpoints, reserveBackgroundCall } from "../src/background-policy.ts";
 import {
@@ -4573,6 +4577,7 @@ test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, an
       description: `公开简介 ${pid}`,
       systemPrompt: `SECRET_PROMPT_${pid}_DO_NOT_LEAK`,
       anchorSummary: `SECRET_ANCHOR_${pid}_DO_NOT_LEAK`,
+      relationship: { mood: "PRIVATE_MOOD", impression: "PRIVATE_IMPRESSION", userCallsign: "PRIVATE_NAME" },
       version: 1,
       updatedAt: `2026-12-30T0${i}:00:00.000Z`
     });
@@ -4639,6 +4644,8 @@ test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, an
   const dirRaw = bucket.text(personaDirectoryKey("cloud-soul"));
   assert.ok(dirRaw && !dirRaw.includes("SECRET_PROMPT_") && !dirRaw.includes("SECRET_ANCHOR_"));
   const ov1Raw = bucket.text(personaOverviewKey("cloud-soul", "p1"));
+  assert.doesNotMatch(dirRaw, /PRIVATE_|"relationship":/);
+  assert.doesNotMatch(ov1Raw, /你好 p1|latestSessionPreview|latestSessionTitle/);
   assert.ok(ov1Raw && !ov1Raw.includes("SECRET_PROMPT_") && !ov1Raw.includes("PRIVATE_MEMORY_BODY_"));
 
   // Instrument R2 operations on hot path
@@ -4667,7 +4674,7 @@ test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, an
   );
   assert.ok(getKeys.length <= 18, `hot hub expected <= 18 GETs, got ${getKeys.length}`);
   const f1 = hotHub.body.friends.find((f) => f.id === "p1");
-  assert.equal(f1.lastPreview, "你好 p1");
+  assert.equal(f1.lastPreview, "");
   assert.ok(f1.dailyStatusText && f1.dailyStatusText.startsWith("p1"));
 
   // Hot /api/personas: <= 2 GETs, 0 LISTs
@@ -4679,7 +4686,7 @@ test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, an
   assert.equal(listPrefixes.length, 0);
   assert.ok(getKeys.length <= 2, `hot /api/personas expected <= 2 GETs, got ${getKeys.length}`);
 
-  // Incremental session patch keeps overview hot (0 event reads) while updating preview
+  // Incremental session patch updates only metadata without exposing the preview.
   await saveSession(bucket, "cloud-soul", "p1", "sess-p1", {
     title: "会话 p1",
     createdAt: 1001,
@@ -4689,7 +4696,8 @@ test("Phase 1D: 8-persona Social Hub uses <= 18 GETs, 0 LISTs, 0 event reads, an
   getKeys.length = 0;
   listPrefixes.length = 0;
   const patchedHub = await callWorker(env, "/api/social-hub?tzOffset=480");
-  assert.equal(patchedHub.body.friends.find((f) => f.id === "p1").lastPreview, "最新会话预览");
+  assert.equal(patchedHub.body.friends.find((f) => f.id === "p1").lastUpdatedAt, 99999);
+  assert.doesNotMatch(bucket.text(personaOverviewKey("cloud-soul", "p1")), /最新会话预览/);
   assert.equal(getKeys.filter((k) => k.includes("/events/")).length, 0);
 
   // Content mutation (saveMemory) invalidates p1 overview -> rebuilds ONLY p1 on next hub load
@@ -4850,7 +4858,7 @@ test("Phase 1D: 8-person Group Chat uses two-stage loading (only speakers hydrat
   });
   assert.deepEqual([...touchedEventPersonas].sort(), ["p1", "p5"], "two-speaker turn must hydrate ONLY p1 and p5");
 
-  // Case C: Excessive explicit @mentions (5 members) are capped at hard budget of 3 speakers
+  // Case C: explicit mentions respect the configured two-speaker budget.
   const groupSession = await loadGroupSession(bucket, "cloud-soul", groupId);
   const descriptors = memberIds.map((pid, idx) =>
     toGroupMemberDescriptor({
@@ -4866,5 +4874,252 @@ test("Phase 1D: 8-person Group Chat uses two-stage loading (only speakers hydrat
   const capped = await pickGroupSpeakers(config, groupSession, descriptors, [], {
     userContent: "@成员1 @成员2 @成员3 @成员4 @成员5 全都来"
   });
-  assert.deepEqual(capped, ["p1", "p2", "p3"], "explicit @mentions must respect 3-speaker hard budget");
+  assert.deepEqual(capped, ["p1", "p2"], "explicit mentions respect configured budget");
+});
+
+function regressionBucket() {
+  const bucket = new FakeBucket();
+  const config = makeConfig();
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, { ...makeVault().persona, id: "luna", version: 4 });
+  return bucket;
+}
+
+test("Snapshot ownership, future versions, reserved IDs, mutations and session retirement", async () => {
+  const bucket = regressionBucket();
+  const env = makeWorkerEnv(bucket);
+  const args = [bucket, "cloud-soul", "luna", "secure"];
+  const msg = { id: "user", role: "user", ts: 1, content: "a" };
+  const first = await saveSession(...args, { messages: [msg], revision: 88, historyEpoch: 88,
+    deletedMessageIds: ["user"] });
+  assert.equal(first.session.revision, 1);
+  assert.equal(first.session.historyEpoch, 0);
+  assert.equal(first.session.deletedMessageIds, undefined);
+  const pushed = await appendSessionMessages(...args, [{ ...msg, id: "server", role: "assistant", ts: 2 }],
+    { origin: "proactive" });
+  const edited = await saveSession(...args, { baseRevision: 2, historyEpoch: 0,
+    messages: [msg, { ...msg, id: "server", content: "fake", ts: 100 }] });
+  assert.deepEqual(edited.session.messages[1], pushed.session.messages[1]);
+  const legacy = await saveSession(...args, { revision: 3, messages: [] });
+  assert.equal(legacy.session.messages.length, 2);
+  for (const session of [{ baseRevision: 99 }, { historyEpoch: 99 }]) {
+    const result = await callWorker(env, "/api/sessions/secure", jsonInit("PUT", { personaId: "luna", session }));
+    assert.equal(result.res.status, 409);
+    assert.equal(result.body.code, "SESSION_CONFLICT");
+  }
+  for (const mutation of [{ type: "oops", baseRevision: 4 }, { type: "edit", messageId: "user", baseRevision: 4 },
+    { type: "append" }, { type: "truncate", baseRevision: 4 }]) {
+    const res = await callWorker(env, "/api/sessions/secure", jsonInit("PUT", { personaId: "luna", mutation }));
+    assert.equal(res.res.status, 400);
+  }
+  const idx = "cloud-soul/pwa/sessions/luna/index.json";
+  const previous = bucket.text(idx);
+  for (const method of ["PUT", "GET", "DELETE"]) {
+    assert.equal((await callWorker(env, "/api/sessions/index?personaId=luna", { method })).res.status, 400);
+  }
+  assert.equal(bucket.text(idx), previous);
+  await deleteSession(...args);
+  await assert.rejects(saveSession(...args, { messages: [msg] }), { code: "SESSION_CONFLICT" });
+  await assert.rejects(mutateSession(...args, { type: "append", messages: [msg] }), { code: "SESSION_CONFLICT" });
+});
+
+test("Summary invalidation and history floor survive tombstone compaction", async () => {
+  const bucket = regressionBucket();
+  const args = [bucket, "cloud-soul", "luna", "epoch"];
+  const messages = ["one", "two"].map(id => ({ id, role: "user", content: id, ts: 1 }));
+  const first = await saveSession(...args, { messages, rollingSummary: "old",
+    summarizedUpToMessageId: "two", summarizedCount: 2 });
+  const key = "cloud-soul/pwa/sessions/luna/epoch.json";
+  bucket.seed(key, JSON.stringify({ ...first.session, deletedMessageIds: Array.from({length: 2000}, (_,i) => "old" + i) }));
+  const changed = await mutateSession(...args, { type: "delete", messageId: "one", baseRevision: 1 });
+  assert.equal(changed.session.rollingSummary, undefined);
+  assert.equal(changed.session.historyFloor, 1);
+  await assert.rejects(saveSession(...args, { messages }), { code: "SESSION_CONFLICT" });
+  assert.equal(await applySessionRollingSummary(bucket, "cloud-soul", { personaId: "luna", sessionId: "epoch",
+    historyEpoch: 0, summarizedUpToMessageId: "two", summarizedCount: 1, rollingSummary: "obsolete" }), null);
+});
+
+test("Concurrent approval reservation, request identity, cancellation ownership and baseline", async () => {
+  const bucket = regressionBucket();
+  const env = makeWorkerEnv(bucket);
+  const submit = (payload, extra = {}) => callWorker(env, "/api/approvals", jsonInit("POST", {
+    personaId: "luna", action: "persona.update", clientInstallationId: "secret-one", payload, ...extra
+  }));
+  assert.equal((await submit({ name: "X" }, { targetBaseVersion: 3 })).res.status, 409);
+  assert.equal((await submit({ autoMemory: { sensitivity: "high" } })).res.status, 400);
+  const pair = await Promise.all([submit({ name: "A" }), submit({ name: "B" })]);
+  assert.deepEqual(pair.map(r => r.res.status).sort(), [201,409]);
+  const winner = pair.find(r => r.res.status === 201).body.approval;
+  const url = "/api/approvals/" + winner.id;
+  for (const token of ["wrong", winner.clientInstallationId, "secret-one"]) {
+    const res = await callWorker(env, url, { method: "DELETE", headers: { "x-cloudsoul-client-id": token } });
+    assert.equal(res.res.status, token === "secret-one" ? 200 : 403);
+  }
+  const submitted = await submit({ name: "C" }, { clientRequestId: "once" });
+  assert.equal(submitted.res.status, 201);
+  assert.equal((await submit({ name: "D" }, { clientRequestId: "once" })).res.status, 409);
+});
+
+test("Projection CAS discards stale rebuild and stale domain patches", async () => {
+  const bucket = regressionBucket();
+  const args = [bucket, "cloud-soul", "luna"];
+  const key = personaOverviewKey("cloud-soul", "luna");
+  await rebuildPersonaOverview(...args);
+  await patchPersonaOverviewSocialCount(...args, 3, 10);
+  await patchPersonaOverviewSocialCount(...args, 0, 9);
+  assert.equal(JSON.parse(bucket.text(key)).socialLinksCount, 3);
+  for (const date of ["2026-12-31", "2026-12-30"]) await patchPersonaOverviewDailyStatus(...args,
+    { date, generatedAt: date + "T12:00:00Z", slots: { morning: date } });
+  assert.equal(JSON.parse(bucket.text(key)).dailyStatusDate, "2026-12-31");
+  const put = bucket.put.bind(bucket);
+  bucket.put = async (k, v, opts) => {
+    if (k === key) {
+      bucket.put = put;
+      await patchPersonaOverviewSocialCount(...args, 4, 11);
+    }
+    return put(k, v, opts);
+  };
+  await rebuildPersonaOverview(...args);
+  assert.equal(JSON.parse(bucket.text(key)).socialRevision, 11);
+});
+
+const clientSource = fs.readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+function clientFunction(start, end, context) {
+  const from = clientSource.indexOf(start);
+  const to = clientSource.indexOf(end, from + start.length);
+  assert.ok(from >= 0 && to > from);
+  vm.runInContext(clientSource.slice(from, to), context);
+}
+
+test("Lazy Vault loads isolate persona changes and archived responses arriving out of order", async () => {
+  const pending = [];
+  const state = { activePersonaId: "luna", sessionsPersonaId: "luna" };
+  const ctx = vm.createContext({
+    state, renderAll() {}, maybeSeedEmptySessionWithHandoff() {},
+    syncSessionsFromCloud: async () => {}, ensureDailyStatus: async () => {},
+    api: url => new Promise(resolve => pending.push({ url, finish(id, marker) {
+      resolve({ ok: true, json: async () => ({ vault: { persona: { id }, marker } }) });
+    }}))
+  });
+  clientFunction("async function refreshVault(", "async function loadVaultData(", ctx);
+  const initial = ctx.ensureActiveVaultLoaded();
+  const archived = ctx.refreshVault({ includeArchived: true });
+  assert.match(pending[0].url, /includeArchived=0/);
+  assert.match(pending[1].url, /includeArchived=1/);
+  pending[1].finish("luna", "full");
+  await archived;
+  pending[0].finish("luna", "partial");
+  await initial;
+  assert.equal(state.vault.marker, "full");
+  assert.equal(state.vaultArchivedLoaded, true);
+  const old = ctx.refreshVault();
+  state.activePersonaId = state.sessionsPersonaId = "miao";
+  const current = ctx.refreshVault();
+  pending[3].finish("miao", "current");
+  await current;
+  pending[2].finish("luna", "wrong");
+  await old;
+  assert.equal(state.vault.marker, "current");
+});
+
+test("Client write serialization and same-ID response merge preserve live streaming objects", async () => {
+  const state = { streaming: { messageId: "live" } };
+  const ctx = vm.createContext({ state, sessionCloudPushQueue: new Map(),
+    applyCloudSessionToLocal: value => value, computeLastPreview: () => "",
+    serializeSessionForCloud: value => value });
+  clientFunction("function enqueueSessionWrite(", "function queueSessionCloudSave(", ctx);
+  const sequence = [];
+  const enqueue = fn => ctx.enqueueSessionWrite("luna", "s", fn);
+  await Promise.all([enqueue(async () => { sequence.push(1); await Promise.resolve(); sequence.push(2); }),
+    enqueue(() => sequence.push(3))]);
+  assert.deepEqual(sequence, [1,2,3]);
+  await assert.rejects(ctx.enqueueSessionWrite("luna", "index", () => {}));
+  const old = { id: "a", content: "old" };
+  const streaming = { id: "live", content: "token" };
+  const target = { messages: [old, streaming], revision: 1 };
+  const sent = { messages: [old] };
+  ctx.absorbSessionWrite(target, sent, { revision: 2, historyEpoch: 1, messages: [{ id: "a", content: "edited" }] });
+  assert.equal(target.messages[0].content, "edited");
+  assert.equal(target.messages[1], streaming);
+  assert.equal(ctx.absorbSessionWrite(target, sent, { revision: 1, messages: [] }), false);
+});
+
+test("Push deep link hydrates the current persona and directly opens the selected DM", async () => {
+  const state = { activePersonaId: "luna", chatMode: "hub", sessions: [] };
+  const calls = [];
+  const ctx = vm.createContext({ state, pushUiState: {}, ensureActiveVaultLoaded: async () => {
+    calls.push("loaded"); return true;
+  }, syncSessionsFromCloud: async () => { state.sessions.push({ id: "s" }); },
+    switchSession: async id => calls.push(id), switchTab: (tab, direct) => calls.push([tab,direct]),
+    storageSet() {}, renderChatAll() {}, scrollFeedToBottom() {} });
+  clientFunction("async function applyPendingPushDeepLink(", "function setupWebPushEvents(", ctx);
+  await ctx.applyPendingPushDeepLink({ personaId: "luna", sessionId: "s" });
+  assert.deepEqual(calls, ["loaded", "s", ["chat", true]]);
+  assert.equal(state.chatMode, "dm");
+  assert.doesNotMatch(clientSource, /\bselectSession\(/);
+  assert.match(clientSource, /data\.appendedToSession/);
+});
+
+test("Delayed session index publication cannot roll back a newer revision", async () => {
+  const bucket = regressionBucket();
+  const args = [bucket, "cloud-soul", "luna", "ordered"];
+  const indexKey = "cloud-soul/pwa/sessions/luna/index.json";
+  const put = bucket.put.bind(bucket);
+  let resume, entered;
+  const paused = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  bucket.put = async (key, body, opts) => {
+    if (key === indexKey) {
+      bucket.put = put;
+      entered();
+      await gate;
+    }
+    return put(key, body, opts);
+  };
+  const msg = { id: "m", ts: 10, role: "user", content: "before" };
+  const early = saveSession(...args, { messages: [msg] });
+  await paused;
+  await mutateSession(...args, { type: "edit", messageId: "m", content: "after", baseRevision: 1 });
+  resume();
+  await early;
+  const [entry] = JSON.parse(bucket.text(indexKey)).sessions;
+  assert.equal(entry.revision, 2);
+  assert.equal(entry.lastPreview, "after");
+});
+
+test("PWA index heals on failed publication and rejects duplicate entries", async () => {
+  const bucket = regressionBucket();
+  const submit = targetId => createApproval(bucket, "cloud-soul", {
+    personaId: "luna", action: "memory.archive", targetId, targetTitle: targetId, deviceId: "mobile-pwa"
+  });
+  await submit("a");
+  await listApprovals(bucket, "cloud-soul");
+  const key = "cloud-soul/pwa/approvals/index.json";
+  const put = bucket.put.bind(bucket);
+  bucket.put = async (k, ...args) => {
+    if (k === key) throw new Error("index unavailable");
+    return put(k, ...args);
+  };
+  await submit("b");
+  bucket.put = put;
+  assert.equal((await listApprovals(bucket, "cloud-soul")).length, 2);
+  const index = JSON.parse(bucket.text(key));
+  index.entries[1] = index.entries[0];
+  bucket.seed(key, JSON.stringify(index));
+  assert.equal((await listApprovals(bucket, "cloud-soul")).length, 2);
+});
+
+test("A deleted persona cannot receive a social link during automatic evolution", async () => {
+  const bucket = regressionBucket();
+  seedPersona(bucket, { ...makeVault().persona, id: "peer", name: "Peer" });
+  const group = await createGroup(bucket, "cloud-soul", { name: "test",
+    memberPersonaIds: ["luna", "peer"], privacy: { allowSocialEvolution: true } });
+  assert.equal(group.privacy.allowSocialEvolution, true);
+  seedPersona(bucket, { ...makeVault().persona, id: "peer", name: "Peer", deleted: true });
+  const graph = await applySocialProposals(bucket, "cloud-soul", "luna", "device", [{
+    fromPersonaId: "luna", targetPersonaId: "peer", baseRevision: 0, mutationId: "test",
+    groupId: group.id, historyEpoch: group.historyEpoch, relationLabel: "friend"
+  }], true);
+  assert.equal(graph.links.length, 0);
 });

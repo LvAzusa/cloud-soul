@@ -94,6 +94,7 @@ export interface PersonaCard {
   updatedAt: string;
   updatedByDevice: string;
   lastOperationId?: string;
+  appliedOperationIds?: string[];
   deleted?: boolean;
 }
 
@@ -257,11 +258,14 @@ export interface SyncState {
   lastError: string | null;
   vaultManifestSynced?: boolean;
   personaDirectorySynced?: boolean;
+  pendingProjectionPersonas?: string[];
+  pendingDirectorySync?: boolean;
   remoteEventEtags: Record<string, string>;
   remotePersonaEtags?: Record<string, string>;
   syncedPersonaDigests?: Record<string, string>;
   remoteHandoffEtags?: Record<string, string>;
   remoteGalleryConfigEtags?: Record<string, string>;
+  verifiedSocialGraphs?: Record<string, { etag: string; revision: number }>;
   socialGraphBases?: Record<string, PersonaSocialLink[]>;
   socialConflicts?: Array<{ personaId: string; local: PersonaSocialLink; remote: PersonaSocialLink; base?: PersonaSocialLink }>;
   remoteSocialGraphEtags?: Record<string, string>;

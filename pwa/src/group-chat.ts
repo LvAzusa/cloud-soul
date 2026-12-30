@@ -315,7 +315,7 @@ export async function pickGroupSpeakers(
     const mentioned = extractMentionedMemberIds(options.userContent, descriptors);
     if (mentioned.length > 0) {
       // Bound explicit @mentions to the hard 1..3 speaker budget.
-      return mentioned.slice(0, Math.min(3, Math.max(maxSpeakers, mentioned.length)));
+      return mentioned.slice(0, maxSpeakers);
     }
   }
 
@@ -1317,6 +1317,9 @@ export async function applySocialProposals(
       targetPersonaId: p.targetPersonaId, link: p
     }))
   }, async () => {
+    const participants = new Set([personaId, ...proposals.map(p => p.targetPersonaId)]);
+    const active = await Promise.all([...participants].map(pid => loadPersonaCard(bucket, rawPrefix, pid)));
+    if (active.some(card => !card)) return false;
     const ids = [...new Set(proposals.map(p => p.groupId))];
     const groups = await Promise.all(ids.map(id => loadGroupSession(bucket, rawPrefix, id)));
     return proposals.every(p => {

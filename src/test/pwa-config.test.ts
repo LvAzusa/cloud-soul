@@ -102,6 +102,14 @@ class InMemoryObjectStorage implements ObjectStorageAdapter {
   }
 }
 
+async function replicate(store: VaultStore, storage: InMemoryObjectStorage) {
+  for (const card of store.listPersonas(true)) {
+    await storage.putObject(`personas/${card.id}/profile.json`, JSON.stringify(card));
+  }
+  for (const file of store.listLocalEventFiles()) await storage.putObject(file.relKey, fs.readFileSync(file.fullPath));
+  return { conflicts: [] };
+}
+
 function sampleRuntimeConfig(): PwaRuntimeConfig {
   const defaults = createDefaultPwaRuntimeConfig({
     deviceId: "desktop-test",
@@ -552,6 +560,7 @@ test("approved secondary requests mutate the vault, sync, and then resolve the R
       sync: async () => {
         syncCalls += 1;
         archivedAtSync = store.getMemory(memory.id)?.archived ?? null;
+        return replicate(store, storage);
       }
     });
     assert.equal(syncCalls, 1);
@@ -614,7 +623,7 @@ test("approved secondary requests mutate the vault, sync, and then resolve the R
       decision: "approved",
       deviceId: "desktop-approver",
       store,
-      sync: async () => undefined
+      sync: async () => replicate(store, storage)
     });
     assert.equal(store.getPersona(persona.id)?.avatarAssetId, asset.id);
 
@@ -634,7 +643,7 @@ test("approved secondary requests mutate the vault, sync, and then resolve the R
       decision: "approved",
       deviceId: "desktop-approver",
       store,
-      sync: async () => undefined
+      sync: async () => replicate(store, storage)
     });
     const updatedPersona = store.getPersona(persona.id);
     assert.equal(updatedPersona?.displayName, "Luna Updated");
@@ -653,7 +662,7 @@ test("approved secondary requests mutate the vault, sync, and then resolve the R
       decision: "approved",
       deviceId: "desktop-approver",
       store,
-      sync: async () => undefined
+      sync: async () => replicate(store, storage)
     });
     assert.equal(store.getPersona(persona.id)?.deleted, true);
   } finally {
@@ -1857,6 +1866,8 @@ test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, stale
     assert.equal(idxRaw.includes("super-secret-prompt-value"), false);
 
     // Two concurrent desktops race: only one succeeds, the other gets 409 with zero local mutation
+    // A second module instance has its own in-process lock table.
+    const isolated = await import("../sync/pwa-config.js?independent" as string);
     const [resA, resB] = await Promise.allSettled([
       resolvePwaApprovalRequest({
         storage,
@@ -1864,20 +1875,20 @@ test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, stale
         decision: "approved",
         deviceId: "desktop-A",
         store: storeA,
-        sync: async () => undefined
+        sync: async () => replicate(storeA, storage)
       }),
-      resolvePwaApprovalRequest({
+      isolated.resolvePwaApprovalRequest({
         storage,
         requestId: reqT10.id,
         decision: "approved",
         deviceId: "desktop-B",
         store: storeB,
-        sync: async () => undefined
+        sync: async () => replicate(storeB, storage)
       })
     ]);
     assert.equal([resA, resB].filter((r) => r.status === "fulfilled").length, 1);
     const failedRace = [resA, resB].find((r): r is PromiseRejectedResult => r.status === "rejected");
-    assert.ok(failedRace && failedRace.reason instanceof PwaConfigError && failedRace.reason.statusCode === 409);
+    assert.ok(failedRace && (failedRace.reason instanceof PwaConfigError || failedRace.reason instanceof isolated.PwaConfigError) && failedRace.reason.statusCode === 409);
     const mutatedCount =
       Number(storeA.getPersona("luna")?.displayName === "白洲月·新版") +
       Number(storeB.getPersona("luna")?.displayName === "白洲月·新版");
@@ -1989,7 +2000,7 @@ test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, stale
       decision: "approved",
       deviceId: "desktop-A",
       store: storeA,
-      sync: async () => undefined
+      sync: async () => replicate(storeA, storage)
     });
     assert.equal(recovered.status, "approved");
     assert.equal(storeA.getPersona("luna")!.version, beforeT12Ver + 1, "recovery must not execute local mutation twice");
@@ -2028,8 +2039,8 @@ test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, stale
       decision: "approved",
       deviceId: "desktop-A",
       store: storeA,
-      sync: async () => undefined,
-      allowStaleReview: true
+      sync: async () => replicate(storeA, storage),
+      reviewedTargetVersion: storeA.getPersona("luna")!.version
     });
     assert.equal(approvedAfterReview.status, "approved");
 
@@ -2089,5 +2100,91 @@ test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, stale
     storeB.close();
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("Approval conflict, applying crash recovery and immutable receipt identity", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-recovery-"));
+  const store = new VaultStore(dir);
+  const storage = new InMemoryObjectStorage();
+  try {
+    const p = store.savePersona({ id: "luna", name: "Luna", systemPrompt: "one" });
+    const req = makeApproval("persona.update", p.id, p.id, "Luna", {
+      status: "applying", claimedByDevice: "desk", targetBaseVersion: p.version,
+      payload: { systemPrompt: "two" }
+    });
+    await writePwaApproval(storage, req);
+    const args = { storage, store, requestId: req.id, deviceId: "desk", decision: "approved" as const,
+      sync: () => replicate(store, storage) };
+    await assert.rejects(resolvePwaApprovalRequest({ ...args, deviceId: "other" }), { statusCode: 409 });
+    await assert.rejects(resolvePwaApprovalRequest({ ...args, sync: async () => {
+      await replicate(store, storage);
+      return { conflicts: [{ personaId: p.id }] };
+    }}), { statusCode: 409 });
+    assert.equal((await readPwaApproval(storage, req.id)).status, "needs_review");
+    const receipt = store.operations.get("approval:" + req.id)!;
+    assert.equal(receipt.phase, "local_applied");
+    for (const field of ["inputHash", "targetId", "personaId", "operationType"])
+      assert.throws(() => store.operations.upsert({ ...receipt, [field]: "different" }));
+    await assert.rejects(resolvePwaApprovalRequest({ ...args, reviewedTargetVersion: p.version }), { statusCode: 409 });
+    assert.equal((await resolvePwaApprovalRequest({ ...args, reviewedTargetVersion: p.version + 1 })).status, "approved");
+    assert.equal(store.getPersona(p.id)?.version, p.version + 1);
+    const saved = store.savePersona({ id: p.id, name: "new", systemPrompt: "three" });
+    assert.ok(saved.appliedOperationIds?.includes(receipt.operationId));
+    const other = makeApproval("persona.update", p.id, p.id, "Luna", { payload: { name: "Fourth" } });
+    await writePwaApproval(storage, other);
+    await assert.rejects(resolvePwaApprovalRequest({ ...args, requestId: other.id,
+      sync: async () => ({ conflicts: [] }) }), { statusCode: 409 });
+    assert.equal((await readPwaApproval(storage, other.id)).status, "needs_review");
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Warm approval index survives external insert and failed index GET after detail write", async () => {
+  const storage = new InMemoryObjectStorage();
+  const a = makeApproval("persona.update", "luna", "luna", "A");
+  const b = makeApproval("persona.update", "luna", "luna", "B");
+  const c = makeApproval("persona.update", "luna", "luna", "C");
+  await writePwaApproval(storage, a);
+  await listPwaApprovals(storage);
+  const external = Object.create(storage) as InMemoryObjectStorage;
+  await writePwaApproval(external, b);
+  await writePwaApproval(storage, { ...a, status: "rejected" });
+  assert.ok((await listPwaApprovals(storage)).some(x => x.id === b.id));
+  const get = storage.getObject.bind(storage);
+  storage.getObject = async key => {
+    if (key === PWA_APPROVAL_INDEX_KEY) throw new Error("index offline");
+    return get(key);
+  };
+  await writePwaApproval(storage, c);
+  storage.getObject = get;
+  assert.equal((await listPwaApprovals(storage)).length, 3);
+});
+
+test("Version changes while awaiting remote claim cannot be overwritten", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-claim-"));
+  const store = new VaultStore(dir);
+  const storage = new InMemoryObjectStorage();
+  try {
+    const card = store.savePersona({ id: "luna", name: "Luna", systemPrompt: "before" });
+    const req = makeApproval("persona.update", card.id, card.id, "Luna", {
+      payload: { systemPrompt: "mobile" }, targetBaseVersion: card.version
+    });
+    await writePwaApproval(storage, req);
+    const put = storage.putObject.bind(storage);
+    storage.putObject = async (key, body, mime, conditions) => {
+      if (key === pwaApprovalObjectKey(req.id) && JSON.parse(String(body)).status === "applying")
+        store.savePersona({ id: card.id, name: "Luna", systemPrompt: "concurrent" });
+      return put(key, body, mime, conditions);
+    };
+    await assert.rejects(resolvePwaApprovalRequest({ requestId: req.id, storage, store, deviceId: "desk",
+      decision: "approved", sync: async () => assert.fail("must not sync") }), { statusCode: 409 });
+    assert.equal(store.getPersona("luna")!.systemPrompt, "concurrent");
+    assert.equal((await readPwaApproval(storage, req.id)).status, "needs_review");
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

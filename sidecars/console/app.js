@@ -6986,15 +6986,24 @@ function updatePwaPendingBadge(count) {
   state.pwaPendingCount = pending;
   const badge = $("cntPwaPending");
   if (badge) {
+    badge.title = approvalCounts(state.pwaApprovals || []).label;
     badge.textContent = pending > 99 ? "99+" : String(pending);
     badge.hidden = pending === 0;
   }
   const summary = $("pwaPendingSummary");
   if (summary) {
-    summary.textContent = `${pending} 待审批`;
+    summary.textContent = approvalCounts(state.pwaApprovals || []).label;
     summary.className = `badge${pending > 0 ? " core" : ""}`;
   }
   syncMirroredCounts();
+}
+
+function approvalCounts(items) {
+  const count = (...statuses) => items.filter(item => statuses.includes(item.status)).length;
+  const pending = count("pending"), running = count("applying"), review = count("needs_review");
+  const sync = count("sync_pending", "local_applied");
+  return { total: pending + running + review + sync,
+    label: `${pending} 待审批 · ${running} 执行中 · ${review} 需复核 · ${sync} 待同步` };
 }
 
 function pwaApprovalThumbnailAssetId(request) {
@@ -7017,7 +7026,7 @@ function formatApprovalDiffValue(value) {
   if (Array.isArray(value)) return value.length ? value.join("、") : "（空）";
   if (typeof value === "object") return JSON.stringify(value);
   const str = String(value);
-  return str.length > 180 ? str.slice(0, 180) + "…" : str;
+  return str;
 }
 
 function buildPersonaApprovalDiffItems(request, persona) {
@@ -7057,7 +7066,8 @@ function pwaApprovalCardHtml(request) {
   const recoverable = request.status === "sync_pending" || request.status === "local_applied";
   const needsReview = request.status === "needs_review";
   const inProgress = request.status === "applying";
-  const actionable = pending || recoverable || needsReview;
+  const resumable = inProgress && !!state.approvalDeviceId && request.claimedByDevice === state.approvalDeviceId;
+  const actionable = pending || resumable || recoverable || needsReview;
   const persona = state.personas.find((item) => item.id === request.personaId) ||
     state.personas.find((item) => item.id === request.targetId);
   const personaLabel = persona ? persona.displayName || persona.name : request.personaId;
@@ -7099,8 +7109,8 @@ function pwaApprovalCardHtml(request) {
           ${diffItems.map((item) => `
             <div class="pwa-approval-diff-row">
               <strong>${esc(item.label)}</strong>
-              <div class="pwa-approval-diff-before">原值：${esc(item.before)}</div>
-              <div class="pwa-approval-diff-after">新值：${esc(item.after)}</div>
+          <div class="pwa-approval-diff-before" style="white-space:pre-wrap;overflow-wrap:anywhere">原值：${esc(item.before)}</div>
+          <div class="pwa-approval-diff-after" style="white-space:pre-wrap;overflow-wrap:anywhere">新值：${esc(item.after)}</div>
             </div>`).join("")}
         </div>
       </details>`
@@ -7129,10 +7139,13 @@ function pwaApprovalCardHtml(request) {
     <div class="pwa-approval-actions">
       <textarea data-approval-note maxlength="1000" placeholder="可选：核对差异后填写备注"></textarea>
       <div class="pwa-approval-buttons">
-        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved" data-allow-stale="1">核对后仍批准</button>
+        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved">核对后仍批准</button>
         <button type="button" class="btn-danger btn-sm" data-approval-decision="rejected">拒绝</button>
       </div>
-    </div>` : inProgress ? `
+      </div>` : resumable ? `
+      <div class="pwa-approval-actions"><div class="pwa-approval-buttons">
+        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved">检查并恢复执行</button>
+      </div></div>` : inProgress ? `
     <div class="pwa-approval-actions"><small class="muted">正在执行中，请勿重复操作。</small></div>` : "";
   return `
     <div class="pwa-approval-card ${actionable ? "is-pending" : "is-resolved"}" data-approval-id="${esc(request.id)}">
@@ -7162,7 +7175,7 @@ function renderPwaApprovals() {
   const list = $("pwaApprovalList");
   if (!list) return;
   const approvals = state.pwaApprovals || [];
-  updatePwaPendingBadge(approvals.filter((item) => item.status === "pending").length);
+  updatePwaPendingBadge(approvalCounts(approvals).total);
   if (!state.pwaInfo?.storageReady) {
     list.innerHTML = `<div class="pwa-approval-empty">先在“云端”标签配置 S3/R2，才能读取 <span class="mono">pwa/approvals/</span> 中的手机端审批请求。</div>`;
     $("pwaApprovalFeedback").textContent = "";
@@ -7173,9 +7186,7 @@ function renderPwaApprovals() {
     $("pwaApprovalFeedback").textContent = "队列为空";
     return;
   }
-  const pendingCount = approvals.filter((item) => item.status === "pending").length;
-  $("pwaApprovalFeedback").textContent =
-    `共 ${approvals.length} 条记录：${pendingCount} 条待审批，${approvals.length - pendingCount} 条已处理。批准会立即写入本机并同步云端。`;
+  $("pwaApprovalFeedback").textContent = `共 ${approvals.length} 条记录 · ${approvalCounts(approvals).label}`;
   list.innerHTML = approvals.map(pwaApprovalCardHtml).join("");
   list.querySelectorAll("img.pwa-approval-img").forEach((img) => {
     img.addEventListener("error", () => {
@@ -7190,10 +7201,11 @@ async function loadPwaApprovals({ silent = false } = {}) {
   state.pwaApprovalsLoading = true;
   try {
     const data = await api("/api/pwa/approvals");
+    state.approvalDeviceId = data.deviceId;
     const approvals = Array.isArray(data.approvals) ? data.approvals : [];
     const approvalsJson = JSON.stringify(approvals);
     if (silent && approvalsJson === state.pwaApprovalsJson) {
-      updatePwaPendingBadge(approvals.filter((item) => item.status === "pending").length);
+      updatePwaPendingBadge(approvalCounts(approvals).total);
       return;
     }
     state.pwaApprovalsJson = approvalsJson;
@@ -7217,9 +7229,9 @@ async function resolvePwaApprovalFromUi(requestId, decision) {
   const meta = PWA_ACTION_META[request.action] || { label: request.action };
   const approve = decision === "approved";
   const recoverable = request.status === "sync_pending" || request.status === "local_applied";
-  const allowStaleReview = request.status === "needs_review" && approve;
   const persona = state.personas.find((item) => item.id === request.personaId) ||
     state.personas.find((item) => item.id === request.targetId);
+  const reviewedTargetVersion = request.status === "needs_review" && approve ? persona?.version : undefined;
   const diffLines = buildPersonaApprovalDiffItems(request, persona)
     .map((item) => `· ${item.label}：${item.before} → ${item.after}`)
     .join("\n");
@@ -7244,7 +7256,7 @@ async function resolvePwaApprovalFromUi(requestId, decision) {
   try {
     await api(`/api/pwa/approvals/${encodeURIComponent(requestId)}/resolve`, {
       method: "POST",
-      body: JSON.stringify({ decision, note, allowStaleReview })
+      body: JSON.stringify({ decision, note, reviewedTargetVersion })
     });
     toast(approve ? "已批准并执行：本机变更已同步，审批结果已写回 R2" : "已拒绝该手机端请求", "ok");
     await loadPwaApprovals({ silent: true });
@@ -8630,7 +8642,7 @@ function renderConsoleOverview() {
       tab: "pwa",
       icon: "phone",
       title: "移动端 PWA 与审批",
-      badge: pendingCount > 0 ? `${pendingCount} 待审批` : (state.pwaInfo?.remoteExists ? "已加密同步" : "待初始化"),
+      badge: pendingCount > 0 ? `${pendingCount} 待处理` : (state.pwaInfo?.remoteExists ? "已加密同步" : "待初始化"),
       metric: state.pwaDraft?.llm?.primary?.model || "未配置模型",
       desc: "离线二维码入口、AES-256-GCM 加密配置、主备模型容灾与手机端二次审批队列。",
       foot: "管理移动端 PWA"

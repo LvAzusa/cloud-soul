@@ -28,8 +28,7 @@ import {
   type DailyStatusSlotKey,
   type PersonaCard,
   type PersonaDailyStatus,
-  type PersonaOutfit,
-  type PersonaRelationship
+  type PersonaOutfit
 } from "./vault.ts";
 
 export interface PersonaDirectoryEntry {
@@ -40,7 +39,6 @@ export interface PersonaDirectoryEntry {
   avatarAssetId?: string;
   avatarSha256?: string;
   tags: string[];
-  relationship?: PersonaRelationship;
   autoMemory?: {
     enabled: boolean;
     sensitivity?: "low" | "balanced" | "high";
@@ -60,6 +58,8 @@ export interface PersonaDirectoryIndex {
 
 export interface PersonaOverviewProjection {
   schemaVersion: 1;
+  sessionIndexAt?: string;
+  dailyGeneratedAt?: string;
   personaId: string;
   generatedAt: string;
 
@@ -74,9 +74,7 @@ export interface PersonaOverviewProjection {
   socialRevision?: number;
 
   latestSessionId?: string;
-  latestSessionTitle?: string;
   latestSessionAt?: number;
-  latestSessionPreview?: string;
 
   activeMemoryCount: number;
   activeAssetCount: number;
@@ -154,7 +152,6 @@ export function personaCardToDirectoryEntry(
     tags: Array.isArray(card.tags)
       ? card.tags.filter((t): t is string => typeof t === "string").slice(0, 20)
       : [],
-    ...(card.relationship ? { relationship: card.relationship } : {}),
     ...(autoMemory ? { autoMemory } : {}),
     ...(legacyAutoMemoryEnabled !== undefined ? { legacyAutoMemoryEnabled } : {}),
     ...(relationshipPolicy ? { relationshipPolicy } : {}),
@@ -202,9 +199,8 @@ function normalizeDirectoryEntry(raw: unknown): PersonaDirectoryEntry | null {
     rawRelPol && typeof rawRelPol.enabled === "boolean" ? { enabled: rawRelPol.enabled } : undefined;
   const version = typeof raw.version === "number" && Number.isFinite(raw.version) ? raw.version : 1;
   const updatedAt = typeof raw.updatedAt === "string" ? raw.updatedAt : "";
-  const relationship = isRecord(raw.relationship)
-    ? (raw.relationship as unknown as PersonaRelationship)
-    : undefined;
+  if ("relationship" in raw || "systemPrompt" in raw || "anchorSummary" in raw ||
+      "relationshipHistory" in raw || rawAuto && "customCriteria" in rawAuto) return null;
 
   return {
     id,
@@ -214,13 +210,17 @@ function normalizeDirectoryEntry(raw: unknown): PersonaDirectoryEntry | null {
     ...(avatarAssetId ? { avatarAssetId } : {}),
     ...(avatarSha256 ? { avatarSha256 } : {}),
     tags,
-    ...(relationship ? { relationship } : {}),
     ...(autoMemory ? { autoMemory } : {}),
     ...(legacyAutoMemoryEnabled !== undefined ? { legacyAutoMemoryEnabled } : {}),
     ...(relationshipPolicy ? { relationshipPolicy } : {}),
     version,
     updatedAt
   };
+}
+
+// Bound drift after an interrupted writer or an older client that cannot invalidate projections.
+function freshProjection(generatedAt: string): boolean {
+  return Math.abs(Date.now() - Date.parse(generatedAt)) < 24 * 60 * 60 * 1000;
 }
 
 function parsePersonaDirectory(text: string): PersonaDirectoryIndex | null {
@@ -258,6 +258,7 @@ export async function rebuildPersonaDirectory(
   bucket: R2Bucket,
   rawPrefix?: string
 ): Promise<PersonaDirectoryIndex> {
+  const before = await bucket.head(personaDirectoryKey(rawPrefix));
   const cards = await listPersonas(bucket, rawPrefix);
   const nowIso = new Date().toISOString();
   const index: PersonaDirectoryIndex = {
@@ -268,6 +269,7 @@ export async function rebuildPersonaDirectory(
   };
   await bucket
     .put(personaDirectoryKey(rawPrefix), JSON.stringify(index, null, 2) + "\n", {
+      onlyIf: before ? { etagMatches: before.etag } : { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: "application/json; charset=utf-8" }
     })
     .catch(() => undefined);
@@ -287,7 +289,7 @@ export async function readPersonaDirectory(
     const obj = await bucket.get(personaDirectoryKey(rawPrefix));
     if (obj) {
       const parsed = parsePersonaDirectory(await obj.text());
-      if (parsed) return parsed;
+      if (parsed && freshProjection(parsed.generatedAt)) return parsed;
     }
   }
   return rebuildPersonaDirectory(bucket, rawPrefix);
@@ -319,6 +321,8 @@ function parsePersonaOverview(
   if (
     !isRecord(parsed) ||
     parsed.schemaVersion !== 1 ||
+    "latestSessionPreview" in parsed || "latestSessionTitle" in parsed ||
+    "systemPrompt" in parsed || "anchorSummary" in parsed || "relationship" in parsed ||
     parsed.personaId !== personaId ||
     typeof parsed.profileVersion !== "number" ||
     !Number.isFinite(parsed.profileVersion) ||
@@ -334,6 +338,8 @@ function parsePersonaOverview(
     generatedAt: typeof parsed.generatedAt === "string" ? parsed.generatedAt : "",
     profileVersion: parsed.profileVersion,
     sourceRevision: parsed.sourceRevision,
+    ...(typeof parsed.sessionIndexAt === "string" ? { sessionIndexAt: parsed.sessionIndexAt } : {}),
+    ...(typeof parsed.dailyGeneratedAt === "string" ? { dailyGeneratedAt: parsed.dailyGeneratedAt } : {}),
     ...(typeof parsed.avatarAssetId === "string" && isValidId(parsed.avatarAssetId)
       ? { avatarAssetId: parsed.avatarAssetId }
       : {}),
@@ -356,14 +362,8 @@ function parsePersonaOverview(
     ...(typeof parsed.latestSessionId === "string" && parsed.latestSessionId
       ? { latestSessionId: parsed.latestSessionId }
       : {}),
-    ...(typeof parsed.latestSessionTitle === "string" && parsed.latestSessionTitle
-      ? { latestSessionTitle: parsed.latestSessionTitle }
-      : {}),
     ...(typeof parsed.latestSessionAt === "number" && Number.isFinite(parsed.latestSessionAt)
       ? { latestSessionAt: parsed.latestSessionAt }
-      : {}),
-    ...(typeof parsed.latestSessionPreview === "string" && parsed.latestSessionPreview
-      ? { latestSessionPreview: parsed.latestSessionPreview }
       : {}),
     activeMemoryCount:
       typeof parsed.activeMemoryCount === "number" && Number.isFinite(parsed.activeMemoryCount)
@@ -386,6 +386,14 @@ export async function rebuildPersonaOverview(
   personaId: string
 ): Promise<PersonaOverviewProjection | null> {
   if (!isValidId(personaId)) return null;
+  const key = personaOverviewKey(rawPrefix, personaId);
+  // Reserve an absent key so invalidation racing a cold rebuild changes its CAS condition.
+  const guard = await bucket.head(key) ?? await bucket.put(key, JSON.stringify({ rebuilding: crypto.randomUUID() }),
+    { onlyIf: { etagDoesNotMatch: "*" } });
+  if (!guard) {
+    const concurrent = await bucket.get(key);
+    return concurrent ? parsePersonaOverview(await concurrent.text(), personaId) : null;
+  }
   const vault = await loadPersonaVault(bucket, rawPrefix, personaId, { includeArchived: false });
   if (!vault) {
     await bucket.delete(personaOverviewKey(rawPrefix, personaId)).catch(() => undefined);
@@ -393,21 +401,10 @@ export async function rebuildPersonaOverview(
   }
 
   const [sessionsIdx, daily, social, outfit] = await Promise.all([
-    listSessions(bucket, rawPrefix, personaId, { includeArchived: false }).catch(() => ({
-      personaId,
-      updatedAt: "",
-      sessions: []
-    })),
-    readDailyStatus(bucket, rawPrefix, personaId).catch(() => null as PersonaDailyStatus | null),
-    readSocialGraph(bucket, rawPrefix, personaId).catch(() => ({
-      schemaVersion: 2 as const,
-      personaId,
-      revision: 0,
-      links: [],
-      updatedAt: "",
-      updatedByDevice: ""
-    })),
-    readOutfit(bucket, rawPrefix, personaId).catch(() => null as PersonaOutfit | null)
+    listSessions(bucket, rawPrefix, personaId, { includeArchived: false }),
+    readDailyStatus(bucket, rawPrefix, personaId),
+    readSocialGraph(bucket, rawPrefix, personaId),
+    readOutfit(bucket, rawPrefix, personaId)
   ]);
 
   const latest = sessionsIdx.sessions[0];
@@ -441,13 +438,13 @@ export async function rebuildPersonaOverview(
     ...(latest
       ? {
           latestSessionId: latest.id,
-          latestSessionTitle: latest.title,
           latestSessionAt: latest.updatedAt,
-          latestSessionPreview: latest.lastPreview || latest.title
         }
       : {}),
     activeMemoryCount: vault.counts.memories,
     activeAssetCount: vault.counts.assets,
+    sessionIndexAt: sessionsIdx.updatedAt,
+    dailyGeneratedAt: daily?.generatedAt,
     ...(daily
       ? {
           dailyStatusDate: daily.date,
@@ -456,12 +453,14 @@ export async function rebuildPersonaOverview(
       : {})
   };
 
-  await bucket
-    .put(personaOverviewKey(rawPrefix, personaId), JSON.stringify(overview, null, 2) + "\n", {
-      httpMetadata: { contentType: "application/json; charset=utf-8" }
-    })
-    .catch(() => undefined);
-
+  const written = await bucket.put(key, JSON.stringify(overview, null, 2) + "\n", {
+    onlyIf: { etagMatches: guard.etag },
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
+  });
+  if (!written) {
+    const winner = await bucket.get(key);
+    return winner ? parsePersonaOverview(await winner.text(), personaId) : null;
+  }
   return overview;
 }
 
@@ -481,7 +480,7 @@ export async function readPersonaOverview(
     const obj = await bucket.get(personaOverviewKey(rawPrefix, persona.id));
     if (obj) {
       const parsed = parsePersonaOverview(await obj.text(), persona.id);
-      if (parsed && parsed.profileVersion === persona.version) {
+      if (parsed && parsed.profileVersion === persona.version && freshProjection(parsed.generatedAt)) {
         return parsed;
       }
     }
@@ -500,6 +499,7 @@ export async function rebuildAllProjections(
   directory: PersonaDirectoryIndex;
   overviews: PersonaOverviewProjection[];
 }> {
+  const before = await bucket.head(personaDirectoryKey(rawPrefix));
   const cards = await listPersonas(bucket, rawPrefix);
   const overviews: PersonaOverviewProjection[] = [];
   const avatarByPersona = new Map<string, string>();
@@ -519,6 +519,7 @@ export async function rebuildAllProjections(
   };
   await bucket
     .put(personaDirectoryKey(rawPrefix), JSON.stringify(directory, null, 2) + "\n", {
+      onlyIf: before ? { etagMatches: before.etag } : { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: "application/json; charset=utf-8" }
     })
     .catch(() => undefined);

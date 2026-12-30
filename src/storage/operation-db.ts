@@ -30,6 +30,19 @@ export class OperationReceiptStore {
     `);
   }
 
+  /** Serialize the synchronous check, Vault mutation and receipt across local processes. */
+  withWriteLock<T>(apply: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = apply();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   get(operationId: string): OperationReceipt | null {
     const row = this.db
       .prepare(
@@ -45,21 +58,21 @@ export class OperationReceiptStore {
 
   upsert(receipt: OperationReceipt): OperationReceipt {
     const now = receipt.updatedAt || new Date().toISOString();
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO operation_receipts (
            operation_id, persona_id, operation_type, target_id, input_hash,
            phase, result_ref, error_message, updated_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(operation_id) DO UPDATE SET
-           persona_id = excluded.persona_id,
-           operation_type = excluded.operation_type,
-           target_id = excluded.target_id,
-           input_hash = excluded.input_hash,
            phase = excluded.phase,
            result_ref = COALESCE(excluded.result_ref, operation_receipts.result_ref),
            error_message = excluded.error_message,
-           updated_at = excluded.updated_at`
+          updated_at = excluded.updated_at
+        WHERE operation_receipts.input_hash = excluded.input_hash
+          AND operation_receipts.operation_type = excluded.operation_type
+          AND operation_receipts.persona_id = excluded.persona_id
+          AND operation_receipts.target_id = excluded.target_id`
       )
       .run(
         receipt.operationId,
@@ -72,6 +85,7 @@ export class OperationReceiptStore {
         receipt.errorMessage ?? null,
         now
       );
+    if (!result.changes) throw new Error("审批回执与原操作不匹配");
     return { ...receipt, updatedAt: now };
   }
 
@@ -90,13 +104,8 @@ export class OperationReceiptStore {
         : extra?.errorMessage !== undefined
           ? extra.errorMessage
           : existing.errorMessage;
-    return this.upsert({
-      ...existing,
-      phase,
-      ...(resultRef ? { resultRef } : {}),
-      ...(errorMessage ? { errorMessage } : {}),
-      updatedAt: now
-    });
+    const next = { ...existing, phase, resultRef, errorMessage, updatedAt: now };
+    return this.upsert(next);
   }
 
   listByPersona(personaId: string, limit = 50): OperationReceipt[] {

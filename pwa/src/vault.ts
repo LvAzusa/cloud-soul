@@ -1404,7 +1404,7 @@ function parseApprovalIndex(raw: unknown): PwaApprovalIndex | null {
       !targetId ||
       !requestedAt
     ) {
-      continue;
+      return null;
     }
     seen.add(id);
     entries.push({
@@ -1478,6 +1478,10 @@ async function upsertApprovalIndexEntry(
             current = null;
           }
         }
+        if (!objectEtag || extractObjectEtag(await bucket.head(approvalKey(rawPrefix, approval.id))) !== objectEtag) {
+          approvalAudit.delete(bucket);
+          return { kind: "noop", result: undefined };
+        }
         let nextEntries: PwaApprovalIndexEntry[];
         if (current) {
           nextEntries = [entry, ...current.entries.filter((e) => e.id !== entry.id)];
@@ -1503,9 +1507,11 @@ async function upsertApprovalIndexEntry(
       { contentType: "application/json; charset=utf-8", maxRetries: 8 }
     );
   } catch {
-    // Source-of-truth approval object is already persisted; index rebuilds on next read if needed.
+    approvalAudit.delete(bucket);
   }
 }
+
+const approvalAudit = new WeakMap<R2Bucket, Map<string, number>>();
 
 /**
  * List approval requests (newest first), using `pwa/approvals/index.json` when available
@@ -1518,7 +1524,9 @@ export async function listApprovals(
 ): Promise<PwaApprovalRequest[]> {
   const idxKey = approvalIndexKey(rawPrefix);
   const idxObj = await bucket.get(idxKey);
-  if (idxObj) {
+  const audits = approvalAudit.get(bucket) ?? new Map<string, number>();
+  approvalAudit.set(bucket, audits);
+  if (idxObj && Date.now() < (audits.get(idxKey) ?? 0)) {
     let parsedIdx: PwaApprovalIndex | null = null;
     try {
       parsedIdx = parseApprovalIndex(await idxObj.json());
@@ -1545,7 +1553,7 @@ export async function listApprovals(
 
   // Fallback: index missing or corrupt -> controlled scan & best-effort index rebuild
   const scanned = await scanAllApprovalObjects(bucket, rawPrefix);
-  if (scanned.length > 0) {
+  if (scanned.length > 0 || idxObj) {
     const rebuilt: PwaApprovalIndex = {
       schemaVersion: 2,
       revision: 1,
@@ -1554,12 +1562,13 @@ export async function listApprovals(
       entries: scanned.map((item) => toApprovalIndexEntry(item.approval, item.etag))
     };
     const existingEtag = extractObjectEtag(idxObj);
-    await bucket
+    const repaired = await bucket
       .put(idxKey, JSON.stringify(rebuilt, null, 2) + "\n", {
         onlyIf: existingEtag ? { etagMatches: existingEtag } : { etagDoesNotMatch: "*" },
         httpMetadata: { contentType: "application/json; charset=utf-8" }
       })
       .catch(() => undefined);
+    if (repaired) audits.set(idxKey, Date.now() + 60_000);
   }
   let approvals = scanned.map((item) => item.approval);
   if (options?.personaId) {
@@ -1641,18 +1650,25 @@ export async function createApproval(
       ? input.clientInstallationId.trim().slice(0, 160)
       : undefined;
 
-  const existingList = await listApprovals(bucket, rawPrefix, { personaId: input.personaId });
+  const existingList = await listApprovals(bucket, rawPrefix, clientRequestId ? {} : { personaId: input.personaId });
   if (clientRequestId) {
     const byReqId = existingList.find((item) => item.clientRequestId === clientRequestId);
-    if (byReqId) return { approval: byReqId, deduped: true };
+    if (byReqId) {
+      if (byReqId.personaId !== input.personaId || byReqId.targetId !== input.targetId ||
+          byReqId.action !== input.action || byReqId.payloadHash !== payloadHash ||
+          byReqId.clientInstallationId !== clientInstallationId) {
+        throw new VaultError("请求编号已用于其他内容", 409, "APPROVAL_TARGET_CONFLICT");
+      }
+      return { approval: byReqId, deduped: true };
+    }
   }
 
   for (const item of existingList) {
-    if (item.action !== input.action || item.targetId !== input.targetId) continue;
+    if (item.personaId !== input.personaId || item.action !== input.action || item.targetId !== input.targetId) continue;
     if (item.status === "applying" || item.status === "local_applied" || item.status === "sync_pending") {
       throw new VaultError("该目标的审批正在桌面端处理中，请稍候刷新", 409, "APPROVAL_IN_PROGRESS");
     }
-    if (item.status === "pending") {
+    if (item.status === "pending" || item.status === "needs_review") {
       const existingHash =
         item.payloadHash ||
         (await computeApprovalPayloadHash({
@@ -1702,7 +1718,39 @@ export async function createApproval(
   }
   if (input.reason && input.reason.trim()) approval.reason = input.reason.trim().slice(0, 1000);
   if (payload) approval.payload = payload;
-
+  // Reserve an immutable request ID per target. If a worker dies between writes,
+  // the same request may finish publishing that ID without creating a second object.
+  const slotKey = approvalsBase(rawPrefix) + "targets/" + await computeApprovalPayloadHash({
+    action: input.action, targetId: input.targetId, personaId: input.personaId
+  });
+  if (clientRequestId) {
+    await casWriteObject(bucket, approvalsBase(rawPrefix) + "requests/" + encodeURIComponent(clientRequestId), text => {
+      const body = JSON.stringify({ payloadHash, clientInstallationId });
+      if (text && text !== body) throw new VaultError("请求编号冲突", 409, "APPROVAL_TARGET_CONFLICT");
+      return text ? { kind: "noop", result: undefined } : { kind: "write", body, result: undefined };
+    }, { contentType: "application/json" });
+  }
+  const slot = await casWriteObject<string>(bucket, slotKey, async text => {
+    if (text) {
+      const prior = JSON.parse(text);
+      const current = await getApproval(bucket, rawPrefix, prior.id);
+      if (!current || !["approved", "cancelled", "rejected"].includes(current.status)) {
+        // An abandoned reservation can be recovered after a grace period. Reuse the
+        // SAME object ID so even a delayed original publisher still has to win its CAS.
+        if (!current && Date.now() - Number(prior.reservedAt) > 60_000) {
+          return { kind: "write", body: JSON.stringify({
+            id: prior.id, payloadHash, clientInstallationId, reservedAt: Date.now()
+          }), result: prior.id };
+        }
+        if ((current?.payloadHash ?? prior.payloadHash) !== payloadHash ||
+            (!current && prior.clientInstallationId !== clientInstallationId))
+          throw new VaultError("该目标已有待处理申请", 409, "APPROVAL_TARGET_CONFLICT");
+        return { kind: "noop", result: prior.id };
+      }
+    }
+    return { kind: "write", body: JSON.stringify({ id: approval.id, payloadHash, clientInstallationId, reservedAt: Date.now() }), result: approval.id };
+  }, { contentType: "application/json" });
+  approval.id = slot;
   const written = await bucket.put(
     approvalKey(rawPrefix, approval.id),
     JSON.stringify(approval, null, 2) + "\n",
@@ -1712,6 +1760,9 @@ export async function createApproval(
     }
   );
   if (!written) {
+    const winner = await getApproval(bucket, rawPrefix, approval.id);
+    if (winner?.payloadHash === payloadHash) return { approval: winner, deduped: true };
+    if (winner) throw new VaultError("该目标已有待处理申请", 409, "APPROVAL_TARGET_CONFLICT");
     throw new VaultError("审批 ID 冲突，请重试", 409, "WRITE_CONFLICT");
   }
   await upsertApprovalIndexEntry(bucket, rawPrefix, approval, extractObjectEtag(written) || "");
@@ -1726,7 +1777,8 @@ export async function cancelApproval(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   approvalId: string,
-  deviceId: string
+  deviceId: string,
+  clientInstallationId?: string
 ): Promise<PwaApprovalRequest> {
   if (!isValidApprovalId(approvalId)) throw new VaultError("无效的审批 ID", 400);
   const key = approvalKey(rawPrefix, approvalId);
@@ -1743,7 +1795,8 @@ export async function cancelApproval(
         parsed = null;
       }
       if (!parsed) throw new VaultError("审批记录已损坏", 500);
-      if (parsed.requestedByDevice !== deviceId) {
+      if (parsed.requestedByDevice !== deviceId ||
+          (parsed.clientInstallationId && parsed.clientInstallationId !== clientInstallationId)) {
         throw new VaultError("只能撤回本设备提交的申请", 403);
       }
       if (
@@ -1850,6 +1903,7 @@ export interface PwaChatSession {
   seededHandoffId?: string;
   handoffContext?: PwaSessionHandoffContext | null;
   deletedMessageIds?: string[];
+  historyFloor?: number;
   messages: PwaSessionMessage[];
 }
 
@@ -1857,6 +1911,7 @@ export type SessionMutation =
   | {
       type: "append";
       messages: unknown[];
+      historyEpoch?: number;
       title?: string;
       archived?: boolean;
       dismissedHandoffIds?: string[];
@@ -1885,6 +1940,7 @@ export type SessionMutation =
     };
 
 export interface PwaSessionIndexEntry {
+  revision?: number;
   id: string;
   title: string;
   createdAt: number;
@@ -1911,6 +1967,7 @@ export function sessionObjectKey(
   personaId: string,
   sessionId: string
 ): string {
+  if (!isValidId(sessionId) || sessionId === "index") throw new VaultError("无效的会话 ID", 400);
   return joinKey(normalizePrefix(rawPrefix), PWA_SESSIONS_PREFIX, personaId, `${sessionId}.json`);
 }
 
@@ -2068,6 +2125,9 @@ export function normalizeChatSession(
   options?: { allowProactiveOrigin?: boolean }
 ): PwaChatSession {
   const raw = isRecord(input) ? input : {};
+  if (options?.allowProactiveOrigin && raw.deleted === true) {
+    throw new VaultError("该会话已删除", 409, "SESSION_CONFLICT");
+  }
   const now = Date.now();
   const rawTitle =
     typeof raw.title === "string" && raw.title.trim()
@@ -2103,7 +2163,7 @@ export function normalizeChatSession(
     .slice(-MAX_SESSION_MESSAGES)
     .map((m) => sanitizeSessionMessage(m, options))
     .filter((m): m is PwaSessionMessage => Boolean(m));
-  const deletedMessageIds = Array.isArray(raw.deletedMessageIds)
+  const deletedMessageIds = options?.allowProactiveOrigin && Array.isArray(raw.deletedMessageIds)
     ? trimDeletedMessageIds(raw.deletedMessageIds)
     : [];
 
@@ -2156,6 +2216,7 @@ export function normalizeChatSession(
     schemaVersion: 2,
     revision,
     historyEpoch,
+    ...(options?.allowProactiveOrigin && typeof raw.historyFloor === "number" ? { historyFloor: raw.historyFloor } : {}),
     id: sessionId,
     personaId,
     title: rawTitle.slice(0, 120),
@@ -2194,6 +2255,7 @@ export function buildSessionIndexEntry(session: PwaChatSession): PwaSessionIndex
   }
   return {
     id: session.id,
+    revision: session.revision,
     title: session.title,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
@@ -2221,7 +2283,7 @@ function parseSessionIndex(
     const entries: PwaSessionIndexEntry[] = [];
     const seen = new Set<string>();
     for (const item of parsed.sessions) {
-      if (!isRecord(item) || typeof item.id !== "string" || !isValidId(item.id) || seen.has(item.id)) {
+      if (!isRecord(item) || typeof item.id !== "string" || !isValidId(item.id) || item.id === 'index' || seen.has(item.id)) {
         continue;
       }
       seen.add(item.id);
@@ -2230,6 +2292,7 @@ function parseSessionIndex(
       const messageCount = Number(item.messageCount);
       entries.push({
         id: item.id,
+        revision: Number(item.revision) || 0,
         title: typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 120) : "新对话",
         createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.round(createdAt) : 0,
         updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.round(updatedAt) : 0,
@@ -2341,8 +2404,16 @@ async function syncSessionIndexEntry(
   const { activeCount, totalCount, evictedIds, autoArchivedIds, latestActiveSession } = await casWriteObject(
     bucket,
     idxKey,
-    (currentText) => {
+    async (currentText) => {
       const index = parseSessionIndex(currentText, personaId);
+      const previous = index.sessions.find(s => s.id === sessionId);
+      if ((previous?.revision ?? -1) > savedSession.revision ||
+          (!previous && !(await loadSession(bucket, rawPrefix, personaId, sessionId)))) {
+        return { kind: "noop", result: {
+          activeCount: index.sessions.filter(s => !s.archived).length, totalCount: index.sessions.length,
+          evictedIds: [], autoArchivedIds: [], latestActiveSession: index.sessions.find(s => !s.archived) ?? null
+        }};
+      }
       const nextList = index.sessions.filter((s) => s.id !== sessionId);
       nextList.push(entry);
       nextList.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -2380,7 +2451,7 @@ async function syncSessionIndexEntry(
       const nextIndex: PwaSessionIndex = {
         schemaVersion: 1,
         personaId,
-        updatedAt: new Date().toISOString(),
+        updatedAt: new Date(Math.max(Date.now(), (Date.parse(index.updatedAt) || 0) + 1)).toISOString(),
         sessions: nextList
       };
       const latestActive = nextList.find((s) => !s.archived) ?? null;
@@ -2402,7 +2473,7 @@ async function syncSessionIndexEntry(
   if (evictedIds.length > 0) {
     await Promise.all(
       evictedIds.map((oldId) =>
-        bucket.delete(sessionObjectKey(rawPrefix, personaId, oldId)).catch(() => undefined)
+        retireSession(bucket, sessionObjectKey(rawPrefix, personaId, oldId)).catch(() => undefined)
       )
     );
   }
@@ -2442,8 +2513,8 @@ function mergeSessionSnapshot(
     return {
       ...incoming,
       schemaVersion: 2,
-      revision: Math.max(1, incoming.revision || 1),
-      historyEpoch: incoming.historyEpoch || 0,
+      revision: 1,
+      historyEpoch: 0,
       updatedAt: incoming.updatedAt || now
     };
   }
@@ -2452,14 +2523,16 @@ function mergeSessionSnapshot(
   const hasExplicitRev =
     typeof rawRec.baseRevision === "number" && Number.isSafeInteger(rawRec.baseRevision)
       ? rawRec.baseRevision
-      : typeof rawRec.revision === "number" && Number.isSafeInteger(rawRec.revision)
-        ? rawRec.revision
-        : null;
+      : null;
   const hasExplicitEpoch =
     typeof rawRec.historyEpoch === "number" && Number.isSafeInteger(rawRec.historyEpoch)
       ? rawRec.historyEpoch
       : null;
-
+  if ((typeof rawRec.revision === "number" && rawRec.revision > existing.revision) ||
+      (hasExplicitRev ?? 0) > existing.revision || (hasExplicitEpoch ?? 0) > existing.historyEpoch ||
+      (hasExplicitEpoch ?? 0) < (existing.historyFloor ?? 0)) {
+    throw new VaultError("会话版本无效，请重新加载", 409, "SESSION_CONFLICT");
+  }
   const existingDeleted = new Set(existing.deletedMessageIds ?? []);
   const existingById = new Map(existing.messages.map((m) => [m.id, m]));
   const incomingById = new Map<string, PwaSessionMessage>();
@@ -2469,29 +2542,21 @@ function mergeSessionSnapshot(
     // Preserve authentic server-stamped proactive origin, never allow client forgery on new messages.
     incomingById.set(
       m.id,
-      prev?.origin === "proactive" ? { ...m, origin: "proactive" } : m
+      prev?.origin === "proactive" ? prev : m
     );
   }
 
-  const clientIsStale =
-    (hasExplicitRev !== null && hasExplicitRev < existing.revision) ||
-    (hasExplicitEpoch !== null && hasExplicitEpoch < existing.historyEpoch) ||
-    (hasExplicitRev === null && existing.revision > 0);
+  const clientIsStale = hasExplicitRev !== existing.revision || hasExplicitEpoch !== existing.historyEpoch;
 
   let mergedMessages: PwaSessionMessage[];
-  let nextDeleted = new Set(existingDeleted);
+  const nextDeleted = new Set(existingDeleted);
   let nextEpoch = existing.historyEpoch;
 
   if (clientIsStale) {
     // Stale/offline client snapshot: preserve all current server messages (including proactive
     // appends and concurrent edits), respect server tombstones (no resurrection!), and append
     // genuinely new non-deleted client messages by stable id.
-    mergedMessages = existing.messages.map((serverMsg) => {
-      const clientVersion = incomingById.get(serverMsg.id);
-      if (!clientVersion || serverMsg.origin === "proactive") return serverMsg;
-      // Preserve existing content on stale snapshot; only enrich non-destructive metadata if identical.
-      return serverMsg;
-    });
+    mergedMessages = [...existing.messages];
     const mergedIds = new Set(mergedMessages.map((m) => m.id));
     const additions: PwaSessionMessage[] = [];
     for (const m of incomingById.values()) {
@@ -2501,7 +2566,7 @@ function mergeSessionSnapshot(
       }
     }
     if (additions.length > 0) {
-      mergedMessages = [...mergedMessages, ...additions].sort((a, b) => a.ts - b.ts);
+      mergedMessages.push(...additions);
     }
   } else {
     // Up-to-date client matching server revision: honor client edits/removals while keeping
@@ -2512,7 +2577,7 @@ function mergeSessionSnapshot(
       if (nextDeleted.has(m.id) || seen.has(m.id)) continue;
       seen.add(m.id);
       const prev = existingById.get(m.id);
-      mergedMessages.push(prev?.origin === "proactive" ? { ...m, origin: "proactive" } : m);
+      mergedMessages.push(prev?.origin === "proactive" ? prev : m);
     }
     let removedAny = false;
     for (const old of existing.messages) {
@@ -2529,15 +2594,21 @@ function mergeSessionSnapshot(
     if (removedAny) {
       nextEpoch += 1;
     }
-    if (incoming.deletedMessageIds) {
-      for (const id of incoming.deletedMessageIds) nextDeleted.add(id);
-    }
   }
 
-  const boundedMessages = mergedMessages.slice(-MAX_SESSION_MESSAGES);
+  // A stale append must not implicitly evict acknowledged messages at capacity.
+  if (clientIsStale && mergedMessages.length > MAX_SESSION_MESSAGES)
+    throw new VaultError("会话已满，请同步后重试", 409, "SESSION_CONFLICT");
+  const boundedMessages = boundClientMessages(mergedMessages);
   const deletedList = trimDeletedMessageIds(nextDeleted);
+  const prefixChanged = existing.messages.some((m, i) =>
+    i < (existing.summarizedCount || (existing.rollingSummary ? existing.messages.length : 0)) && canonicalJson(m) !== canonicalJson(boundedMessages[i] ?? null));
+  if (!clientIsStale && nextEpoch === existing.historyEpoch && existing.messages.some((m,i) =>
+      canonicalJson(m) !== canonicalJson(boundedMessages[i] ?? null))) nextEpoch++;
   const baseMerged: PwaChatSession = {
-    ...incoming,
+    ...(clientIsStale ? existing : incoming),
+    ...(existing.historyFloor ? { historyFloor: existing.historyFloor } : {}),
+    ...(nextDeleted.size > MAX_DELETED_MESSAGE_IDS ? { historyFloor: nextEpoch } : {}),
     schemaVersion: 2,
     revision: existing.revision + 1,
     historyEpoch: nextEpoch,
@@ -2546,9 +2617,32 @@ function mergeSessionSnapshot(
     ...(deletedList.length > 0 ? { deletedMessageIds: deletedList } : {}),
     messages: boundedMessages
   };
+  clearSessionSummary(baseMerged);
+  if (prefixChanged) return baseMerged;
   return mergeServerRollingSummary(baseMerged, existing);
 }
 
+function boundClientMessages(messages: PwaSessionMessage[]): PwaSessionMessage[] {
+  const overflow = messages.length - MAX_SESSION_MESSAGES;
+  if (overflow <= 0) return messages;
+  if (messages.slice(0, overflow).some(m => m.origin === "proactive"))
+    throw new VaultError("请显式删除早期主动消息或新建会话", 409, "SESSION_CONFLICT");
+  return messages.slice(overflow);
+}
+
+function clearSessionSummary(session: PwaChatSession): void {
+  delete session.rollingSummary;
+  delete session.rollingSummaryUpdatedAt;
+  delete session.summarizedCount;
+  delete session.summarizedUpToMessageId;
+}
+
+async function retireSession(bucket: R2Bucket, key: string): Promise<boolean> {
+  return casWriteObject(bucket, key, text => {
+    if (text && JSON.parse(text)?.deleted === true) return { kind: "noop", result: false };
+    return { kind: "write", body: JSON.stringify({ deleted: true, deletedAt: Date.now() }), result: !!text };
+  }, { contentType: "application/json" });
+}
 /**
  * Authoritative server-side idempotent append (used by proactive check-ins & Cron).
  * Never overwrites concurrent user messages, skips tombstoned IDs, stamps canonical `ts` and `origin`.
@@ -2590,7 +2684,8 @@ export async function appendSessionMessages(
           existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
             allowProactiveOrigin: true
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof VaultError) throw error;
           throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
         }
       }
@@ -2650,6 +2745,17 @@ export async function mutateSession(
 ): Promise<SaveSessionResult> {
   if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
   if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+  const validId = (id: unknown) => typeof id === "string" && !!id.trim() && id.length <= 120;
+  const valid = mutation.type === "append"
+    ? Array.isArray(mutation.messages) && mutation.messages.length > 0 &&
+      mutation.messages.every(m => isRecord(m) && validId(m.id) && !!sanitizeSessionMessage(m)) &&
+      (mutation.title === undefined || typeof mutation.title === "string") &&
+      (mutation.archived === undefined || typeof mutation.archived === "boolean")
+    : Number.isSafeInteger(mutation.baseRevision) && (
+      mutation.type === "edit" ? validId(mutation.messageId) && typeof mutation.content === "string" :
+      mutation.type === "delete" ? validId(mutation.messageId) :
+      mutation.type === "truncate" && (validId(mutation.afterMessageId) !== validId(mutation.fromMessageId)));
+  if (!valid) throw new VaultError("无效的会话变更", 400);
   const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
   if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
 
@@ -2665,7 +2771,8 @@ export async function mutateSession(
           existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
             allowProactiveOrigin: true
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof VaultError) throw error;
           throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
         }
       }
@@ -2683,6 +2790,9 @@ export async function mutateSession(
             updatedAt: now,
             messages: []
           };
+        if ((mutation.historyEpoch ?? 0) < (base.historyFloor ?? 0)) {
+          throw new VaultError("请重新加载会话", 409, "SESSION_CONFLICT");
+        }
         const existingIds = new Set(base.messages.map((m) => m.id));
         const deletedIds = new Set(base.deletedMessageIds ?? []);
         const incoming = Array.isArray(mutation.messages)
@@ -2708,7 +2818,7 @@ export async function mutateSession(
           title: titleChanged ? mutation.title!.trim().slice(0, 120) : base.title,
           ...(typeof mutation.archived === "boolean" ? (mutation.archived ? { archived: true } : { archived: undefined }) : {}),
           updatedAt: Math.max(base.updatedAt || 0, now),
-          messages: [...base.messages, ...toAdd].slice(-MAX_SESSION_MESSAGES)
+          messages: boundClientMessages([...base.messages, ...toAdd])
         };
         if (next.archived === undefined) delete next.archived;
         return { kind: "write", body: JSON.stringify(next, null, 2) + "\n", result: next };
@@ -2763,6 +2873,8 @@ export async function mutateSession(
 
       const summaryStillValid =
         Boolean(existing.rollingSummary) &&
+        !existing.messages.slice(0, existing.summarizedCount || existing.messages.length)
+          .some((m, i) => nextMessages[i] !== m) &&
         (!existing.summarizedUpToMessageId ||
           nextMessages.some((m) => m.id === existing.summarizedUpToMessageId));
       const deletedList = trimDeletedMessageIds(deletedSet);
@@ -2773,6 +2885,7 @@ export async function mutateSession(
         historyEpoch: existing.historyEpoch + 1,
         updatedAt: now,
         ...(deletedList.length > 0 ? { deletedMessageIds: deletedList } : {}),
+        ...(deletedSet.size > MAX_DELETED_MESSAGE_IDS ? { historyFloor: existing.historyEpoch + 1 } : {}),
         messages: nextMessages
       };
       if (!summaryStillValid) {
@@ -2819,7 +2932,8 @@ export async function saveSession(
           existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
             allowProactiveOrigin: true
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof VaultError) throw error;
           throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
         }
       }
@@ -2841,6 +2955,7 @@ export interface ApplyRollingSummaryInput {
   sessionId: string;
   rollingSummary: string;
   summarizedCount: number;
+  historyEpoch: number;
   summarizedUpToMessageId?: string;
   /** Used only if the session JSON has not been PUT yet by the client. */
   fallbackSession?: Partial<PwaChatSession>;
@@ -2872,7 +2987,7 @@ export async function applySessionRollingSummary(
             allowProactiveOrigin: true
           });
         } catch {
-          base = null;
+          return { kind: "noop", result: null };
         }
       }
       if (!base) {
@@ -2881,21 +2996,18 @@ export async function applySessionRollingSummary(
           allowProactiveOrigin: true
         });
       }
-
+      if (base.historyEpoch !== input.historyEpoch) return { kind: "noop", result: null };
       let nextCount = Math.max(0, Math.min(base.messages.length, Math.round(input.summarizedCount)));
-      let nextUpToId = input.summarizedUpToMessageId?.trim() || "";
+      const nextUpToId = input.summarizedUpToMessageId?.trim() || "";
       if (nextUpToId) {
         const idx = base.messages.findIndex((m) => m.id === nextUpToId);
-        if (idx >= 0) {
+        if (idx >= 0 && idx + 1 === input.summarizedCount) {
           nextCount = idx + 1;
-        } else if (base.messages.length > 0 && nextCount > 0) {
-          // Fallback to positional watermark when ids were generated transiently.
-          nextUpToId = base.messages[Math.min(nextCount, base.messages.length) - 1].id;
         } else {
-          return { kind: "noop", result: base };
+          return { kind: "noop", result: null };
         }
-      } else if (nextCount > 0 && base.messages[nextCount - 1]) {
-        nextUpToId = base.messages[nextCount - 1].id;
+      } else {
+        return { kind: "noop", result: null };
       }
 
       // Do not regress an already further-advanced summary.
@@ -2923,31 +3035,7 @@ export async function applySessionRollingSummary(
 
   if (!updated) return null;
 
-  // Sync rollingSummaryUpdatedAt into index.json.
-  const idxKey = sessionIndexKey(rawPrefix, input.personaId);
-  const entry = buildSessionIndexEntry(updated);
-  await casWriteObject(
-    bucket,
-    idxKey,
-    (currentText) => {
-      const index = parseSessionIndex(currentText, input.personaId);
-      const pos = index.sessions.findIndex((s) => s.id === input.sessionId);
-      if (pos >= 0) {
-        index.sessions[pos] = {
-          ...index.sessions[pos],
-          rollingSummaryUpdatedAt: updated.rollingSummaryUpdatedAt,
-          messageCount: Math.max(index.sessions[pos].messageCount, entry.messageCount),
-          lastPreview: entry.lastPreview || index.sessions[pos].lastPreview
-        };
-      } else {
-        index.sessions.push(entry);
-        index.sessions.sort((a, b) => b.updatedAt - a.updatedAt);
-      }
-      index.updatedAt = nowIso;
-      return { body: JSON.stringify(index, null, 2) + "\n", result: undefined };
-    },
-    { contentType: "application/json; charset=utf-8" }
-  ).catch(() => undefined);
+  await syncSessionIndexEntry(bucket, rawPrefix, input.personaId, updated);
 
   return updated;
 }
@@ -2962,8 +3050,7 @@ export async function deleteSession(
   if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
 
   const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
-  const existed = Boolean(await bucket.head(objKey));
-  await bucket.delete(objKey);
+  const existed = await retireSession(bucket, objKey);
 
   const idxKey = sessionIndexKey(rawPrefix, personaId);
   const idxHead = await bucket.head(idxKey);
@@ -2978,7 +3065,7 @@ export async function deleteSession(
         const nextIndex: PwaSessionIndex = {
           schemaVersion: 1,
           personaId,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(Math.max(Date.now(), (Date.parse(index.updatedAt) || 0) + 1)).toISOString(),
           sessions: filtered
         };
         return {
@@ -3711,9 +3798,19 @@ export async function invalidatePersonaOverview(
   try {
     await bucket.delete(personaOverviewKey(rawPrefix, personaId));
   } catch {
-    // Best-effort projection invalidation; truth source already succeeded.
+    // A delete-only permission failure must not leave a valid stale cache.
+    await bucket.put(personaOverviewKey(rawPrefix, personaId),
+      JSON.stringify({ invalidated: crypto.randomUUID() })).catch(() => undefined);
   }
 }
+
+// Never carry unknown legacy fields or chat previews across an incremental write.
+const overviewFields = new Set([
+  "schemaVersion", "personaId", "generatedAt", "profileVersion", "sourceRevision",
+  "avatarAssetId", "avatarSha256", "outfitAssetId", "outfitSha256",
+  "socialLinksCount", "socialRevision", "sessionIndexAt", "latestSessionId", "latestSessionAt",
+  "activeMemoryCount", "activeAssetCount", "dailyGeneratedAt", "dailyStatusDate", "dailyStatusSlots"
+]);
 
 async function patchExistingOverview(
   bucket: R2Bucket,
@@ -3735,8 +3832,14 @@ async function patchExistingOverview(
         } catch {
           return { kind: "noop", result: undefined };
         }
+        if (isRecord(parsed) && parsed.rebuilding) return {
+          kind: "write", body: JSON.stringify({ rebuilding: crypto.randomUUID() }), result: undefined
+        };
         if (!isRecord(parsed) || parsed.schemaVersion !== 1 || parsed.personaId !== personaId) {
           return { kind: "noop", result: undefined };
+        }
+        for (const field of Object.keys(parsed)) {
+          if (!overviewFields.has(field)) delete parsed[field];
         }
         const next = mutate(parsed);
         if (!next) return { kind: "noop", result: undefined };
@@ -3759,16 +3862,19 @@ export async function patchPersonaOverviewSession(
   personaId: string,
   latest: PwaSessionIndexEntry | null
 ): Promise<void> {
+  const authoritative = await listSessions(bucket, rawPrefix, personaId).catch(() => null);
+  if (!authoritative) return invalidatePersonaOverview(bucket, rawPrefix, personaId);
+  latest = authoritative.sessions[0] ?? null;
   await patchExistingOverview(bucket, rawPrefix, personaId, (current) => {
+    if (String(current.sessionIndexAt ?? "") > authoritative.updatedAt ||
+        (!current.sessionIndexAt && latest && Number(current.latestSessionAt ?? 0) > latest.updatedAt)) return null;
     const next: Record<string, unknown> = {
       ...current,
-      generatedAt: new Date().toISOString()
+      sessionIndexAt: authoritative.updatedAt, generatedAt: new Date().toISOString()
     };
     if (latest) {
       next.latestSessionId = latest.id;
-      next.latestSessionTitle = latest.title;
       next.latestSessionAt = latest.updatedAt;
-      next.latestSessionPreview = latest.lastPreview || latest.title;
     } else {
       delete next.latestSessionId;
       delete next.latestSessionTitle;
@@ -3785,7 +3891,9 @@ export async function patchPersonaOverviewDailyStatus(
   personaId: string,
   dailyStatus: PersonaDailyStatus
 ): Promise<void> {
-  await patchExistingOverview(bucket, rawPrefix, personaId, (current) => ({
+  await patchExistingOverview(bucket, rawPrefix, personaId, (current) =>
+    String(current.dailyGeneratedAt ?? "") > dailyStatus.generatedAt ? null : ({
+    dailyGeneratedAt: dailyStatus.generatedAt,
     ...current,
     generatedAt: new Date().toISOString(),
     dailyStatusDate: dailyStatus.date,
@@ -3800,7 +3908,8 @@ export async function patchPersonaOverviewSocialCount(
   socialLinksCount: number,
   socialRevision: number
 ): Promise<void> {
-  await patchExistingOverview(bucket, rawPrefix, personaId, (current) => ({
+  await patchExistingOverview(bucket, rawPrefix, personaId, (current) =>
+    Number(current.socialRevision ?? 0) > socialRevision ? null : ({
     ...current,
     generatedAt: new Date().toISOString(),
     socialLinksCount,

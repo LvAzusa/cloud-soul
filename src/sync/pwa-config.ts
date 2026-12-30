@@ -2185,7 +2185,7 @@ function parseApprovalIndex(raw: unknown): PwaApprovalIndex | null {
     const targetId = cleanString(item.targetId);
     const requestedAt = cleanString(item.requestedAt);
     if (
-      !id ||
+      !isValidPwaApprovalId(id) ||
       seen.has(id) ||
       !PWA_APPROVAL_ACTIONS.includes(item.action as PwaApprovalAction) ||
       !PWA_APPROVAL_STATUSES.includes(item.status as PwaApprovalStatus) ||
@@ -2193,7 +2193,7 @@ function parseApprovalIndex(raw: unknown): PwaApprovalIndex | null {
       !targetId ||
       !requestedAt
     ) {
-      continue;
+      return null;
     }
     seen.add(id);
     entries.push({
@@ -2228,6 +2228,7 @@ interface ApprovalStorageCache {
 }
 
 const approvalStorageCaches = new WeakMap<ObjectStorageAdapter, ApprovalStorageCache>();
+const approvalAuditDue = new WeakMap<ObjectStorageAdapter, number>();
 
 export function clearPwaApprovalCache(storage: ObjectStorageAdapter): void {
   approvalStorageCaches.delete(storage);
@@ -2279,48 +2280,47 @@ export async function upsertPwaApprovalIndexEntry(
 ): Promise<PwaApprovalIndex | null> {
   const entry = toApprovalIndexEntry(approval, objectEtag);
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    const existingObj = await storage.getObject(PWA_APPROVAL_INDEX_KEY);
-    let current: PwaApprovalIndex | null = null;
-    if (existingObj) {
-      try {
-        current = parseApprovalIndex(JSON.parse(existingObj.body.toString("utf8")));
-      } catch {
-        current = null;
-      }
-    }
-    let nextEntries: PwaApprovalIndexEntry[];
-    if (current) {
-      nextEntries = [entry, ...current.entries.filter((e) => e.id !== entry.id)];
-    } else {
-      const scanned = await scanAllApprovalsFromStorage(storage);
-      nextEntries = [entry, ...scanned.entries.filter((e) => e.id !== entry.id)];
-    }
-    nextEntries.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
-    const nextIndex: PwaApprovalIndex = {
-      schemaVersion: 2,
-      revision: (current?.revision ?? 0) + 1,
-      updatedAt: new Date().toISOString(),
-      pendingCount: nextEntries.filter((e) => e.status === "pending").length,
-      entries: nextEntries
-    };
     try {
-      const written = await storage.putObject(
+      const existingObj = await storage.getObject(PWA_APPROVAL_INDEX_KEY);
+      let current: PwaApprovalIndex | null = null;
+      if (existingObj) {
+        try {
+          current = parseApprovalIndex(JSON.parse(existingObj.body.toString("utf8")));
+        } catch {
+          current = null;
+        }
+      }
+      // The index CAS may retry after a newer transition already won.
+      const live = await storage.headObject(pwaApprovalObjectKey(approval.id));
+      if (!live.exists || live.etag !== objectEtag) return null;
+      let nextEntries: PwaApprovalIndexEntry[];
+      if (current) {
+        nextEntries = [entry, ...current.entries.filter((e) => e.id !== entry.id)];
+      } else {
+        const scanned = await scanAllApprovalsFromStorage(storage);
+        nextEntries = [entry, ...scanned.entries.filter((e) => e.id !== entry.id)];
+      }
+      nextEntries.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+      const nextIndex: PwaApprovalIndex = {
+        schemaVersion: 2,
+        revision: (current?.revision ?? 0) + 1,
+        updatedAt: new Date().toISOString(),
+        pendingCount: nextEntries.filter((e) => e.status === "pending").length,
+        entries: nextEntries
+      };
+      await storage.putObject(
         PWA_APPROVAL_INDEX_KEY,
         JSON.stringify(nextIndex, null, 2) + "\n",
         "application/json",
         existingObj?.etag ? { ifMatch: existingObj.etag } : { ifNoneMatch: "*" }
       );
-      const cache = approvalStorageCaches.get(storage);
-      if (cache) {
-        cache.indexEtag = written.etag;
-        cache.detailsById.set(approval.id, { etag: objectEtag, request: approval });
-        cache.sorted = sortApprovals(Array.from(cache.detailsById.values(), (v) => v.request));
-      }
+      clearPwaApprovalCache(storage);
       return nextIndex;
     } catch (err) {
       if (err instanceof ObjectStoragePreconditionError && attempt < 5) continue;
       // Index update is derived metadata; source-of-truth approval object is already persisted.
       approvalStorageCaches.delete(storage);
+      approvalAuditDue.delete(storage);
       return null;
     }
   }
@@ -2330,12 +2330,12 @@ export async function upsertPwaApprovalIndexEntry(
 export async function listPwaApprovals(storage: ObjectStorageAdapter): Promise<PwaApprovalRequest[]> {
   const existingCache = approvalStorageCaches.get(storage);
   const head = await storage.headObject(PWA_APPROVAL_INDEX_KEY).catch(() => ({ exists: false, etag: undefined }));
-
-  if (head.exists && head.etag && existingCache && existingCache.indexEtag === head.etag) {
+  const audit = Date.now() >= (approvalAuditDue.get(storage) ?? 0);
+  if (!audit && head.exists && head.etag && existingCache && existingCache.indexEtag === head.etag) {
     return existingCache.sorted.map((item) => ({ ...item }));
   }
 
-  if (head.exists) {
+  if (!audit && head.exists) {
     const indexObj = await storage.getObject(PWA_APPROVAL_INDEX_KEY);
     if (indexObj) {
       let parsedIndex: PwaApprovalIndex | null = null;
@@ -2379,7 +2379,7 @@ export async function listPwaApprovals(storage: ObjectStorageAdapter): Promise<P
   // Fallback: index missing or corrupt -> controlled scan & best-effort index seed
   const scanned = await scanAllApprovalsFromStorage(storage, existingCache?.detailsById);
   let indexEtag = "";
-  if (scanned.entries.length > 0) {
+  if (head.exists || scanned.entries.length > 0) {
     const rebuilt: PwaApprovalIndex = {
       schemaVersion: 2,
       revision: 1,
@@ -2400,6 +2400,7 @@ export async function listPwaApprovals(storage: ObjectStorageAdapter): Promise<P
     }
   }
   if (indexEtag) {
+    approvalAuditDue.set(storage, Date.now() + 60_000);
     approvalStorageCaches.set(storage, {
       indexEtag,
       detailsById: scanned.detailsById,
@@ -2426,6 +2427,7 @@ export async function readPwaApprovalWithEtag(
   } catch {
     throw new PwaConfigError(`PWA approval request "${requestId}" is not valid JSON.`, 400);
   }
+  if (!stored.etag) throw new PwaConfigError("审批缺少对象版本", 409);
   return { request: parsePwaApprovalRequest(parsed, requestId), etag: stored.etag };
 }
 
@@ -2448,6 +2450,7 @@ export async function writePwaApproval(
     "application/json",
     conditions
   );
+  if (!res.etag) throw new PwaConfigError("写入审批后缺少版本", 409);
   await upsertPwaApprovalIndexEntry(storage, validated, res.etag);
   return res;
 }
@@ -2499,6 +2502,9 @@ function personaUpdateFields(
     next.tags = Array.from(
       new Set(input.tags.map((tag) => cleanString(tag).replace(/^#+/, "")).filter(Boolean))
     );
+  }
+  if (hasOwn(input, "autoMemory") && (!isRecord(input.autoMemory) || typeof input.autoMemory.enabled !== "boolean")) {
+    throw new PwaConfigError("自动记忆修改必须包含 enabled", 400);
   }
   if (isRecord(input.autoMemory) && typeof input.autoMemory.enabled === "boolean") {
     const base: PersonaAutoMemoryConfig = existing.autoMemory ?? {
@@ -2628,7 +2634,7 @@ function wasApprovalAppliedLocally(
     case "persona.update":
     case "persona.delete": {
       const persona = store.getPersona(request.personaId);
-      return Boolean(persona && persona.lastOperationId === operationId);
+      return Boolean(persona && (persona.lastOperationId === operationId || persona.appliedOperationIds?.includes(operationId)));
     }
   }
 }
@@ -2678,7 +2684,7 @@ export interface ResolvePwaApprovalOptions {
   store: VaultStore;
   sync: () => Promise<unknown>;
   now?: string;
-  allowStaleReview?: boolean;
+  reviewedTargetVersion?: number;
 }
 
 const IN_FLIGHT_APPROVAL_STATUSES = new Set<PwaApprovalStatus>([
@@ -2686,6 +2692,34 @@ const IN_FLIGHT_APPROVAL_STATUSES = new Set<PwaApprovalStatus>([
   "local_applied",
   "sync_pending"
 ]);
+
+function approvalProfileDigest(profile: unknown): string {
+  return crypto.createHash("sha256").update(canonicalJson(JSON.parse(JSON.stringify(profile)))).digest("hex");
+}
+
+async function verifyApprovalSync(options: ResolvePwaApprovalOptions, req: PwaApprovalRequest,
+  operationId: string, report: unknown, expected?: string): Promise<boolean> {
+  if (!isRecord(report) || !Array.isArray(report.conflicts) ||
+      report.conflicts.some(c => c.personaId === req.personaId)) return false;
+  if (req.action.endsWith(".archive")) {
+    const eventId = options.store.getOperationEventId(operationId);
+    if (!eventId) return false;
+    for (const file of options.store.listLocalEventFiles().filter(f => f.personaId === req.personaId)) {
+      const obj = await options.storage.getObject(file.relKey);
+      if (obj?.body.toString("utf8").split("\n").some(line => {
+        if (!line.trim()) return false;
+        const ev = JSON.parse(line);
+        return ev.id === eventId && ev.operationId === operationId && ev.op === req.action &&
+          ev.personaId === req.personaId && ev.payload?.id === req.targetId && ev.payload.archived === true;
+      })) return true;
+    }
+    return false;
+  }
+  const remote = await options.storage.getObject(`personas/${req.personaId}/profile.json`);
+  if (!remote || !expected) return false;
+  const card = JSON.parse(remote.body.toString("utf8"));
+  return card.id === req.personaId && card.lastOperationId === operationId && approvalProfileDigest(card) === expected;
+}
 
 export async function resolvePwaApprovalRequest(
   options: ResolvePwaApprovalOptions
@@ -2741,27 +2775,37 @@ export async function resolvePwaApprovalRequest(
     assertPersonaApprovalTarget(request);
     const operationId = request.operationId || `approval:${request.id}`;
     const inputHash =
-      request.payloadHash ||
       computeApprovalPayloadHash({
         action: request.action,
         personaId: request.personaId,
         targetId: request.targetId,
         payload: request.payload
       });
-
+    if (request.payloadHash && request.payloadHash !== inputHash) throw new PwaConfigError("审批内容摘要不符", 409);
+    const receipt = options.store.operations.get(operationId);
+    if (receipt && (receipt.inputHash !== inputHash || receipt.operationType !== request.action ||
+        receipt.targetId !== request.targetId || receipt.personaId !== request.personaId)) {
+      throw new PwaConfigError("操作回执与申请不符", 409);
+    }
+    const alreadyApplied = wasApprovalAppliedLocally(options.store, request, operationId);
+    const isProfile = !request.action.endsWith(".archive");
+    const expectedVersion = request.status === "needs_review" ? options.reviewedTargetVersion : request.targetBaseVersion;
+    if (request.status === "needs_review" && isProfile && !Number.isSafeInteger(expectedVersion)) {
+      throw new PwaConfigError("请核对最新人设版本", 409);
+    }
+    if (request.status === "needs_review" && request.localAppliedAt && request.claimedByDevice !== deviceId) {
+      throw new PwaConfigError("请在本地执行设备上复核", 409);
+    }
     let working = request;
     let currentEtag = initialEtag;
-    let recovering = false;
 
-    if (request.status === "pending" || (request.status === "needs_review" && options.allowStaleReview)) {
+    if (request.status === "pending" || request.status === "needs_review") {
       // Check persona target base version before claiming when available
       if (
-        request.status === "pending" &&
-        request.targetBaseVersion !== undefined &&
-        (request.action === "persona.update" || request.action === "persona.delete")
+        expectedVersion !== undefined && isProfile
       ) {
-        const localPersona = options.store.getPersona(request.targetId);
-        if (localPersona && !localPersona.deleted && localPersona.version !== request.targetBaseVersion) {
+        const localPersona = options.store.getPersona(request.personaId);
+        if (localPersona && localPersona.version !== expectedVersion) {
           const needsReview: PwaApprovalRequest = {
             ...request,
             status: "needs_review",
@@ -2785,6 +2829,7 @@ export async function resolvePwaApprovalRequest(
         ...request,
         status: "applying",
         operationId,
+        ...(isProfile && expectedVersion !== undefined ? { targetBaseVersion: expectedVersion } : {}),
         payloadHash: inputHash,
         claimedByDevice: deviceId,
         claimedAt: now,
@@ -2809,7 +2854,7 @@ export async function resolvePwaApprovalRequest(
       }
 
       // Step B: Persist local durable operation receipt before mutating Vault
-      options.store.operations.upsert({
+      if (!alreadyApplied) options.store.operations.upsert({
         operationId,
         personaId: request.personaId,
         operationType: request.action,
@@ -2819,13 +2864,12 @@ export async function resolvePwaApprovalRequest(
         updatedAt: now
       });
     } else if (IN_FLIGHT_APPROVAL_STATUSES.has(request.status)) {
-      if (request.claimedByDevice && request.claimedByDevice !== deviceId) {
+      if (request.claimedByDevice !== deviceId) {
         throw new PwaConfigError(
           `审批 "${request.id}" 正由设备 "${request.claimedByDevice}" 执行中（${request.status}），不可重复批准。`,
           409
         );
       }
-      recovering = true;
       if (!options.store.operations.get(operationId)) {
         options.store.operations.upsert({
           operationId,
@@ -2833,12 +2877,7 @@ export async function resolvePwaApprovalRequest(
           operationType: request.action,
           targetId: request.targetId,
           inputHash,
-          phase:
-            request.status === "sync_pending"
-              ? "sync_pending"
-              : request.status === "local_applied"
-                ? "local_applied"
-                : "applying",
+          phase: "applying",
           updatedAt: now
         });
       }
@@ -2850,26 +2889,33 @@ export async function resolvePwaApprovalRequest(
     }
 
     // Step C: Idempotent local Vault mutation (skipped on recovery if already applied!)
-    const alreadyApplied =
-      recovering &&
-      (working.status === "local_applied" ||
-        working.status === "sync_pending" ||
-        wasApprovalAppliedLocally(options.store, working, operationId));
-
-    if (!alreadyApplied) {
-      let resultRef: string;
+    if (!alreadyApplied && !working.localAppliedAt &&
+        working.status !== "sync_pending" && working.status !== "local_applied") {
       try {
-        resultRef = applyPwaApprovalAction(options.store, working, now, operationId);
+        options.store.operations.withWriteLock(() => {
+          if (wasApprovalAppliedLocally(options.store, working, operationId)) return;
+          if (isProfile && expectedVersion !== undefined &&
+              options.store.getPersona(request.personaId)?.version !== expectedVersion) {
+            throw new PwaConfigError("人设版本已变化，请重新核对", 409);
+          }
+          const ref = applyPwaApprovalAction(options.store, working, now, operationId);
+          const resultRef = isProfile ? approvalProfileDigest(options.store.getPersona(request.personaId)) : ref;
+          options.store.operations.updatePhase(operationId, "local_applied", {
+            resultRef, errorMessage: null, updatedAt: now
+          });
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        options.store.operations.updatePhase(operationId, "needs_review", {
+        const persisted = wasApprovalAppliedLocally(options.store, working, operationId);
+        options.store.operations.updatePhase(operationId, persisted ? "local_applied" : "needs_review", {
           errorMessage: message,
           updatedAt: now
         });
         const reviewReq: PwaApprovalRequest = {
           ...working,
-          status: "needs_review",
-          resolutionNote: `本地执行前校验未通过：${message}`
+          status: persisted ? "local_applied" : "needs_review",
+          ...(persisted ? { localAppliedAt: now } : {}),
+          resolutionNote: message
         };
         await writePwaApproval(
           options.storage,
@@ -2879,11 +2925,6 @@ export async function resolvePwaApprovalRequest(
         throw err;
       }
 
-      options.store.operations.updatePhase(operationId, "local_applied", {
-        resultRef,
-        errorMessage: null,
-        updatedAt: now
-      });
       const localAppliedReq: PwaApprovalRequest = {
         ...working,
         status: "local_applied",
@@ -2904,8 +2945,13 @@ export async function resolvePwaApprovalRequest(
     }
 
     // Step D: Cloud sync (if this fails, record sync_pending so retry skips Step C!)
+    const storedRef = options.store.operations.get(operationId)?.resultRef;
+    const expected = (storedRef && /^[a-f0-9]{64}$/.test(storedRef) ? storedRef : undefined) ??
+      (isProfile && options.store.getPersona(request.personaId)?.lastOperationId === operationId
+        ? approvalProfileDigest(options.store.getPersona(request.personaId)) : undefined);
+    let report: unknown;
     try {
-      await options.sync();
+      report = await options.sync();
     } catch (syncErr) {
       const syncMsg = syncErr instanceof Error ? syncErr.message : String(syncErr);
       options.store.operations.updatePhase(operationId, "sync_pending", {
@@ -2928,6 +2974,12 @@ export async function resolvePwaApprovalRequest(
         503
       );
     }
+    if (!await verifyApprovalSync(options, working, operationId, report, expected).catch(() => false)) {
+      const review: PwaApprovalRequest = { ...working, status: "needs_review",
+        localAppliedAt: working.localAppliedAt || now, resolutionNote: "云端冲突或无法验证实际变更，请核对后重新同步" };
+      await writePwaApproval(options.storage, review, { ifMatch: currentEtag });
+      throw new PwaConfigError(review.resolutionNote!, 409);
+    }
 
     // Step E: Final conditional write -> "approved"
     const resolved: PwaApprovalRequest = {
@@ -2949,7 +3001,7 @@ export async function resolvePwaApprovalRequest(
       if (err instanceof ObjectStoragePreconditionError) {
         // Re-read once to verify ownership before finalizing
         const latest = await readPwaApprovalWithEtag(options.storage, options.requestId);
-        if (latest.request.claimedByDevice === deviceId && IN_FLIGHT_APPROVAL_STATUSES.has(latest.request.status)) {
+        if (latest.request.operationId === operationId && latest.request.payloadHash === inputHash && latest.request.claimedByDevice === deviceId && IN_FLIGHT_APPROVAL_STATUSES.has(latest.request.status)) {
           await writePwaApproval(options.storage, resolved, { ifMatch: latest.etag });
         } else {
           throw new PwaConfigError("审批对象在最终写入前被外部修改，请刷新队列核对状态。", 409);

@@ -464,7 +464,11 @@ test("approval resolution locks per normalized request id and enforces persona t
     await writePwaApproval(storage, approvalA);
     await writePwaApproval(storage, approvalB);
     await writePwaApproval(storage, approvalC);
-
+    async function syncFixture() {
+      for (const file of store.listLocalEventFiles()) await storage.putObject(file.relKey, fs.readFileSync(file.fullPath));
+      await storage.putObject(`personas/${persona.id}/profile.json`, JSON.stringify(store.getPersona(persona.id)));
+      return { conflicts: [] };
+    }
     // Different request IDs must not serialize behind each other (module-level per-ID lock).
     let releaseA!: () => void;
     const gateA = new Promise<void>((resolve) => {
@@ -486,6 +490,7 @@ test("approval resolution locks per normalized request id and enforces persona t
         syncA += 1;
         markEnteredA();
         await gateA;
+        return syncFixture();
       }
     });
     await enteredA;
@@ -497,6 +502,7 @@ test("approval resolution locks per normalized request id and enforces persona t
       store,
       sync: async () => {
         syncB += 1;
+        return syncFixture();
       }
     });
     const raceResult = await Promise.race([
@@ -529,6 +535,7 @@ test("approval resolution locks per normalized request id and enforces persona t
         syncC += 1;
         markEnteredC();
         await gateC;
+        return syncFixture();
       }
     });
     await enteredC;
@@ -614,7 +621,7 @@ test("approval resolution locks per normalized request id and enforces persona t
       decision: "approved",
       deviceId: "desktop-test",
       store,
-      sync: async () => undefined
+      sync: syncFixture
     });
     assert.equal(store.getPersona(persona.id)?.avatarAssetId, undefined);
     assert.equal(store.getPersona(persona.id)?.displayName, "Luna Clear");
@@ -1197,4 +1204,72 @@ test("Phase 1D Console projections UI & PWA lazy-boot checks contain zero emojis
   assert.ok(pwaApp.includes("if (hubFirstBoot)"));
   assert.ok(pwaApp.includes("if (state.memoryShowArchived && !state.vaultArchivedLoaded)"));
   assert.ok(pwaApp.includes("if (state.galleryShowArchived && !state.vaultArchivedLoaded)"));
+
+  // Verify Social Hub renders PWA-only custom friend note instead of private DM lastPreview
+  const hubStart = pwaApp.indexOf("const HUB_FRIEND_NOTES_STORAGE_KEY");
+  const hubEnd = pwaApp.indexOf("\nfunction renderDmGroupSyncBar(", hubStart);
+  assert.ok(hubStart >= 0 && hubEnd > hubStart);
+  const store = new Map<string, string>();
+  const hubNodes: Record<string, { innerHTML: string; textContent: string; value?: string }> = {
+    socialFriendStrip: { innerHTML: "", textContent: "" },
+    socialHubList: { innerHTML: "", textContent: "" },
+    hubMetaText: { innerHTML: "", textContent: "" }
+  };
+  const hubCtx = vm.createContext({
+    state: {
+      activePersonaId: "luna",
+      hubFilter: "all",
+      hubQuery: "",
+      socialHub: {
+        friends: [{
+          id: "luna",
+          name: "Luna",
+          displayName: "白洲月",
+          description: "简介",
+          lastPreview: "PRIVATE_DM_PREVIEW_MUST_NOT_SHOW",
+          lastUpdatedAt: 1700000000000,
+          socialLinksCount: 1
+        }],
+        groups: []
+      }
+    },
+    storageGet: (k: string) => store.get(k) ?? null,
+    storageSet: (k: string, v: string) => store.set(k, v),
+    document: {
+      getElementById: (id: string) => hubNodes[id] ?? null,
+      querySelectorAll: () => []
+    },
+    personaDisplayName: () => "白洲月",
+    personaAvatarInnerHtml: () => "",
+    renderGroupAvatarHtml: () => "",
+    formatHubTime: () => "刚刚",
+    truncate: (s: string) => s,
+    escapeHtml: String,
+    svgIcon: (name: string) => `<svg data-ico="${name}"></svg>`,
+    openModal() {},
+    closeModal() {},
+    requestAnimationFrame() {}
+  });
+  vm.runInContext(pwaApp.slice(hubStart, hubEnd) + "\nrenderSocialHub();", hubCtx);
+  assert.equal(hubNodes.socialHubList.innerHTML.includes("PRIVATE_DM_PREVIEW_MUST_NOT_SHOW"), false);
+  assert.match(hubNodes.socialHubList.innerHTML, /data-edit-hub-note="luna"/);
+  assert.match(hubNodes.socialHubList.innerHTML, /点击右侧添加自定义备注/);
+  vm.runInContext('setHubFriendNote("luna", "枕星月阁专属猫猫"); renderSocialHub();', hubCtx);
+  assert.match(hubNodes.socialHubList.innerHTML, /枕星月阁专属猫猫/);
+  assert.doesNotMatch(hubNodes.socialHubList.innerHTML, /\p{Extended_Pictographic}/u);
+});
+
+test("Console long prompt and owner-only applying recovery controls", () => {
+  const src = fs.readFileSync("sidecars/console/app.js", "utf8");
+  const state = { approvalDeviceId: "desk", personas: [] };
+  const ctx = vm.createContext({ state, esc: String, PWA_ACTION_META: {}, uiIcon: () => "",
+    pwaApprovalThumbnailAssetId: () => "", formatLocalDateTime: String });
+  const render = vm.runInContext(src.slice(src.indexOf("function formatApprovalDiffValue("),
+    src.indexOf("function renderPwaApprovals(")) + "\npwaApprovalCardHtml", ctx);
+  const req = { id: "req-test", status: "applying", action: "persona.update", claimedByDevice: "desk",
+    payload: { systemPrompt: "x".repeat(512) + "END_OF_PROMPT" } };
+  assert.match(render(req), /END_OF_PROMPT/);
+  assert.match(render(req), /检查并恢复执行/);
+  state.approvalDeviceId = "other";
+  assert.doesNotMatch(render(req), /检查并恢复执行/);
 });

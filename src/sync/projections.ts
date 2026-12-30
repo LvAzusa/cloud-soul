@@ -8,7 +8,7 @@
  * Sensitive fields (`systemPrompt`, `anchorSummary`, memory/message bodies) are NEVER written.
  */
 
-import type { AssetRecord, PersonaCard, PersonaRelationship } from "../types.js";
+import type { AssetRecord, PersonaCard } from "../types.js";
 import type { VaultStore } from "../storage/vault-store.js";
 import type { ObjectStorageAdapter } from "./object-storage.js";
 
@@ -26,7 +26,6 @@ export interface DesktopPersonaDirectoryEntry {
   avatarAssetId?: string;
   avatarSha256?: string;
   tags: string[];
-  relationship?: PersonaRelationship;
   autoMemory?: {
     enabled: boolean;
     sensitivity?: "low" | "balanced" | "high";
@@ -46,6 +45,8 @@ export interface DesktopPersonaDirectoryIndex {
 
 export interface DesktopPersonaOverviewProjection {
   schemaVersion: 1;
+  sessionIndexAt?: string;
+  dailyGeneratedAt?: string;
   personaId: string;
   generatedAt: string;
   profileVersion: number;
@@ -57,9 +58,7 @@ export interface DesktopPersonaOverviewProjection {
   socialLinksCount: number;
   socialRevision?: number;
   latestSessionId?: string;
-  latestSessionTitle?: string;
   latestSessionAt?: number;
-  latestSessionPreview?: string;
   activeMemoryCount: number;
   activeAssetCount: number;
   dailyStatusDate?: string;
@@ -146,7 +145,6 @@ function personaToDirectoryEntry(
     ...(card.avatarAssetId ? { avatarAssetId: card.avatarAssetId } : {}),
     ...(avatarSha256 ? { avatarSha256: avatarSha256.toLowerCase() } : {}),
     tags: Array.isArray(card.tags) ? card.tags.slice(0, 20) : [],
-    ...(card.relationship ? { relationship: card.relationship } : {}),
     ...(autoMemory ? { autoMemory } : {}),
     ...(legacyAutoMemoryEnabled !== undefined ? { legacyAutoMemoryEnabled } : {}),
     ...(relationshipPolicy ? { relationshipPolicy } : {}),
@@ -178,11 +176,13 @@ export async function syncDesktopPersonaDirectory(
   storage: ObjectStorageAdapter,
   store: VaultStore
 ): Promise<DesktopPersonaDirectoryIndex> {
+  const before = await storage.headObject(PWA_PERSONA_DIRECTORY_KEY);
   const index = buildDesktopPersonaDirectory(store);
   await storage.putObject(
     PWA_PERSONA_DIRECTORY_KEY,
     JSON.stringify(index, null, 2) + "\n",
-    "application/json"
+    "application/json",
+    before.etag ? { ifMatch: before.etag } : { ifNoneMatch: "*" }
   );
   return index;
 }
@@ -191,7 +191,7 @@ export async function invalidateDesktopPersonaOverview(
   storage: ObjectStorageAdapter,
   personaId: string
 ): Promise<void> {
-  await storage.deleteObject(pwaPersonaOverviewKey(personaId)).catch(() => undefined);
+  await storage.deleteObject(pwaPersonaOverviewKey(personaId));
 }
 
 async function readOptionalJson(
@@ -215,6 +215,10 @@ export async function rebuildDesktopPersonaOverview(
   store: VaultStore,
   personaId: string
 ): Promise<DesktopPersonaOverviewProjection | null> {
+  const key = pwaPersonaOverviewKey(personaId);
+  const before = await storage.headObject(key);
+  const guard = before.etag ?? (await storage.putObject(key, JSON.stringify({ rebuilding: crypto.randomUUID() }),
+    "application/json", { ifNoneMatch: "*" })).etag;
   const persona = store.getPersona(personaId);
   if (!persona || persona.deleted) {
     await invalidateDesktopPersonaOverview(storage, personaId);
@@ -288,15 +292,13 @@ export async function rebuildDesktopPersonaOverview(
     ...(latestSession && typeof latestSession.id === "string"
       ? {
           latestSessionId: latestSession.id,
-          ...(typeof latestSession.title === "string" ? { latestSessionTitle: latestSession.title } : {}),
           ...(typeof latestSession.updatedAt === "number" ? { latestSessionAt: latestSession.updatedAt } : {}),
-          ...(typeof latestSession.lastPreview === "string"
-            ? { latestSessionPreview: latestSession.lastPreview }
-            : {})
         }
       : {}),
     activeMemoryCount: memories.length,
     activeAssetCount: assets.length,
+    sessionIndexAt: typeof remoteSessions?.updatedAt === "string" ? remoteSessions.updatedAt : undefined,
+    dailyGeneratedAt: typeof remoteDaily?.generatedAt === "string" ? remoteDaily.generatedAt : undefined,
     ...(dailyDate && Object.keys(dailySlots).length > 0
       ? { dailyStatusDate: dailyDate, dailyStatusSlots: dailySlots }
       : {})
@@ -305,7 +307,7 @@ export async function rebuildDesktopPersonaOverview(
   await storage.putObject(
     pwaPersonaOverviewKey(personaId),
     JSON.stringify(overview, null, 2) + "\n",
-    "application/json"
+    "application/json", { ifMatch: guard }
   );
   return overview;
 }
@@ -333,6 +335,8 @@ export async function inspectDesktopProjections(
         dirGeneratedAt = typeof parsed.generatedAt === "string" ? parsed.generatedAt : null;
         const remoteMap = new Map(parsed.personas.map((e) => [e.id, e]));
         dirFresh =
+          !store.getSyncState().pendingDirectorySync &&
+          parsed.personas.every(entry => !("relationship" in entry || "systemPrompt" in entry || "anchorSummary" in entry)) &&
           parsed.personas.length === activePersonas.length &&
           activePersonas.every((p) => {
             const hit = remoteMap.get(p.id);
@@ -391,7 +395,9 @@ export async function inspectDesktopProjections(
           expectedProfileVersion: p.version,
           exists: true,
           corrupt: false,
-          fresh: Boolean(expected && profileVersion === expected.version),
+          fresh: Boolean(expected && profileVersion === expected.version &&
+            !("latestSessionPreview" in parsed || "latestSessionTitle" in parsed) &&
+            !store.getSyncState().pendingProjectionPersonas?.includes(p.id)),
           profileVersion,
           generatedAt: typeof parsed.generatedAt === "string" ? parsed.generatedAt : null,
           sourceRevision: typeof parsed.sourceRevision === "string" ? parsed.sourceRevision : null,

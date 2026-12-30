@@ -71,7 +71,7 @@ export class CloudSyncEngine {
       conflicts: [],
       syncedAt: new Date().toISOString()
     };
-
+    const dirtyPersonaIds = new Set(state.pendingProjectionPersonas ?? []);
     try {
       if (!state.vaultManifestSynced) {
         await this.ensureVaultManifest(cfg.vaultId);
@@ -116,7 +116,6 @@ export class CloudSyncEngine {
           ? cfg.allowAutoMemoryCard : runtime.config.features?.allowAutoMemoryCard !== false;
         if (allowed !== cfg.allowAutoMemoryCard) this.store.updateConfig({ allowAutoMemoryCard: allowed });
       }
-      const dirtyPersonaIds = new Set<string>();
       const personasChanged = await this.syncPersonas(remoteProfiles, state, report, dirtyPersonaIds);
       await this.syncEvents(cfg.deviceId, remoteEvents, state, report, dirtyPersonaIds);
       await this.syncHandoffs(remoteHandoffs, state);
@@ -128,8 +127,11 @@ export class CloudSyncEngine {
       // Phase 1D: maintain lightweight R2 projections when PWA is enabled or projections
       // already exist in R2 (zero extra R2 calls on idle sync or desktop-only vaults).
       const pwaConfigured = Boolean(cfg.pwaConfigKey?.trim() || cfg.pwaUrl?.trim());
-      const hasProjectionChanges = personasChanged || dirtyPersonaIds.size > 0;
+      const hasProjectionChanges = personasChanged || dirtyPersonaIds.size > 0 || state.pendingDirectorySync;
       if (hasProjectionChanges || (pwaConfigured && !state.personaDirectorySynced)) {
+        state.pendingDirectorySync = true;
+        state.pendingProjectionPersonas = [...dirtyPersonaIds];
+        this.store.saveSyncState(state);
         try {
           let shouldMaintain = pwaConfigured || state.personaDirectorySynced === true;
           if (!shouldMaintain) {
@@ -143,6 +145,8 @@ export class CloudSyncEngine {
               await invalidateDesktopPersonaOverview(this.storage, pid);
             }
           }
+          state.pendingProjectionPersonas = [];
+          state.pendingDirectorySync = false;
         } catch {
           // Projection maintenance is strictly best-effort and never blocks truth-source sync.
         }
@@ -153,6 +157,10 @@ export class CloudSyncEngine {
       this.store.saveSyncState(state);
       return report;
     } catch (err) {
+      if (dirtyPersonaIds.size) {
+        state.pendingProjectionPersonas = [...dirtyPersonaIds];
+        state.pendingDirectorySync = true;
+      }
       state.lastError = err instanceof Error ? err.message : String(err);
       this.store.saveSyncState(state);
       throw err;
@@ -614,12 +622,16 @@ export class CloudSyncEngine {
       if (!this.store.hasLocalSocialGraph(personaId) && !remoteObj) continue;
       const bases = state.socialGraphBases ??= {};
       const conflicts = state.socialConflicts ??= [];
+      const verified = state.verifiedSocialGraphs ??= {};
+      const snapshot = this.store.getSocialGraph(personaId, true);
       if (
         remoteObj &&
         graphEtags[personaId] &&
         graphEtags[personaId] === remoteObj.etag &&
         Object.hasOwn(bases, personaId) &&
-        isDeepStrictEqual(this.store.getSocialGraph(personaId, true).links, bases[personaId])
+        verified[personaId]?.etag === remoteObj.etag &&
+        verified[personaId].revision === snapshot.revision &&
+        isDeepStrictEqual(snapshot.links, bases[personaId])
       ) {
         continue;
       }
@@ -692,6 +704,7 @@ export class CloudSyncEngine {
           this.store.writeRemoteSocialGraphRaw(merged);
           dirtyPersonaIds?.add(personaId);
         }
+        verified[personaId] = { etag: graphEtags[personaId], revision: merged.revision };
         if (push) dirtyPersonaIds?.add(personaId);
         break;
       }
