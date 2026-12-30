@@ -1745,7 +1745,7 @@ test("PWA auth hardening: fail-closed session secret, no Bearer password bypass,
 
   const healthUnauth = await callWorker(env, "/api/health");
   assert.equal(healthUnauth.res.status, 200);
-  assert.equal(healthUnauth.body.version, "0.4.0");
+  assert.equal(healthUnauth.body.version, "0.4.1");
   assert.equal(healthUnauth.body.endpointCount, 2);
   for (const key of [
     "ok",
