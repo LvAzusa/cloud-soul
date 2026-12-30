@@ -37,6 +37,7 @@ import {
   saveSyncState
 } from "./config.js";
 import { LocalSearchIndex } from "./index-db.js";
+import { OperationReceiptStore } from "./operation-db.js";
 import {
   assertValidPersonaId,
   blobLocalPath,
@@ -181,14 +182,17 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 
 export class VaultStore {
   readonly paths: VaultPaths;
+  readonly operations: OperationReceiptStore;
   private readonly index: LocalSearchIndex;
   private memoriesMap = new Map<string, MemoryItem>();
   private assetsMap = new Map<string, AssetRecord>();
+  private operationEventIds = new Map<string, string>();
   private eventsFingerprint = "";
 
   constructor(dataDir?: string) {
     this.paths = getVaultPaths(dataDir);
     this.index = new LocalSearchIndex(this.paths.indexDbPath);
+    this.operations = new OperationReceiptStore(this.paths.operationDbPath);
     this.migrateLegacyLocalLayout();
     this.rebuildProjection();
   }
@@ -335,6 +339,7 @@ export class VaultStore {
 
   close(): void {
     this.index.close();
+    this.operations.close();
   }
 
   // ---- Config & Pairing ----
@@ -606,6 +611,7 @@ export class VaultStore {
     autoMemory?: PersonaAutoMemoryConfig;
     relationship?: PersonaRelationship;
     relationshipPolicy?: { enabled: boolean };
+    operationId?: string;
   }, { allowAutoMemoryGrant = true } = {}): PersonaCard {
     const cfg = this.getConfig();
     let id = input.id ? slugifyId(input.id, "persona") : slugifyId(input.name, "persona");
@@ -674,6 +680,7 @@ export class VaultStore {
       version: (existing?.version ?? 0) + 1,
       updatedAt: now,
       updatedByDevice: cfg.deviceId,
+      ...(input.operationId ? { lastOperationId: input.operationId } : {}),
       deleted: false
     };
 
@@ -685,7 +692,7 @@ export class VaultStore {
     return card;
   }
 
-  deletePersona(personaId: string): PersonaCard {
+  deletePersona(personaId: string, operationId?: string): PersonaCard {
     const existing = this.getPersona(personaId);
     if (!existing) {
       throw new Error(`Persona "${personaId}" does not exist.`);
@@ -697,7 +704,8 @@ export class VaultStore {
       deleted: true,
       version: existing.version + 1,
       updatedAt: new Date().toISOString(),
-      updatedByDevice: cfg.deviceId
+      updatedByDevice: cfg.deviceId,
+      ...(operationId ? { lastOperationId: operationId } : {})
     };
     writeJsonAtomic(this.personaProfilePath(personaId), next);
     if (cfg.activePersonaId === personaId) {
@@ -736,7 +744,7 @@ export class VaultStore {
     return readJsonIfExists<PersonaCard>(snapPath);
   }
 
-  setPersonaAvatar(personaId: string, avatarAssetId?: string | null): PersonaCard {
+  setPersonaAvatar(personaId: string, avatarAssetId?: string | null, operationId?: string): PersonaCard {
     const existing = this.getPersona(personaId);
     if (!existing) {
       throw new Error(`Persona "${personaId}" does not exist.`);
@@ -750,7 +758,8 @@ export class VaultStore {
       anchorSummary: existing.anchorSummary,
       avatarAssetId,
       tags: existing.tags,
-      relationship: existing.relationship
+      relationship: existing.relationship,
+      ...(operationId ? { operationId } : {})
     });
   }
 
@@ -853,7 +862,12 @@ export class VaultStore {
 
   // ---- Event Log & Projection ----
 
-  private appendEvent<T>(personaId: string, op: VaultEvent["op"], payload: T): VaultEvent<T> {
+  private appendEvent<T>(
+    personaId: string,
+    op: VaultEvent["op"],
+    payload: T,
+    operationId?: string
+  ): VaultEvent<T> {
     const cfg = this.getConfig();
     const now = new Date().toISOString();
     const event: VaultEvent<T> = {
@@ -862,6 +876,7 @@ export class VaultStore {
       deviceId: cfg.deviceId,
       personaId,
       op,
+      ...(operationId ? { operationId } : {}),
       payload
     };
 
@@ -958,6 +973,7 @@ export class VaultStore {
       events.sort((a, b) => a.id.localeCompare(b.id));
       this.memoriesMap = new Map();
       this.assetsMap = new Map();
+      this.operationEventIds = new Map();
       for (const ev of events) {
         this.applyEvent(ev, false);
       }
@@ -968,7 +984,15 @@ export class VaultStore {
     }
   }
 
+  getOperationEventId(operationId: string): string | null {
+    this.ensureFreshProjection();
+    return this.operationEventIds.get(operationId) ?? null;
+  }
+
   private applyEvent(ev: VaultEvent, updateIndex = true): void {
+    if (ev.operationId) {
+      this.operationEventIds.set(ev.operationId, ev.id);
+    }
     switch (ev.op) {
       case "memory.upsert": {
         const item = ev.payload as MemoryItem;
@@ -1186,11 +1210,11 @@ export class VaultStore {
     return counts;
   }
 
-  archiveMemory(id: string, archived = true): MemoryItem {
+  archiveMemory(id: string, archived = true, operationId?: string): MemoryItem {
     this.ensureFreshProjection();
     const existing = this.memoriesMap.get(id);
     if (!existing) throw new Error(`Memory "${id}" not found.`);
-    this.appendEvent(existing.personaId, "memory.archive", { id, archived });
+    this.appendEvent(existing.personaId, "memory.archive", { id, archived }, operationId);
     return this.memoriesMap.get(id)!;
   }
 
@@ -1530,11 +1554,11 @@ export class VaultStore {
     writeJsonAtomic(personaSocialGraphPath(this.paths, graph.personaId), normalized);
   }
 
-  archiveAsset(id: string, archived = true): AssetRecord {
+  archiveAsset(id: string, archived = true, operationId?: string): AssetRecord {
     this.ensureFreshProjection();
     const existing = this.assetsMap.get(id);
     if (!existing) throw new Error(`Asset "${id}" not found.`);
-    this.appendEvent(existing.personaId, "asset.archive", { id, archived });
+    this.appendEvent(existing.personaId, "asset.archive", { id, archived }, operationId);
     return this.assetsMap.get(id)!;
   }
 

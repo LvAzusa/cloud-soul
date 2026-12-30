@@ -7,7 +7,17 @@
 import test from "node:test";
 import { buildPushPayload } from "../../src/types.ts";
 import { backgroundEndpoints, reserveBackgroundCall } from "../src/background-policy.ts";
-import { resolveAutoMemoryPermission, casWriteObject, saveSocialGraph, readSocialGraph } from "../src/vault.ts";
+import {
+  resolveAutoMemoryPermission,
+  casWriteObject,
+  saveSocialGraph,
+  readSocialGraph,
+  appendSessionMessages,
+  mutateSession,
+  createApproval,
+  cancelApproval,
+  listApprovals
+} from "../src/vault.ts";
 import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
 import { generateProactivePushMessage } from "../src/chat.ts";
 import assert from "node:assert/strict";
@@ -4304,4 +4314,225 @@ test("T08 manual AI returns proposals only, respects locks, failed calls and sta
   const stale = await preview(model);
   await updateGroup(...args, { clearMessages: true });
   assert.deepEqual(await apply(stale.proposals), result);
+});
+
+test("Phase 1C approvals: payloadHash dedupe vs 409 conflict, index-filtered reads, and CAS cancel against applying", async () => {
+  const bucket = new FakeBucket();
+  const env = makeWorkerEnv(bucket);
+  const config = makeConfig({ auth: { enabled: false } });
+  config.auth = { enabled: false, authVersion: 1 };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, { ...makeVault().persona, id: "luna", name: "Luna", version: 4 });
+  seedPersona(bucket, { ...makeVault().persona, id: "miao", name: "Miao", version: 2 });
+
+  // Create approval for luna (different key order must produce identical payloadHash & dedupe!)
+  const req1 = await callWorker(env, "/api/approvals", jsonInit("POST", {
+    personaId: "luna",
+    action: "persona.update",
+    targetId: "luna",
+    payload: { displayName: "A", anchorSummary: "B" }
+  }));
+  assert.equal(req1.res.status, 201, req1.text);
+  assert.equal(req1.body.approval.targetBaseVersion, 4);
+  assert.ok(req1.body.approval.payloadHash);
+
+  const reqDup = await callWorker(env, "/api/approvals", jsonInit("POST", {
+    personaId: "luna",
+    action: "persona.update",
+    targetId: "luna",
+    payload: { anchorSummary: "B", displayName: "A" }
+  }));
+  assert.equal(reqDup.res.status, 200);
+  assert.equal(reqDup.body.deduped, true);
+  assert.equal(reqDup.body.approval.id, req1.body.approval.id);
+
+  // Different payload for same pending target -> 409 APPROVAL_TARGET_CONFLICT
+  const reqConflict = await callWorker(env, "/api/approvals", jsonInit("POST", {
+    personaId: "luna",
+    action: "persona.update",
+    targetId: "luna",
+    payload: { displayName: "DIFFERENT" }
+  }));
+  assert.equal(reqConflict.res.status, 409);
+  assert.equal(reqConflict.body.code, "APPROVAL_TARGET_CONFLICT");
+
+  // Create an approval for miao, verify index exists and has no payload text, and luna query skips miao GET!
+  const reqMiao = await createApproval(bucket, "cloud-soul", {
+    personaId: "miao",
+    action: "persona.update",
+    targetId: "miao",
+    targetTitle: "Miao",
+    payload: { systemPrompt: "MIAO-SECRET-PROMPT" },
+    deviceId: "mobile-pwa"
+  });
+  const indexText = bucket.text("cloud-soul/pwa/approvals/index.json");
+  assert.ok(indexText && indexText.includes(reqMiao.approval.id));
+  assert.equal(indexText.includes("MIAO-SECRET-PROMPT"), false);
+
+  const readKeys = [];
+  const origGet = bucket.get.bind(bucket);
+  bucket.get = async (k) => {
+    readKeys.push(k);
+    return origGet(k);
+  };
+  const lunaOnly = await listApprovals(bucket, "cloud-soul", { personaId: "luna" });
+  bucket.get = origGet;
+  assert.equal(lunaOnly.length, 1);
+  assert.equal(readKeys.some((k) => k.includes(reqMiao.approval.id)), false, "per-persona index read must not GET other persona approvals");
+
+  // Desktop claims req1 -> status: "applying" -> PWA cannot cancel (409 APPROVAL_IN_PROGRESS)
+  const req1Key = `cloud-soul/pwa/approvals/${req1.body.approval.id}.json`;
+  const claimed = { ...req1.body.approval, status: "applying", claimedByDevice: "desktop-1" };
+  bucket.seed(req1Key, JSON.stringify(claimed));
+  await assert.rejects(
+    () => cancelApproval(bucket, "cloud-soul", req1.body.approval.id, "mobile-pwa"),
+    (err) => err.status === 409 && err.code === "APPROVAL_IN_PROGRESS"
+  );
+});
+
+test("T14 T15 Phase 1C versioned session mutations: proactive merge, no resurrection, origin anti-forgery, and test push isolation", async () => {
+  const bucket = new FakeBucket();
+  const env = makeWorkerEnv(bucket);
+  const config = makeConfig({
+    auth: { enabled: false },
+    backgroundPolicy: {
+      enabled: true,
+      maxDailyCalls: 20,
+      allowJournalContext: false,
+      allowGroupContext: false,
+      allowedEndpointIds: { proactive: ["primary"] }
+    }
+  });
+  config.auth = { enabled: false, authVersion: 1 };
+  const keys = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", keys.publicKey));
+  const privJwk = await crypto.subtle.exportKey("jwk", keys.privateKey);
+  config.webPush = {
+    enabled: true,
+    privacyMode: "private",
+    subject: "mailto:test@cloudsoul.app",
+    vapidPublicKey: bytesToBase64Url(pubRaw),
+    vapidPrivateKeyJwk: { kty: "EC", crv: "P-256", x: privJwk.x, y: privJwk.y, d: privJwk.d },
+    cooldownMinutes: 60,
+    timezoneOffsetMinutes: 480,
+    activePersonaId: "luna"
+  };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt(config, MASTER_KEY)));
+  seedPersona(bucket, makeVault().persona);
+
+  // T14: Initial client upload + concurrent server proactive append + stale client upload -> BOTH kept, no forgery!
+  const s1 = await saveSession(bucket, "cloud-soul", "luna", "sess-1", {
+    title: "晚安对话",
+    messages: [
+      { id: "u1", role: "user", content: "晚安猫猫", ts: 1000 },
+      { id: "a1", role: "assistant", content: "晚安主人", ts: 2000, origin: "proactive" } // forged origin must be stripped!
+    ]
+  });
+  assert.equal(s1.session.schemaVersion, 2);
+  assert.equal(s1.session.revision, 1);
+  assert.equal(s1.session.messages.find((m) => m.id === "a1").origin, undefined, "client must not forge proactive origin");
+
+  const proAppended = await appendSessionMessages(bucket, "cloud-soul", "luna", "sess-1", [
+    { id: "pro-1", role: "assistant", content: "早安！记得吃早餐", ts: 3000 }
+  ], { origin: "proactive" });
+  assert.equal(proAppended.session.revision, 2);
+  const proMsg = proAppended.session.messages.find((m) => m.id === "pro-1");
+  assert.equal(proMsg.origin, "proactive");
+  assert.equal(proMsg.ts, 3000);
+
+  // Idempotent retry of same proactive message id does not duplicate
+  const proRetry = await appendSessionMessages(bucket, "cloud-soul", "luna", "sess-1", [
+    { id: "pro-1", role: "assistant", content: "早安！记得吃早餐", ts: 3000 }
+  ], { origin: "proactive" });
+  assert.equal(proRetry.session.messages.filter((m) => m.id === "pro-1").length, 1);
+
+  // Stale client still at baseRevision=1 uploads a new user message u2 without knowing about pro-1 -> BOTH pro-1 and u2 kept!
+  const stalePut = await callWorker(env, "/api/sessions/sess-1", jsonInit("PUT", {
+    personaId: "luna",
+    session: {
+      title: "晚安对话",
+      baseRevision: 1,
+      historyEpoch: 0,
+      messages: [
+        { id: "u1", role: "user", content: "晚安猫猫", ts: 1000 },
+        { id: "a1", role: "assistant", content: "晚安主人", ts: 2000 },
+        { id: "u2", role: "user", content: "我刚醒来啦", ts: 4000 }
+      ]
+    }
+  }));
+  assert.equal(stalePut.res.status, 200, stalePut.text);
+  const mergedIds = stalePut.body.session.messages.map((m) => m.id);
+  assert.deepEqual(mergedIds, ["u1", "a1", "pro-1", "u2"]);
+  assert.equal(stalePut.body.session.messages.find((m) => m.id === "pro-1").origin, "proactive");
+
+  // T15: Versioned delete & truncate record tombstones; stale offline upload cannot resurrect deleted messages!
+  const curRev = stalePut.body.session.revision;
+  const delRes = await callWorker(env, "/api/sessions/sess-1", jsonInit("PUT", {
+    personaId: "luna",
+    mutation: { type: "delete", messageId: "a1", baseRevision: curRev }
+  }));
+  assert.equal(delRes.res.status, 200, delRes.text);
+  assert.equal(delRes.body.session.messages.some((m) => m.id === "a1"), false);
+  assert.ok(delRes.body.session.deletedMessageIds.includes("a1"));
+  assert.equal(delRes.body.session.historyEpoch, 1);
+
+  // Stale edit with old baseRevision -> 409 SESSION_CONFLICT
+  const staleEdit = await callWorker(env, "/api/sessions/sess-1", jsonInit("PUT", {
+    personaId: "luna",
+    mutation: { type: "edit", messageId: "u1", content: "stale", baseRevision: curRev }
+  }));
+  assert.equal(staleEdit.res.status, 409);
+  assert.equal(staleEdit.body.code, "SESSION_CONFLICT");
+
+  // Offline client uploads old snapshot containing deleted a1 -> a1 stays deleted!
+  const offlineRes = await saveSession(bucket, "cloud-soul", "luna", "sess-1", {
+    baseRevision: 1,
+    historyEpoch: 0,
+    messages: [
+      { id: "u1", role: "user", content: "晚安猫猫", ts: 1000 },
+      { id: "a1", role: "assistant", content: "晚安主人", ts: 2000 },
+      { id: "u3", role: "user", content: "离线补发", ts: 5000 }
+    ]
+  });
+  assert.equal(offlineRes.session.messages.some((m) => m.id === "a1"), false, "deleted message must never resurrect");
+  assert.ok(offlineRes.session.messages.some((m) => m.id === "pro-1"));
+  assert.ok(offlineRes.session.messages.some((m) => m.id === "u3"));
+
+  // Truncate from u2 removes u2 and u3 and tombstones them
+  const truncRes = await mutateSession(bucket, "cloud-soul", "luna", "sess-1", {
+    type: "truncate",
+    fromMessageId: "u2",
+    baseRevision: offlineRes.session.revision
+  });
+  assert.deepEqual(truncRes.session.messages.map((m) => m.id), ["u1", "pro-1"]);
+  assert.ok(truncRes.session.deletedMessageIds.includes("u2"));
+  assert.ok(truncRes.session.deletedMessageIds.includes("u3"));
+
+  // Test push isolation: POST /api/push/test (mode=ai) must NOT pollute formal chat sessions by default!
+  const uaKey = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const uaPub = bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", uaKey.publicKey)));
+  const authSec = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+  await upsertPushSubscription(bucket, "cloud-soul", {
+    endpoint: "https://push.example.test/sub-p1c",
+    keys: { p256dh: uaPub, auth: authSec },
+    personaId: "luna"
+  });
+  const countBeforeTestPush = truncRes.session.messages.length;
+  await withMockFetch((url) => {
+    if (String(url).startsWith("https://push.example.test/")) {
+      return new Response("", { status: 201 });
+    }
+    return Response.json({ choices: [{ message: { content: "测试主动问候正文" } }] });
+  }, async () => {
+    const testPush = await callWorker(env, "/api/push/test", jsonInit("POST", {
+      mode: "ai",
+      personaId: "luna"
+    }));
+    assert.equal(testPush.res.status, 200, testPush.text);
+    assert.equal(testPush.body.ok, true);
+    assert.equal(testPush.body.appendedToSession, false);
+    assert.equal(testPush.body.sessionId, null);
+  });
+  const sessionAfterTestPush = await loadSession(bucket, "cloud-soul", "luna", "sess-1");
+  assert.equal(sessionAfterTestPush.messages.length, countBeforeTestPush, "test push must not pollute formal session");
 });

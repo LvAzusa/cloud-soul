@@ -88,6 +88,7 @@ import {
   MAX_ASSET_BYTES,
   MAX_THUMB_BYTES,
   VaultError,
+  appendSessionMessages,
   applySessionRollingSummary,
   cancelApproval,
   clampTimezoneOffsetMinutes,
@@ -104,6 +105,7 @@ import {
   loadPersonaCard,
   loadPersonaVault,
   loadSession,
+  mutateSession,
   parseTagsInput,
   readDailyStatus,
   readGalleryConfig,
@@ -118,7 +120,7 @@ import {
   saveMemory,
   saveOutfit,
   saveSession,
-  saveSocialGraph, type SocialMutation,
+  saveSocialGraph, type SessionMutation, type SocialMutation,
   sniffRasterImageMime,
   updateAsset,
   updateHandoffStatus,
@@ -569,7 +571,7 @@ async function handleRequest(
             return json({ ok: false, error: `Persona "${targetId}" not found in R2` }, 404);
           }
 
-          const [handoff, outfit, dailyStatus, galleryConfig, socialGraph, recentGroupDigests, allApprovals, resolved] =
+          const [handoff, outfit, dailyStatus, galleryConfig, socialGraph, recentGroupDigests, approvals, resolved] =
             await Promise.all([
               readHandoff(bucket, prefix, targetId),
               readOutfit(bucket, prefix, targetId),
@@ -577,10 +579,9 @@ async function handleRequest(
               readGalleryConfig(bucket, prefix, targetId),
               readSocialGraph(bucket, prefix, targetId),
               loadRecentGroupDigestsForPersona(bucket, prefix, targetId),
-              listApprovals(bucket, prefix),
+              listApprovals(bucket, prefix, { personaId: targetId }),
               loadRuntimeConfig(env)
             ]);
-          const approvals = allApprovals.filter((item) => item.personaId === targetId);
           const config = resolved.config;
 
           return json({
@@ -1165,13 +1166,21 @@ async function handleRequest(
             );
             if ("response" in persona) return persona.response;
             try {
-              const result = await saveSession(
-                bucket,
-                prefix,
-                persona.id,
-                sessionId,
-                sessionPayload
-              );
+              const result = isRecord(body.mutation)
+                ? await mutateSession(
+                    bucket,
+                    prefix,
+                    persona.id,
+                    sessionId,
+                    body.mutation as unknown as SessionMutation
+                  )
+                : await saveSession(
+                    bucket,
+                    prefix,
+                    persona.id,
+                    sessionId,
+                    sessionPayload
+                  );
               return json({
                 ok: true,
                 session: result.session,
@@ -1731,14 +1740,17 @@ async function handleRequest(
           }
         }
 
-        // GET /api/approvals?personaId=<id> — newest first
+        // GET /api/approvals?personaId=<id> — newest first (index-accelerated)
         if (pathname === "/api/approvals" && request.method === "GET") {
           const personaId = url.searchParams.get("personaId")?.trim() || "";
-          let approvals = await listApprovals(bucket, prefix);
-          if (personaId) {
-            if (!isValidId(personaId)) return json({ ok: false, error: "无效的 personaId" }, 400);
-            approvals = approvals.filter((item) => item.personaId === personaId);
+          if (personaId && !isValidId(personaId)) {
+            return json({ ok: false, error: "无效的 personaId" }, 400);
           }
+          const approvals = await listApprovals(
+            bucket,
+            prefix,
+            personaId ? { personaId } : undefined
+          );
           return json({
             ok: true,
             approvals,
@@ -1841,6 +1853,16 @@ async function handleRequest(
               targetMeta: approvalInput.targetMeta,
               reason,
               payload: approvalInput.payload,
+              clientRequestId:
+                typeof body.clientRequestId === "string" ? body.clientRequestId : undefined,
+              clientInstallationId:
+                typeof body.clientInstallationId === "string"
+                  ? body.clientInstallationId
+                  : request.headers.get("x-cloudsoul-client-id") || undefined,
+              targetBaseVersion:
+                action === "persona.update" || action === "persona.delete"
+                  ? vault.persona.version
+                  : undefined,
               deviceId
             });
             return json({ ok: true, approval, deduped }, deduped ? 200 : 201);
@@ -1970,14 +1992,17 @@ async function handleRequest(
               bodyText = generated.text;
               previewText = generated.preview;
               source = generated.source;
-              const appended = await appendProactiveMessageToSession(
-                bucket,
-                prefix,
-                targetPersona.id,
-                bodyText,
-                generated.model
-              );
-              sessionId = appended.sessionId;
+              // Test push must NOT pollute formal chat history unless caller explicitly opts in.
+              if (body.appendToSession === true) {
+                const appended = await appendProactiveMessageToSession(
+                  bucket,
+                  prefix,
+                  targetPersona.id,
+                  bodyText,
+                  generated.model
+                );
+                sessionId = appended.sessionId;
+              }
             }
 
             const targetUrl = sessionId
@@ -2006,6 +2031,7 @@ async function handleRequest(
               source,
               personaId: targetPersona.id,
               sessionId: sessionId || null,
+              appendedToSession: Boolean(sessionId),
               ...(webPush.privacyMode === "preview" ? { preview: previewText } : {}),
               ...summary,
               ...(summary.total === 0
@@ -2051,37 +2077,34 @@ async function appendProactiveMessageToSession(
   prefix: string | undefined,
   personaId: string,
   content: string,
-  model?: string
-): Promise<{ sessionId: string; title: string }> {
-  const nowIso = new Date().toISOString();
+  model?: string,
+  options?: { nowMs?: number; messageId?: string }
+): Promise<{ sessionId: string; title: string; messageId: string }> {
+  const nowMs = options?.nowMs ?? Date.now();
   const sessionIndex = await listSessions(bucket, prefix, personaId);
   const latestMeta = sessionIndex.sessions.find((s) => !s.archived) || sessionIndex.sessions[0];
-  let existing = latestMeta ? await loadSession(bucket, prefix, personaId, latestMeta.id) : null;
-  const sessionId = existing?.id || `sess-push-${Date.now().toString(36)}`;
-  const msgId = `msg-push-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const existingMessages = Array.isArray(existing?.messages) ? existing.messages : [];
-  const nextMessages = [
-    ...existingMessages,
-    {
-      id: msgId,
-      role: "assistant" as const,
-      content,
-      createdAt: nowIso,
-      ...(model ? { model } : {})
-    }
-  ];
-  const saved = await saveSession(bucket, prefix, personaId, sessionId, {
-    id: sessionId,
-    title: existing?.title || "日常陪伴",
-    createdAt: existing?.createdAt || nowIso,
-    updatedAt: nowIso,
-    handoffContext: existing?.handoffContext || "",
-    rollingSummary: existing?.rollingSummary || "",
-    summarizedCount: existing?.summarizedCount || 0,
-    summarizedUpToMessageId: existing?.summarizedUpToMessageId || null,
-    messages: nextMessages
-  });
-  return { sessionId: saved.session.id, title: saved.session.title };
+  const sessionId = latestMeta?.id || `sess-push-${nowMs.toString(36)}`;
+  const msgId =
+    options?.messageId ||
+    `msg-push-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const saved = await appendSessionMessages(
+    bucket,
+    prefix,
+    personaId,
+    sessionId,
+    [
+      {
+        id: msgId,
+        role: "assistant",
+        content,
+        ts: nowMs,
+        origin: "proactive",
+        ...(model ? { model } : {})
+      }
+    ],
+    { origin: "proactive", defaultTitle: "日常陪伴" }
+  );
+  return { sessionId: saved.session.id, title: saved.session.title, messageId: msgId };
 }
 
 export interface ProactiveCronRunResult {

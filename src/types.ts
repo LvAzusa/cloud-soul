@@ -93,6 +93,7 @@ export interface PersonaCard {
   version: number;
   updatedAt: string;
   updatedByDevice: string;
+  lastOperationId?: string;
   deleted?: boolean;
 }
 
@@ -163,7 +164,38 @@ export interface VaultEvent<TPayload = unknown> {
   deviceId: string;
   personaId: string;
   op: VaultEventOp;
+  operationId?: string;
   payload: TPayload;
+}
+
+export type OperationPhase =
+  | "applying"
+  | "local_applied"
+  | "sync_pending"
+  | "approved"
+  | "needs_review"
+  | "failed";
+
+export interface OperationReceipt {
+  operationId: string;
+  personaId: string;
+  operationType: string;
+  targetId: string;
+  inputHash: string;
+  phase: OperationPhase;
+  resultRef?: string;
+  errorMessage?: string;
+  updatedAt: string;
+}
+
+/** Deterministic JSON serialization for cross-runtime payload hashing. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return "{" + entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",") + "}";
 }
 
 export type HandoffStatus = "active" | "completed";

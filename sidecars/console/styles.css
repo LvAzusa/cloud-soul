@@ -4508,3 +4508,28 @@ input[type="range"].glass-range::-moz-range-thumb {
 .policy-controls input[type="checkbox"] { width: 18px; height: 18px; margin: 0; }
 .policy-controls input[type="number"] { width: 88px; }
 .policy-controls select { min-height: 34px; max-width: 100%; }
+
+.pwa-approval-diff {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  font-size: 12.5px;
+}
+.pwa-approval-diff summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.pwa-approval-diff-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pwa-approval-diff-row {
+  padding-top: 6px;
+  border-top: 1px dashed color-mix(in srgb, currentColor 12%, transparent);
+  overflow-wrap: anywhere;
+}
+.pwa-approval-diff-before { color: var(--muted); }
+.pwa-approval-diff-after { color: var(--text); }

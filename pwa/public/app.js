@@ -703,6 +703,9 @@ function normalizeStoredSession(raw) {
         role: m.role,
         content: typeof m.content === "string" ? m.content : "",
         ts: Number(m.ts) || Date.now(),
+        ...(m.origin === "proactive" || m.origin === "user" || m.origin === "assistant"
+          ? { origin: m.origin }
+          : {}),
         ...(cleanedImages.length ? { images: cleanedImages } : {}),
         ...(cleanedStickers.length ? { stickers: cleanedStickers } : {}),
         ...(m.reasoning ? { reasoning: String(m.reasoning) } : {}),
@@ -736,6 +739,11 @@ function normalizeStoredSession(raw) {
   return {
     id: String(raw.id),
     name: String(raw.title || raw.name || "新对话"),
+    revision: Number.isSafeInteger(Number(raw.revision)) && Number(raw.revision) >= 0 ? Number(raw.revision) : 0,
+    historyEpoch: Number.isSafeInteger(Number(raw.historyEpoch)) && Number(raw.historyEpoch) >= 0 ? Number(raw.historyEpoch) : 0,
+    deletedMessageIds: Array.isArray(raw.deletedMessageIds)
+      ? raw.deletedMessageIds.filter((id) => typeof id === "string")
+      : [],
     createdAt: Number(raw.createdAt) || Date.now(),
     updatedAt: Number(raw.updatedAt) || Date.now(),
     archived: raw.archived === true,
@@ -767,6 +775,9 @@ function serializeSessionForStorage(session) {
   return {
     id: session.id,
     name: session.name,
+    revision: Number(session.revision) || 0,
+    historyEpoch: Number(session.historyEpoch) || 0,
+    deletedMessageIds: Array.isArray(session.deletedMessageIds) ? session.deletedMessageIds : [],
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     archived: Boolean(session.archived),
@@ -795,6 +806,12 @@ function serializeSessionForCloud(session) {
   return {
     id: session.id,
     title: session.name || "新对话",
+    revision: Number(session.revision) || 0,
+    baseRevision: Number(session.revision) || 0,
+    historyEpoch: Number(session.historyEpoch) || 0,
+    ...(Array.isArray(session.deletedMessageIds) && session.deletedMessageIds.length
+      ? { deletedMessageIds: session.deletedMessageIds }
+      : {}),
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     archived: Boolean(session.archived),
@@ -814,6 +831,7 @@ function serializeSessionForCloud(session) {
       role: m.role,
       content: m.content || "",
       ts: m.ts || Date.now(),
+      ...(m.origin ? { origin: m.origin } : {}),
       ...(Array.isArray(m.images) && m.images.length
         ? { images: m.images.map(serializeImageForPersistence).filter(Boolean) }
         : {}),
@@ -1026,8 +1044,26 @@ function queueSessionCloudSave(session) {
         const data = await res.json().catch(() => ({}));
         const target = state.sessions.find((s) => s.id === live.id);
         if (target && data.session) {
+          const isStreamingThis = state.streaming && state.streaming.sessionId === target.id;
+          target.revision = Number(data.session.revision) || target.revision || 0;
+          target.historyEpoch = Number(data.session.historyEpoch) || target.historyEpoch || 0;
+          target.deletedMessageIds = Array.isArray(data.session.deletedMessageIds)
+            ? data.session.deletedMessageIds
+            : target.deletedMessageIds || [];
           target.syncedAt = Math.max(target.updatedAt || 0, Number(data.session.updatedAt) || Date.now());
           target.cloudLoaded = true;
+          let messagesChanged = false;
+          if (!isStreamingThis && Array.isArray(data.session.messages)) {
+            const absorbed = applyCloudSessionToLocal(data.session, target);
+            if (absorbed) {
+              const prevIds = target.messages.map((m) => m.id).join(",");
+              const nextIds = absorbed.messages.map((m) => m.id).join(",");
+              if (prevIds !== nextIds) {
+                target.messages = absorbed.messages;
+                messagesChanged = true;
+              }
+            }
+          }
           target.messageCount = target.messages.length;
           target.lastPreview = computeLastPreview(target.messages);
           if (data.session.rollingSummary) {
@@ -1042,6 +1078,9 @@ function queueSessionCloudSave(session) {
             target.summarizedUpToMessageId = "";
           }
           saveSessions();
+          if (messagesChanged && state.activeSessionId === target.id && state.chatMode !== "group") {
+            renderChatFeed();
+          }
         }
         state.sessionsSyncState = "synced";
         state.sessionsSyncError = "";
@@ -3371,28 +3410,74 @@ async function sendChatMessage(text) {
   await startNewAssistantTurn(session);
 }
 
+async function mutateCloudSession(session, mutation) {
+  const personaId = state.activePersonaId;
+  if (!personaId || !session?.id || !state.health?.r2Bound || !session.syncedAt) return { ok: true, skipped: true };
+  try {
+    const res = await api(`/api/sessions/${encodeURIComponent(session.id)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ personaId, mutation })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409) {
+      await fetchCloudSessionDetail(personaId, session.id);
+      showToast(data.error || "会话已有新消息，已自动同步最新记录");
+      return { ok: false, conflict: true };
+    }
+    if (!res.ok) {
+      showToast(data.error || `同步会话变更失败 (${res.status})`);
+      return { ok: false };
+    }
+    if (data.session) {
+      const idx = state.sessions.findIndex((s) => s.id === session.id);
+      const absorbed = applyCloudSessionToLocal(data.session, session);
+      if (absorbed && idx >= 0) {
+        state.sessions[idx] = absorbed;
+        saveSessions();
+      }
+    }
+    return { ok: true, session: data.session };
+  } catch (err) {
+    if (err instanceof AuthRequiredError) return { ok: false };
+    showToast(`会话变更同步失败：${err?.message || err}`);
+    return { ok: false };
+  }
+}
+
 async function regenerateMessage(messageId) {
   if (state.streaming) return;
   const session = currentSession();
   if (!session) return;
   const index = session.messages.findIndex((m) => m.id === messageId);
   if (index < 0 || session.messages[index].role !== "assistant") return;
-  session.messages.splice(index);
-  if (
-    session.summarizedUpToMessageId &&
-    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
-  ) {
-    session.rollingSummary = "";
-    session.rollingSummaryUpdatedAt = "";
-    session.summarizedCount = 0;
-    session.summarizedUpToMessageId = "";
+  const synced = await mutateCloudSession(session, {
+    type: "truncate",
+    fromMessageId: messageId,
+    baseRevision: Number(session.revision) || 0,
+    historyEpoch: Number(session.historyEpoch) || 0
+  });
+  if (!synced.ok) return;
+  const live = currentSession() || session;
+  if (synced.skipped) {
+    const cutIdx = live.messages.findIndex((m) => m.id === messageId);
+    if (cutIdx >= 0) live.messages.splice(cutIdx);
+    if (
+      live.summarizedUpToMessageId &&
+      !live.messages.some((m) => m.id === live.summarizedUpToMessageId)
+    ) {
+      live.rollingSummary = "";
+      live.rollingSummaryUpdatedAt = "";
+      live.summarizedCount = 0;
+      live.summarizedUpToMessageId = "";
+    }
+    saveSessions();
   }
-  saveSessions();
   renderChatFeed();
-  await startNewAssistantTurn(session);
+  await startNewAssistantTurn(live);
 }
 
-function editAndResend(messageId) {
+async function editAndResend(messageId) {
   if (state.streaming) {
     showToast("模型正在生成，请先停止");
     return;
@@ -3403,15 +3488,26 @@ function editAndResend(messageId) {
   if (index < 0) return;
   const msg = session.messages[index];
   if (msg.role !== "user") return;
-  session.messages.splice(index);
-  if (
-    session.summarizedUpToMessageId &&
-    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
-  ) {
-    session.rollingSummary = "";
-    session.rollingSummaryUpdatedAt = "";
-    session.summarizedCount = 0;
-    session.summarizedUpToMessageId = "";
+  const synced = await mutateCloudSession(session, {
+    type: "truncate",
+    fromMessageId: messageId,
+    baseRevision: Number(session.revision) || 0,
+    historyEpoch: Number(session.historyEpoch) || 0
+  });
+  if (!synced.ok) return;
+  const live = currentSession() || session;
+  if (synced.skipped) {
+    const cutIdx = live.messages.findIndex((m) => m.id === messageId);
+    if (cutIdx >= 0) live.messages.splice(cutIdx);
+    if (
+      live.summarizedUpToMessageId &&
+      !live.messages.some((m) => m.id === live.summarizedUpToMessageId)
+    ) {
+      live.rollingSummary = "";
+      live.rollingSummaryUpdatedAt = "";
+      live.summarizedCount = 0;
+      live.summarizedUpToMessageId = "";
+    }
   }
   state.pendingAttachments = (msg.images || [])
     .filter((img) => Boolean(img.dataUrl))
@@ -3423,11 +3519,13 @@ function editAndResend(messageId) {
       ...(img.sha256 ? { sha256: img.sha256 } : {}),
       ...(img.summary ? { summary: img.summary } : {})
     }));
-  session.updatedAt = Date.now();
-  session.messageCount = session.messages.length;
-  session.lastPreview = computeLastPreview(session.messages);
-  saveSessions();
-  queueSessionCloudSave(session);
+  if (synced.skipped) {
+    live.updatedAt = Date.now();
+    live.messageCount = live.messages.length;
+    live.lastPreview = computeLastPreview(live.messages);
+    saveSessions();
+    queueSessionCloudSave(live);
+  }
   renderAttachmentBar();
   renderChatFeed();
   const input = document.getElementById("chatInput");
@@ -9402,21 +9500,30 @@ async function deleteSingleMessage(msgId) {
   if (!session) return;
   const idx = session.messages.findIndex((m) => m.id === msgId);
   if (idx < 0) return;
-  session.messages.splice(idx, 1);
-  if (
-    session.summarizedUpToMessageId &&
-    !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
-  ) {
-    session.rollingSummary = "";
-    session.rollingSummaryUpdatedAt = "";
-    session.summarizedCount = 0;
-    session.summarizedUpToMessageId = "";
+  const synced = await mutateCloudSession(session, {
+    type: "delete",
+    messageId: msgId,
+    baseRevision: Number(session.revision) || 0,
+    historyEpoch: Number(session.historyEpoch) || 0
+  });
+  if (!synced.ok) return;
+  if (synced.skipped) {
+    session.messages.splice(idx, 1);
+    if (
+      session.summarizedUpToMessageId &&
+      !session.messages.some((m) => m.id === session.summarizedUpToMessageId)
+    ) {
+      session.rollingSummary = "";
+      session.rollingSummaryUpdatedAt = "";
+      session.summarizedCount = 0;
+      session.summarizedUpToMessageId = "";
+    }
+    session.updatedAt = Date.now();
+    session.messageCount = session.messages.length;
+    session.lastPreview = computeLastPreview(session.messages);
+    saveSessions();
+    queueSessionCloudSave(session);
   }
-  session.updatedAt = Date.now();
-  session.messageCount = session.messages.length;
-  session.lastPreview = computeLastPreview(session.messages);
-  saveSessions();
-  queueSessionCloudSave(session);
   renderSessionMenu();
   renderChatFeed();
   showToast("已删除该条消息");

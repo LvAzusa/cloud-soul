@@ -333,12 +333,32 @@ function getRedactedStatus() {
   };
 }
 
+let cachedS3Storage: { fingerprint: string; adapter: S3ObjectStorage } | null = null;
+
+function getSharedS3Storage(s3: S3Config): S3ObjectStorage {
+  const fingerprint = JSON.stringify([
+    s3.endpoint,
+    s3.region,
+    s3.bucket,
+    s3.prefix,
+    s3.accessKeyId,
+    s3.secretAccessKey,
+    Boolean(s3.forcePathStyle)
+  ]);
+  if (cachedS3Storage && cachedS3Storage.fingerprint === fingerprint) {
+    return cachedS3Storage.adapter;
+  }
+  const adapter = new S3ObjectStorage(s3);
+  cachedS3Storage = { fingerprint, adapter };
+  return adapter;
+}
+
 function requirePwaStorage(): { cfg: ReturnType<typeof store.getConfig>; storage: S3ObjectStorage } {
   const cfg = store.getConfig();
   if (!cfg.s3) {
     throw new PwaConfigError("Configure S3/R2 storage before using PWA cloud settings.", 400);
   }
-  return { cfg, storage: new S3ObjectStorage(cfg.s3) };
+  return { cfg, storage: getSharedS3Storage(cfg.s3) };
 }
 
 function requirePwaConfigKey(cfg: ReturnType<typeof store.getConfig>): string {
@@ -1553,22 +1573,28 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         ok: true,
         storageReady: false,
         approvals: [],
-        pendingCount: 0
+        pendingCount: 0,
+        inFlightCount: 0,
+        needsReviewCount: 0
       });
     }
-    const approvals = await listPwaApprovals(new S3ObjectStorage(cfg.s3));
+    const approvals = await listPwaApprovals(getSharedS3Storage(cfg.s3));
     return sendJson(res, 200, {
       ok: true,
       storageReady: true,
       approvals,
-      pendingCount: approvals.filter((item) => item.status === "pending").length
+      pendingCount: approvals.filter((item) => item.status === "pending").length,
+      inFlightCount: approvals.filter((item) =>
+        item.status === "applying" || item.status === "local_applied" || item.status === "sync_pending"
+      ).length,
+      needsReviewCount: approvals.filter((item) => item.status === "needs_review").length
     });
   }
 
   const pwaApprovalResolveMatch = pathname.match(/^\/api\/pwa\/approvals\/([^/]+)\/resolve$/);
   if (method === "POST" && pwaApprovalResolveMatch) {
     const requestId = decodePathSegment(pwaApprovalResolveMatch[1], "approval request id");
-    const body = await readJsonBody<{ decision?: string; note?: string }>(req);
+    const body = await readJsonBody<{ decision?: string; note?: string; allowStaleReview?: boolean }>(req);
     if (body.decision !== "approved" && body.decision !== "rejected") {
       return sendError(res, 400, "decision must be approved or rejected.");
     }
@@ -1580,7 +1606,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       note: typeof body.note === "string" ? body.note : undefined,
       deviceId: cfg.deviceId,
       store,
-      sync: () => runSyncAfterMutation()
+      sync: () => runSyncAfterMutation(),
+      allowStaleReview: body.allowStaleReview === true
     });
     return sendJson(res, 200, { ok: true, approval });
   }

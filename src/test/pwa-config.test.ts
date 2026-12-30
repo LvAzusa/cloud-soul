@@ -26,9 +26,13 @@ import {
   generateVapidKeyPair,
   hashPwaPassword,
   importExistingApiProfilesFromConfig,
+  PWA_APPROVAL_INDEX_KEY,
+  clearPwaApprovalCache,
+  computeApprovalPayloadHash,
   listPwaApprovals,
   listQwenCustomVoices,
   pwaApprovalObjectKey,
+  readPwaApproval,
   readWranglerR2Summary,
   redactPwaRuntimeConfig,
   resolvePwaApprovalRequest,
@@ -1788,4 +1792,302 @@ test("T19 encrypted policy round trip, redaction and UTC zero survive partial up
   const ui = fs.readFileSync("sidecars/console/app.js", "utf8");
   assert.ok(ui.includes('Number($("pwaWebPushTimezone").value || "480")'));
   assert.ok(ui.includes("Number(draft.webPush.timezoneOffsetMinutes ?? 480)"));
+});
+
+test("T10 T11 T12 T13 multi-stage approval CAS claim, crash/sync recovery, staleness review, and ETag-cached index", async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-p1c-a-"));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-p1c-b-"));
+  const storeA = new VaultStore(dirA);
+  const storeB = new VaultStore(dirB);
+  const storage = new InMemoryObjectStorage();
+
+  let getCount = 0;
+  let headCount = 0;
+  const origGet = storage.getObject.bind(storage);
+  const origHead = storage.headObject.bind(storage);
+  storage.getObject = async (key) => {
+    getCount += 1;
+    return origGet(key);
+  };
+  storage.headObject = async (key) => {
+    headCount += 1;
+    return origHead(key);
+  };
+
+  try {
+    const pA = storeA.savePersona({
+      id: "luna",
+      name: "Luna",
+      displayName: "白洲月",
+      systemPrompt: "original-secret-system-prompt",
+      anchorSummary: "旧锚点"
+    });
+    storeB.savePersona({
+      id: "luna",
+      name: "Luna",
+      displayName: "白洲月",
+      systemPrompt: "original-secret-system-prompt",
+      anchorSummary: "旧锚点"
+    });
+
+    // T10: Two desktop instances race to approve the same pending request -> ONLY ONE claims & mutates!
+    const reqT10: PwaApprovalRequest = {
+      id: "req-01ARZ3NDEKTSV4RRFFQ69G5FB1",
+      personaId: "luna",
+      action: "persona.update",
+      targetId: "luna",
+      targetTitle: "白洲月",
+      targetBaseVersion: pA.version,
+      payload: { displayName: "白洲月·新版", systemPrompt: "super-secret-prompt-value" },
+      payloadHash: computeApprovalPayloadHash({
+        action: "persona.update",
+        personaId: "luna",
+        targetId: "luna",
+        payload: { displayName: "白洲月·新版", systemPrompt: "super-secret-prompt-value" }
+      }),
+      status: "pending",
+      requestedByDevice: "mobile-pwa",
+      requestedAt: "2026-12-30T10:00:00.000Z"
+    };
+    await writePwaApproval(storage, reqT10);
+
+    // Verify index.json contains NO sensitive prompt or payload body
+    const idxRaw = (await origGet(PWA_APPROVAL_INDEX_KEY))?.body.toString("utf8") || "";
+    assert.ok(idxRaw.includes(reqT10.id));
+    assert.equal(idxRaw.includes("super-secret-prompt-value"), false);
+
+    // Two concurrent desktops race: only one succeeds, the other gets 409 with zero local mutation
+    const [resA, resB] = await Promise.allSettled([
+      resolvePwaApprovalRequest({
+        storage,
+        requestId: reqT10.id,
+        decision: "approved",
+        deviceId: "desktop-A",
+        store: storeA,
+        sync: async () => undefined
+      }),
+      resolvePwaApprovalRequest({
+        storage,
+        requestId: reqT10.id,
+        decision: "approved",
+        deviceId: "desktop-B",
+        store: storeB,
+        sync: async () => undefined
+      })
+    ]);
+    assert.equal([resA, resB].filter((r) => r.status === "fulfilled").length, 1);
+    const failedRace = [resA, resB].find((r): r is PromiseRejectedResult => r.status === "rejected");
+    assert.ok(failedRace && failedRace.reason instanceof PwaConfigError && failedRace.reason.statusCode === 409);
+    const mutatedCount =
+      Number(storeA.getPersona("luna")?.displayName === "白洲月·新版") +
+      Number(storeB.getPersona("luna")?.displayName === "白洲月·新版");
+    assert.equal(mutatedCount, 1);
+
+    // T11: Approve vs Cancel race — remote changes to cancelled before conditional claim -> ZERO local side effect!
+    const memA = storeA.upsertMemory({
+      personaId: "luna",
+      layer: "journal",
+      title: "待撤回测试",
+      content: "不可被误归档"
+    });
+    const reqT11: PwaApprovalRequest = {
+      id: "req-01ARZ3NDEKTSV4RRFFQ69G5FB2",
+      personaId: "luna",
+      action: "memory.archive",
+      targetId: memA.id,
+      targetTitle: memA.title,
+      status: "pending",
+      requestedByDevice: "mobile-pwa",
+      requestedAt: "2026-12-30T10:01:00.000Z"
+    };
+    await writePwaApproval(storage, reqT11);
+    const origPut = storage.putObject.bind(storage);
+    let injectedCancel = false;
+    storage.putObject = async (key, body, ct, cond) => {
+      if (key.includes(reqT11.id) && !injectedCancel) {
+        injectedCancel = true;
+        await origPut(
+          key,
+          JSON.stringify({ ...reqT11, status: "cancelled", resolvedAt: "2026-12-30T10:01:01.000Z" }),
+          "application/json"
+        );
+      }
+      return origPut(key, body, ct, cond);
+    };
+    await assert.rejects(
+      () =>
+        resolvePwaApprovalRequest({
+          storage,
+          requestId: reqT11.id,
+          decision: "approved",
+          deviceId: "desktop-A",
+          store: storeA,
+          sync: async () => undefined
+        }),
+      (err: unknown) => err instanceof PwaConfigError && err.statusCode === 409
+    );
+    storage.putObject = origPut;
+    assert.equal(storeA.getMemory(memA.id)?.archived, false, "cancelled race must never archive locally");
+
+    // T12: Sync fails after local mutation -> enters sync_pending; index rebuild preserves operation_receipts;
+    // retry completes sync WITHOUT duplicating local persona version bump!
+    const beforeT12Ver = storeA.getPersona("luna")!.version;
+    const reqT12: PwaApprovalRequest = {
+      id: "req-01ARZ3NDEKTSV4RRFFQ69G5FB3",
+      personaId: "luna",
+      action: "persona.update",
+      targetId: "luna",
+      targetTitle: "白洲月",
+      targetBaseVersion: beforeT12Ver,
+      payload: { anchorSummary: "T12同步恢复锚点" },
+      status: "pending",
+      requestedByDevice: "mobile-pwa",
+      requestedAt: "2026-12-30T10:02:00.000Z"
+    };
+    await writePwaApproval(storage, reqT12);
+
+    await assert.rejects(
+      () =>
+        resolvePwaApprovalRequest({
+          storage,
+          requestId: reqT12.id,
+          decision: "approved",
+          deviceId: "desktop-A",
+          store: storeA,
+          sync: async () => {
+            throw new Error("Simulated R2 network timeout");
+          }
+        }),
+      (err: unknown) => err instanceof PwaConfigError && err.statusCode === 503 && err.message.includes("本地变更已生效")
+    );
+    assert.equal(storeA.getPersona("luna")!.version, beforeT12Ver + 1);
+    assert.equal(storeA.getPersona("luna")!.anchorSummary, "T12同步恢复锚点");
+    assert.equal((await readPwaApproval(storage, reqT12.id)).status, "sync_pending");
+
+    // Rebuild index.sqlite -> durable operations.sqlite MUST survive untouched!
+    storeA.rebuildProjection();
+    assert.equal(storeA.operations.get(`approval:${reqT12.id}`)?.phase, "sync_pending");
+
+    // Another desktop cannot steal a sync_pending approval owned by desktop-A
+    await assert.rejects(
+      () =>
+        resolvePwaApprovalRequest({
+          storage,
+          requestId: reqT12.id,
+          decision: "approved",
+          deviceId: "desktop-B",
+          store: storeB,
+          sync: async () => undefined
+        }),
+      (err: unknown) => err instanceof PwaConfigError && err.statusCode === 409
+    );
+
+    // Retry on desktop-A finishes sync & marks approved WITHOUT bumping persona version again!
+    const recovered = await resolvePwaApprovalRequest({
+      storage,
+      requestId: reqT12.id,
+      decision: "approved",
+      deviceId: "desktop-A",
+      store: storeA,
+      sync: async () => undefined
+    });
+    assert.equal(recovered.status, "approved");
+    assert.equal(storeA.getPersona("luna")!.version, beforeT12Ver + 1, "recovery must not execute local mutation twice");
+    assert.equal(storeA.operations.get(`approval:${reqT12.id}`)?.phase, "approved");
+
+    // T13: Stale targetBaseVersion -> transitions to needs_review until explicitly allowed
+    const reqT13: PwaApprovalRequest = {
+      id: "req-01ARZ3NDEKTSV4RRFFQ69G5FB4",
+      personaId: "luna",
+      action: "persona.update",
+      targetId: "luna",
+      targetTitle: "白洲月",
+      targetBaseVersion: 1,
+      payload: { description: "过期基线修改" },
+      status: "pending",
+      requestedByDevice: "mobile-pwa",
+      requestedAt: "2026-12-30T10:03:00.000Z"
+    };
+    await writePwaApproval(storage, reqT13);
+    await assert.rejects(
+      () =>
+        resolvePwaApprovalRequest({
+          storage,
+          requestId: reqT13.id,
+          decision: "approved",
+          deviceId: "desktop-A",
+          store: storeA,
+          sync: async () => undefined
+        }),
+      (err: unknown) => err instanceof PwaConfigError && err.statusCode === 409
+    );
+    assert.equal((await readPwaApproval(storage, reqT13.id)).status, "needs_review");
+    const approvedAfterReview = await resolvePwaApprovalRequest({
+      storage,
+      requestId: reqT13.id,
+      decision: "approved",
+      deviceId: "desktop-A",
+      store: storeA,
+      sync: async () => undefined,
+      allowStaleReview: true
+    });
+    assert.equal(approvedAfterReview.status, "approved");
+
+    // Update reqT11 in index just like real PWA cancelApproval does, then verify warm polling!
+    await writePwaApproval(storage, await readPwaApproval(storage, reqT11.id));
+    clearPwaApprovalCache(storage);
+    const firstList = await listPwaApprovals(storage);
+    assert.ok(firstList.length >= 4);
+    getCount = 0;
+    headCount = 0;
+    const secondList = await listPwaApprovals(storage);
+    assert.equal(secondList.length, firstList.length);
+    assert.equal(headCount, 1, "unchanged poll uses 1 HEAD");
+    assert.equal(getCount, 0, "unchanged poll performs 0 detail GETs");
+
+    // External device adds 1 new approval -> index ETag changes -> listPwaApprovals GETs ONLY index.json + 1 new detail (never re-reading the 4 cached approvals!)
+    const reqNew: PwaApprovalRequest = {
+      id: "req-01ARZ3NDEKTSV4RRFFQ69G5FB5",
+      personaId: "luna",
+      action: "persona.update",
+      targetId: "luna",
+      targetTitle: "白洲月",
+      payload: { tags: ["测试"] },
+      status: "pending",
+      requestedByDevice: "mobile-pwa",
+      requestedAt: "2026-12-30T10:04:00.000Z"
+    };
+    const newPut = await origPut(
+      pwaApprovalObjectKey(reqNew.id),
+      JSON.stringify(reqNew, null, 2) + "\n",
+      "application/json"
+    );
+    const prevIdx = JSON.parse((await origGet(PWA_APPROVAL_INDEX_KEY))!.body.toString("utf8"));
+    prevIdx.revision += 1;
+    prevIdx.updatedAt = "2026-12-30T10:04:01.000Z";
+    prevIdx.entries.unshift({
+      id: reqNew.id,
+      personaId: reqNew.personaId,
+      action: reqNew.action,
+      targetId: reqNew.targetId,
+      targetTitle: reqNew.targetTitle,
+      status: reqNew.status,
+      requestedAt: reqNew.requestedAt,
+      updatedAt: reqNew.requestedAt,
+      objectEtag: newPut.etag
+    });
+    prevIdx.pendingCount = prevIdx.entries.filter((e: { status: string }) => e.status === "pending").length;
+    await origPut(PWA_APPROVAL_INDEX_KEY, JSON.stringify(prevIdx, null, 2) + "\n", "application/json");
+    getCount = 0;
+    headCount = 0;
+    const thirdList = await listPwaApprovals(storage);
+    assert.equal(thirdList.length, firstList.length + 1);
+    assert.equal(headCount, 1);
+    assert.equal(getCount, 2, "external new approval GETs only index.json + 1 new detail (0 unchanged historical GETs)");
+  } finally {
+    storeA.close();
+    storeB.close();
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
 });

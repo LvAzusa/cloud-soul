@@ -861,7 +861,7 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v35";'));
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v36";'));
   assert.equal(sw.includes("cloud-soul-shell-v32"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");
@@ -1092,4 +1092,71 @@ test("Phase 1B UI smoke renders group policies, lock SVG, proposals and conflict
   for (const result of [html, nodes.sgLinksList.innerHTML, nodes.sgPreview.innerHTML]) {
     assert.doesNotMatch(result, /\p{Extended_Pictographic}/u);
   }
+});
+
+test("T13 Phase 1C Console approval card renders full persona field diff and sync_pending recovery without emoji", () => {
+  const desktop = fs.readFileSync("sidecars/console/app.js", "utf8");
+  const start = desktop.indexOf("function formatApprovalDiffValue(");
+  const end = desktop.indexOf("\nfunction renderPwaApprovals(", start);
+  assert.ok(start >= 0 && end > start);
+  const ctx = vm.createContext({
+    PWA_ACTION_META: { "persona.update": { label: "修改人设卡", cls: "topic" } },
+    state: {
+      personas: [{
+        id: "luna",
+        name: "Luna",
+        displayName: "白洲月",
+        anchorSummary: "旧锚点",
+        systemPrompt: "旧提示词",
+        autoMemory: { enabled: false, sensitivity: "low" },
+        relationshipPolicy: { enabled: false }
+      }],
+      assets: [],
+      heroAssets: []
+    },
+    pwaApprovalThumbnailAssetId: () => "",
+    uiIcon: () => "<svg></svg>",
+    formatLocalDateTime: (v: string) => v || "",
+    esc: String
+  });
+  const renderCard = vm.runInContext(desktop.slice(start, end) + "\npwaApprovalCardHtml", ctx);
+  const diffHtml = renderCard({
+    id: "req-01ARZ3NDEKTSV4RRFFQ69G5FC1",
+    personaId: "luna",
+    action: "persona.update",
+    targetId: "luna",
+    targetTitle: "白洲月",
+    targetBaseVersion: 3,
+    status: "pending",
+    requestedByDevice: "mobile-pwa",
+    requestedAt: "2026-12-30T10:00:00.000Z",
+    payload: {
+      displayName: "白洲月·星阁",
+      anchorSummary: "新锚点",
+      systemPrompt: "新提示词",
+      autoMemory: { enabled: true, sensitivity: "high" },
+      relationshipPolicy: { enabled: true }
+    }
+  });
+  assert.match(diffHtml, /变更差异（5 项字段）/);
+  assert.match(diffHtml, /旧提示词/);
+  assert.match(diffHtml, /新提示词/);
+  assert.match(diffHtml, /旧锚点/);
+  assert.match(diffHtml, /新锚点/);
+  assert.doesNotMatch(diffHtml, /\p{Extended_Pictographic}/u);
+
+  const recoveryHtml = renderCard({
+    id: "req-01ARZ3NDEKTSV4RRFFQ69G5FC2",
+    personaId: "luna",
+    action: "persona.update",
+    targetId: "luna",
+    targetTitle: "白洲月",
+    status: "sync_pending",
+    syncError: "R2 timeout",
+    requestedByDevice: "mobile-pwa",
+    requestedAt: "2026-12-30T10:00:00.000Z"
+  });
+  assert.match(recoveryHtml, /继续完成同步/);
+  assert.match(recoveryHtml, /R2 timeout/);
+  assert.doesNotMatch(recoveryHtml, /\p{Extended_Pictographic}/u);
 });

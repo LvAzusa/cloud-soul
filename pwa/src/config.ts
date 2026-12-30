@@ -14,6 +14,7 @@ export type { BackgroundModelPolicy, BackgroundPurpose } from "../../src/types.t
 
 export const PWA_CONFIG_REL_KEY = "pwa/runtime-config.enc.json";
 export const PWA_APPROVALS_PREFIX = "pwa/approvals/";
+export const PWA_APPROVAL_INDEX_KEY = "pwa/approvals/index.json";
 export const RUNTIME_CONFIG_CACHE_TTL_MS = 30_000;
 
 const PWA_CONFIG_KDF_PREFIX = "cloud-soul-pwa-config-v1:";
@@ -28,8 +29,19 @@ export const PWA_APPROVAL_ACTIONS = [
   "persona.delete"
 ] as const;
 
+export const PWA_APPROVAL_STATUSES = [
+  "pending",
+  "applying",
+  "local_applied",
+  "sync_pending",
+  "approved",
+  "rejected",
+  "cancelled",
+  "needs_review"
+] as const;
+
 export type PwaApprovalAction = (typeof PWA_APPROVAL_ACTIONS)[number];
-export type PwaApprovalStatus = "pending" | "approved" | "rejected" | "cancelled";
+export type PwaApprovalStatus = (typeof PWA_APPROVAL_STATUSES)[number];
 
 export interface PwaLlmEndpoint {
   id: string;
@@ -195,12 +207,43 @@ export interface PwaApprovalRequest {
   };
   reason?: string;
   payload?: Record<string, unknown>;
+  payloadHash?: string;
+  clientRequestId?: string;
+  clientInstallationId?: string;
+  targetBaseVersion?: number;
   status: PwaApprovalStatus;
   requestedByDevice: string;
   requestedAt: string;
+  operationId?: string;
+  claimedByDevice?: string;
+  claimedAt?: string;
+  localAppliedAt?: string;
+  syncError?: string;
   resolvedAt?: string;
   resolvedByDevice?: string;
   resolutionNote?: string;
+}
+
+export interface PwaApprovalIndexEntry {
+  id: string;
+  personaId: string;
+  action: PwaApprovalAction;
+  targetId: string;
+  targetTitle: string;
+  status: PwaApprovalStatus;
+  requestedAt: string;
+  updatedAt: string;
+  objectEtag: string;
+  payloadHash?: string;
+  clientRequestId?: string;
+}
+
+export interface PwaApprovalIndex {
+  schemaVersion: 2;
+  revision: number;
+  updatedAt: string;
+  pendingCount: number;
+  entries: PwaApprovalIndexEntry[];
 }
 
 export interface RuntimeConfigEnv {

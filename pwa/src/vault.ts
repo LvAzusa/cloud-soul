@@ -1,10 +1,14 @@
-import { resolveAutoMemoryPermission, memoryTitleKey } from "../../src/types.ts";
+import { canonicalJson, resolveAutoMemoryPermission, memoryTitleKey } from "../../src/types.ts";
 export { resolveAutoMemoryPermission };
 import {
   PWA_APPROVALS_PREFIX,
   PWA_APPROVAL_ACTIONS,
+  PWA_APPROVAL_INDEX_KEY,
+  PWA_APPROVAL_STATUSES,
   normalizePrefix,
   type PwaApprovalAction,
+  type PwaApprovalIndex,
+  type PwaApprovalIndexEntry,
   type PwaApprovalRequest,
   type PwaApprovalStatus
 } from "./config.ts";
@@ -1264,8 +1268,30 @@ function approvalsBase(rawPrefix: string | undefined): string {
   return joinKey(normalizePrefix(rawPrefix), PWA_APPROVALS_PREFIX.replace(/\/+$/, "")) + "/";
 }
 
+function approvalIndexKey(rawPrefix: string | undefined): string {
+  return joinKey(normalizePrefix(rawPrefix), PWA_APPROVAL_INDEX_KEY);
+}
+
 function approvalKey(rawPrefix: string | undefined, approvalId: string): string {
   return `${approvalsBase(rawPrefix)}${normalizeApprovalId(approvalId)}.json`;
+}
+
+export async function computeApprovalPayloadHash(input: {
+  action: PwaApprovalAction;
+  personaId: string;
+  targetId: string;
+  payload?: Record<string, unknown>;
+}): Promise<string> {
+  const bytes = new TextEncoder().encode(
+    canonicalJson({
+      action: input.action,
+      personaId: input.personaId,
+      targetId: input.targetId,
+      payload: input.payload ?? null
+    })
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function parseApproval(input: unknown, expectedId?: string): PwaApprovalRequest | null {
@@ -1273,7 +1299,7 @@ function parseApproval(input: unknown, expectedId?: string): PwaApprovalRequest 
   const action = input.action;
   const status = input.status;
   if (!PWA_APPROVAL_ACTIONS.includes(action as PwaApprovalAction)) return null;
-  if (!["pending", "approved", "rejected", "cancelled"].includes(String(status))) return null;
+  if (!PWA_APPROVAL_STATUSES.includes(String(status) as PwaApprovalStatus)) return null;
   if (
     typeof input.id !== "string" ||
     !isValidApprovalId(input.id) ||
@@ -1306,6 +1332,27 @@ function parseApproval(input: unknown, expectedId?: string): PwaApprovalRequest 
   }
   if (typeof input.reason === "string" && input.reason.trim()) request.reason = input.reason.trim().slice(0, 1000);
   if (isRecord(input.payload)) request.payload = { ...input.payload };
+  if (typeof input.payloadHash === "string" && input.payloadHash.trim()) request.payloadHash = input.payloadHash.trim().slice(0, 128);
+  if (typeof input.clientRequestId === "string" && input.clientRequestId.trim()) {
+    request.clientRequestId = input.clientRequestId.trim().slice(0, 160);
+  }
+  if (typeof input.clientInstallationId === "string" && input.clientInstallationId.trim()) {
+    request.clientInstallationId = input.clientInstallationId.trim().slice(0, 160);
+  }
+  if (
+    typeof input.targetBaseVersion === "number" &&
+    Number.isSafeInteger(input.targetBaseVersion) &&
+    input.targetBaseVersion >= 0
+  ) {
+    request.targetBaseVersion = input.targetBaseVersion;
+  }
+  if (typeof input.operationId === "string" && input.operationId.trim()) request.operationId = input.operationId.trim().slice(0, 160);
+  if (typeof input.claimedByDevice === "string" && input.claimedByDevice.trim()) {
+    request.claimedByDevice = input.claimedByDevice.trim().slice(0, 160);
+  }
+  if (typeof input.claimedAt === "string" && input.claimedAt) request.claimedAt = input.claimedAt;
+  if (typeof input.localAppliedAt === "string" && input.localAppliedAt) request.localAppliedAt = input.localAppliedAt;
+  if (typeof input.syncError === "string" && input.syncError) request.syncError = input.syncError.slice(0, 1000);
   if (typeof input.resolvedAt === "string" && input.resolvedAt) request.resolvedAt = input.resolvedAt;
   if (typeof input.resolvedByDevice === "string" && input.resolvedByDevice) {
     request.resolvedByDevice = input.resolvedByDevice;
@@ -1316,11 +1363,75 @@ function parseApproval(input: unknown, expectedId?: string): PwaApprovalRequest 
   return request;
 }
 
-/** All approval requests (all personas), newest first. Malformed files are skipped. */
-export async function listApprovals(
+function toApprovalIndexEntry(approval: PwaApprovalRequest, objectEtag: string): PwaApprovalIndexEntry {
+  return {
+    id: approval.id,
+    personaId: approval.personaId,
+    action: approval.action,
+    targetId: approval.targetId,
+    targetTitle: approval.targetTitle.slice(0, 300),
+    status: approval.status,
+    requestedAt: approval.requestedAt,
+    updatedAt:
+      approval.resolvedAt || approval.localAppliedAt || approval.claimedAt || approval.requestedAt,
+    objectEtag,
+    ...(approval.payloadHash ? { payloadHash: approval.payloadHash } : {}),
+    ...(approval.clientRequestId ? { clientRequestId: approval.clientRequestId } : {})
+  };
+}
+
+function parseApprovalIndex(raw: unknown): PwaApprovalIndex | null {
+  if (!isRecord(raw) || raw.schemaVersion !== 2 || !Array.isArray(raw.entries)) return null;
+  const entries: PwaApprovalIndexEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.entries) {
+    if (!isRecord(item)) return null;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const personaId = typeof item.personaId === "string" ? item.personaId.trim() : "";
+    const targetId = typeof item.targetId === "string" ? item.targetId.trim() : "";
+    const requestedAt = typeof item.requestedAt === "string" ? item.requestedAt.trim() : "";
+    if (
+      !id ||
+      seen.has(id) ||
+      !isValidApprovalId(id) ||
+      !PWA_APPROVAL_ACTIONS.includes(item.action as PwaApprovalAction) ||
+      !PWA_APPROVAL_STATUSES.includes(item.status as PwaApprovalStatus) ||
+      !personaId ||
+      !targetId ||
+      !requestedAt
+    ) {
+      continue;
+    }
+    seen.add(id);
+    entries.push({
+      id,
+      personaId,
+      action: item.action as PwaApprovalAction,
+      targetId,
+      targetTitle: typeof item.targetTitle === "string" ? item.targetTitle.slice(0, 300) : "",
+      status: item.status as PwaApprovalStatus,
+      requestedAt,
+      updatedAt: typeof item.updatedAt === "string" && item.updatedAt ? item.updatedAt : requestedAt,
+      objectEtag: typeof item.objectEtag === "string" ? item.objectEtag : "",
+      ...(typeof item.payloadHash === "string" && item.payloadHash ? { payloadHash: item.payloadHash.slice(0, 128) } : {}),
+      ...(typeof item.clientRequestId === "string" && item.clientRequestId
+        ? { clientRequestId: item.clientRequestId.slice(0, 160) }
+        : {})
+    });
+  }
+  return {
+    schemaVersion: 2,
+    revision: Number.isSafeInteger(raw.revision) && Number(raw.revision) >= 0 ? Number(raw.revision) : 0,
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+    pendingCount: entries.filter((e) => e.status === "pending").length,
+    entries
+  };
+}
+
+async function scanAllApprovalObjects(
   bucket: R2Bucket,
   rawPrefix: string | undefined
-): Promise<PwaApprovalRequest[]> {
+): Promise<Array<{ approval: PwaApprovalRequest; etag: string }>> {
   const base = approvalsBase(rawPrefix);
   const keys = (await listAllKeys(bucket, base)).filter((key) => {
     const rel = key.slice(base.length);
@@ -1331,14 +1442,130 @@ export async function listApprovals(
     if (!obj) return null;
     try {
       const expected = key.slice(base.length).replace(/\.json$/i, "");
-      return parseApproval(await obj.json(), expected);
+      const parsed = parseApproval(await obj.json(), expected);
+      return parsed ? { approval: parsed, etag: extractObjectEtag(obj) || "" } : null;
     } catch {
       return null;
     }
   });
   return loaded
-    .filter((item): item is PwaApprovalRequest => Boolean(item))
-    .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+    .filter((item): item is { approval: PwaApprovalRequest; etag: string } => Boolean(item))
+    .sort((a, b) => b.approval.requestedAt.localeCompare(a.approval.requestedAt));
+}
+
+async function upsertApprovalIndexEntry(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  approval: PwaApprovalRequest,
+  objectEtag: string
+): Promise<void> {
+  const idxKey = approvalIndexKey(rawPrefix);
+  const entry = toApprovalIndexEntry(approval, objectEtag);
+  try {
+    await casWriteObject(
+      bucket,
+      idxKey,
+      async (currentText) => {
+        let current: PwaApprovalIndex | null = null;
+        if (currentText) {
+          try {
+            current = parseApprovalIndex(JSON.parse(currentText));
+          } catch {
+            current = null;
+          }
+        }
+        let nextEntries: PwaApprovalIndexEntry[];
+        if (current) {
+          nextEntries = [entry, ...current.entries.filter((e) => e.id !== entry.id)];
+        } else {
+          const scanned = await scanAllApprovalObjects(bucket, rawPrefix);
+          nextEntries = [
+            entry,
+            ...scanned
+              .filter((item) => item.approval.id !== entry.id)
+              .map((item) => toApprovalIndexEntry(item.approval, item.etag))
+          ];
+        }
+        nextEntries.sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+        const next: PwaApprovalIndex = {
+          schemaVersion: 2,
+          revision: (current?.revision ?? 0) + 1,
+          updatedAt: new Date().toISOString(),
+          pendingCount: nextEntries.filter((e) => e.status === "pending").length,
+          entries: nextEntries
+        };
+        return { kind: "write", body: JSON.stringify(next, null, 2) + "\n", result: next };
+      },
+      { contentType: "application/json; charset=utf-8", maxRetries: 8 }
+    );
+  } catch {
+    // Source-of-truth approval object is already persisted; index rebuilds on next read if needed.
+  }
+}
+
+/**
+ * List approval requests (newest first), using `pwa/approvals/index.json` when available
+ * so per-persona requests only GET matching approval objects instead of scanning all history.
+ */
+export async function listApprovals(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  options?: { personaId?: string; statusFilter?: PwaApprovalStatus[] }
+): Promise<PwaApprovalRequest[]> {
+  const idxKey = approvalIndexKey(rawPrefix);
+  const idxObj = await bucket.get(idxKey);
+  if (idxObj) {
+    let parsedIdx: PwaApprovalIndex | null = null;
+    try {
+      parsedIdx = parseApprovalIndex(await idxObj.json());
+    } catch {
+      parsedIdx = null;
+    }
+    if (parsedIdx) {
+      let entries = parsedIdx.entries;
+      if (options?.personaId) {
+        entries = entries.filter((e) => e.personaId === options.personaId);
+      }
+      if (options?.statusFilter && options.statusFilter.length > 0) {
+        const allow = new Set(options.statusFilter);
+        entries = entries.filter((e) => allow.has(e.status));
+      }
+      const loaded = await mapWithConcurrency(entries, R2_READ_CONCURRENCY, async (entry) => {
+        return getApproval(bucket, rawPrefix, entry.id);
+      });
+      return loaded
+        .filter((item): item is PwaApprovalRequest => Boolean(item))
+        .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt));
+    }
+  }
+
+  // Fallback: index missing or corrupt -> controlled scan & best-effort index rebuild
+  const scanned = await scanAllApprovalObjects(bucket, rawPrefix);
+  if (scanned.length > 0) {
+    const rebuilt: PwaApprovalIndex = {
+      schemaVersion: 2,
+      revision: 1,
+      updatedAt: new Date().toISOString(),
+      pendingCount: scanned.filter((item) => item.approval.status === "pending").length,
+      entries: scanned.map((item) => toApprovalIndexEntry(item.approval, item.etag))
+    };
+    const existingEtag = extractObjectEtag(idxObj);
+    await bucket
+      .put(idxKey, JSON.stringify(rebuilt, null, 2) + "\n", {
+        onlyIf: existingEtag ? { etagMatches: existingEtag } : { etagDoesNotMatch: "*" },
+        httpMetadata: { contentType: "application/json; charset=utf-8" }
+      })
+      .catch(() => undefined);
+  }
+  let approvals = scanned.map((item) => item.approval);
+  if (options?.personaId) {
+    approvals = approvals.filter((item) => item.personaId === options.personaId);
+  }
+  if (options?.statusFilter && options.statusFilter.length > 0) {
+    const allow = new Set(options.statusFilter);
+    approvals = approvals.filter((item) => allow.has(item.status));
+  }
+  return approvals;
 }
 
 export async function getApproval(
@@ -1356,16 +1583,6 @@ export async function getApproval(
   }
 }
 
-async function writeApproval(
-  bucket: R2Bucket,
-  rawPrefix: string | undefined,
-  approval: PwaApprovalRequest
-): Promise<void> {
-  await bucket.put(approvalKey(rawPrefix, approval.id), JSON.stringify(approval, null, 2) + "\n", {
-    httpMetadata: { contentType: "application/json; charset=utf-8" }
-  });
-}
-
 export interface CreateApprovalInput {
   personaId: string;
   action: PwaApprovalAction;
@@ -1374,12 +1591,17 @@ export interface CreateApprovalInput {
   targetMeta?: PwaApprovalRequest["targetMeta"];
   reason?: string;
   payload?: Record<string, unknown>;
+  clientRequestId?: string;
+  clientInstallationId?: string;
+  targetBaseVersion?: number;
   deviceId: string;
 }
 
 /**
- * Create a pending secondary-approval request. Deduplicates an identical pending request
- * for the same `(personaId, action, targetId)`.
+ * Create a pending secondary-approval request.
+ * Deduplicates on identical `(clientRequestId)` or identical `(personaId, action, targetId, payloadHash)`.
+ * Rejects with 409 conflict when a pending request already exists for the same target with different content,
+ * or when an approval for the target is currently executing on desktop.
  */
 export async function createApproval(
   bucket: R2Bucket,
@@ -1393,14 +1615,60 @@ export async function createApproval(
   if (!input.targetId || !input.targetTitle) throw new VaultError("审批目标不能为空", 400);
   if (!isValidId(input.deviceId)) throw new VaultError("无效的设备 ID", 400);
 
-  const existing = (await listApprovals(bucket, rawPrefix)).find(
-    (item) =>
-      item.status === "pending" &&
-      item.personaId === input.personaId &&
-      item.action === input.action &&
-      item.targetId === input.targetId
-  );
-  if (existing) return { approval: existing, deduped: true };
+  let payload: Record<string, unknown> | undefined;
+  if (input.payload && Object.keys(input.payload).length > 0) {
+    const serialized = JSON.stringify(input.payload);
+    if (serialized.length > 24000) throw new VaultError("审批附加内容过大", 413);
+    payload = input.payload;
+  }
+
+  const payloadHash = await computeApprovalPayloadHash({
+    action: input.action,
+    personaId: input.personaId,
+    targetId: input.targetId,
+    payload
+  });
+  const clientRequestId =
+    typeof input.clientRequestId === "string" && input.clientRequestId.trim()
+      ? input.clientRequestId.trim().slice(0, 160)
+      : undefined;
+  const clientInstallationId =
+    typeof input.clientInstallationId === "string" && input.clientInstallationId.trim()
+      ? input.clientInstallationId.trim().slice(0, 160)
+      : undefined;
+
+  const existingList = await listApprovals(bucket, rawPrefix, { personaId: input.personaId });
+  if (clientRequestId) {
+    const byReqId = existingList.find((item) => item.clientRequestId === clientRequestId);
+    if (byReqId) return { approval: byReqId, deduped: true };
+  }
+
+  for (const item of existingList) {
+    if (item.action !== input.action || item.targetId !== input.targetId) continue;
+    if (item.status === "applying" || item.status === "local_applied" || item.status === "sync_pending") {
+      throw new VaultError("该目标的审批正在桌面端处理中，请稍候刷新", 409, "APPROVAL_IN_PROGRESS");
+    }
+    if (item.status === "pending") {
+      const existingHash =
+        item.payloadHash ||
+        (await computeApprovalPayloadHash({
+          action: item.action,
+          personaId: item.personaId,
+          targetId: item.targetId,
+          payload: item.payload
+        }));
+      if (existingHash === payloadHash) {
+        return { approval: item, deduped: true };
+      }
+      const err = new VaultError(
+        "该目标已有另一份内容不同的待审批修改，请先撤回旧申请后再提交",
+        409,
+        "APPROVAL_TARGET_CONFLICT"
+      );
+      err.conflict = { existingId: item.id, existingPayloadHash: existingHash };
+      throw err;
+    }
+  }
 
   const now = new Date();
   const approval: PwaApprovalRequest = {
@@ -1409,6 +1677,14 @@ export async function createApproval(
     action: input.action,
     targetId: input.targetId,
     targetTitle: input.targetTitle.slice(0, 300),
+    payloadHash,
+    ...(clientRequestId ? { clientRequestId } : {}),
+    ...(clientInstallationId ? { clientInstallationId } : {}),
+    ...(typeof input.targetBaseVersion === "number" &&
+    Number.isSafeInteger(input.targetBaseVersion) &&
+    input.targetBaseVersion >= 0
+      ? { targetBaseVersion: input.targetBaseVersion }
+      : {}),
     status: "pending",
     requestedByDevice: input.deviceId,
     requestedAt: now.toISOString()
@@ -1421,19 +1697,26 @@ export async function createApproval(
     if (Object.keys(meta).length > 0) approval.targetMeta = meta;
   }
   if (input.reason && input.reason.trim()) approval.reason = input.reason.trim().slice(0, 1000);
-  if (input.payload && Object.keys(input.payload).length > 0) {
-    const serialized = JSON.stringify(input.payload);
-    if (serialized.length > 24000) throw new VaultError("审批附加内容过大", 413);
-    approval.payload = input.payload;
-  }
+  if (payload) approval.payload = payload;
 
-  await writeApproval(bucket, rawPrefix, approval);
+  const written = await bucket.put(
+    approvalKey(rawPrefix, approval.id),
+    JSON.stringify(approval, null, 2) + "\n",
+    {
+      onlyIf: { etagDoesNotMatch: "*" },
+      httpMetadata: { contentType: "application/json; charset=utf-8" }
+    }
+  );
+  if (!written) {
+    throw new VaultError("审批 ID 冲突，请重试", 409, "WRITE_CONFLICT");
+  }
+  await upsertApprovalIndexEntry(bucket, rawPrefix, approval, extractObjectEtag(written) || "");
   return { approval, deduped: false };
 }
 
 /**
- * Cancel a still-pending request that was created by this PWA device. Never deletes the
- * approval object; the desktop queue keeps an audit trail of withdrawn requests.
+ * Conditionally cancel a still-pending request via ETag CAS. Never deletes the approval object
+ * and cannot cancel an approval already claimed (`applying`/`local_applied`/`sync_pending`) by desktop.
  */
 export async function cancelApproval(
   bucket: R2Bucket,
@@ -1442,23 +1725,51 @@ export async function cancelApproval(
   deviceId: string
 ): Promise<PwaApprovalRequest> {
   if (!isValidApprovalId(approvalId)) throw new VaultError("无效的审批 ID", 400);
-  const approval = await getApproval(bucket, rawPrefix, approvalId);
-  if (!approval) throw new VaultError("审批申请不存在", 404);
-  if (approval.requestedByDevice !== deviceId) {
-    throw new VaultError("只能撤回本设备提交的申请", 403);
-  }
-  if (approval.status !== "pending") {
-    throw new VaultError("该申请已处理，无法撤回", 409, "APPROVAL_NOT_PENDING");
-  }
-  const cancelled: PwaApprovalRequest = {
-    ...approval,
-    status: "cancelled",
-    resolvedAt: new Date().toISOString(),
-    resolvedByDevice: deviceId,
-    resolutionNote: "由手机端撤回"
-  };
-  await writeApproval(bucket, rawPrefix, cancelled);
-  return cancelled;
+  const key = approvalKey(rawPrefix, approvalId);
+  const normalizedId = normalizeApprovalId(approvalId);
+  const result = await casWriteObject<PwaApprovalRequest>(
+    bucket,
+    key,
+    (currentText) => {
+      if (!currentText) throw new VaultError("审批申请不存在", 404);
+      let parsed: PwaApprovalRequest | null = null;
+      try {
+        parsed = parseApproval(JSON.parse(currentText), normalizedId);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed) throw new VaultError("审批记录已损坏", 500);
+      if (parsed.requestedByDevice !== deviceId) {
+        throw new VaultError("只能撤回本设备提交的申请", 403);
+      }
+      if (
+        parsed.status === "applying" ||
+        parsed.status === "local_applied" ||
+        parsed.status === "sync_pending"
+      ) {
+        throw new VaultError("桌面端已开始执行该审批，无法撤回", 409, "APPROVAL_IN_PROGRESS");
+      }
+      if (parsed.status !== "pending") {
+        throw new VaultError("该申请已处理，无法撤回", 409, "APPROVAL_NOT_PENDING");
+      }
+      const cancelled: PwaApprovalRequest = {
+        ...parsed,
+        status: "cancelled",
+        resolvedAt: new Date().toISOString(),
+        resolvedByDevice: deviceId,
+        resolutionNote: "由手机端撤回"
+      };
+      return {
+        kind: "write",
+        body: JSON.stringify(cancelled, null, 2) + "\n",
+        result: cancelled
+      };
+    },
+    { contentType: "application/json; charset=utf-8", maxRetries: 6 }
+  );
+  const head = await bucket.head(key).catch(() => null);
+  await upsertApprovalIndexEntry(bucket, rawPrefix, result, extractObjectEtag(head) || "");
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,11 +1802,14 @@ export interface PwaSessionMemoryProposalHolder {
   state: "pending" | "saved" | "ignored";
 }
 
+export type PwaSessionMessageOrigin = "user" | "assistant" | "proactive";
+
 export interface PwaSessionMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   ts: number;
+  origin?: PwaSessionMessageOrigin;
   images?: PwaSessionImageRef[];
   stickers?: PwaSessionStickerRef[];
   reasoning?: string;
@@ -1515,7 +1829,9 @@ export interface PwaSessionHandoffContext {
 }
 
 export interface PwaChatSession {
-  schemaVersion: 1;
+  schemaVersion: 2;
+  revision: number;
+  historyEpoch: number;
   id: string;
   personaId: string;
   title: string;
@@ -1529,8 +1845,40 @@ export interface PwaChatSession {
   dismissedHandoffIds?: string[];
   seededHandoffId?: string;
   handoffContext?: PwaSessionHandoffContext | null;
+  deletedMessageIds?: string[];
   messages: PwaSessionMessage[];
 }
+
+export type SessionMutation =
+  | {
+      type: "append";
+      messages: unknown[];
+      title?: string;
+      archived?: boolean;
+      dismissedHandoffIds?: string[];
+      seededHandoffId?: string;
+      handoffContext?: unknown;
+    }
+  | {
+      type: "edit";
+      messageId: string;
+      content: string;
+      baseRevision: number;
+      historyEpoch?: number;
+    }
+  | {
+      type: "delete";
+      messageId: string;
+      baseRevision: number;
+      historyEpoch?: number;
+    }
+  | {
+      type: "truncate";
+      afterMessageId?: string;
+      fromMessageId?: string;
+      baseRevision: number;
+      historyEpoch?: number;
+    };
 
 export interface PwaSessionIndexEntry {
   id: string;
@@ -1584,7 +1932,10 @@ function sanitizeSessionImageRef(raw: unknown): PwaSessionImageRef | null {
   };
 }
 
-function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
+function sanitizeSessionMessage(
+  raw: unknown,
+  options?: { allowProactiveOrigin?: boolean }
+): PwaSessionMessage | null {
   if (!isRecord(raw)) return null;
   if (raw.role !== "user" && raw.role !== "assistant") return null;
   const id =
@@ -1593,7 +1944,21 @@ function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
       : `m-${createUlid().toLowerCase()}`;
   const content = typeof raw.content === "string" ? raw.content.slice(0, 40000) : "";
   const tsRaw = Number(raw.ts);
-  const ts = Number.isFinite(tsRaw) && tsRaw > 0 ? Math.round(tsRaw) : Date.now();
+  const legacyCreatedMs = typeof raw.createdAt === "string" ? Date.parse(raw.createdAt) : NaN;
+  const ts =
+    Number.isFinite(tsRaw) && tsRaw > 0
+      ? Math.round(tsRaw)
+      : Number.isFinite(legacyCreatedMs) && legacyCreatedMs > 0
+        ? Math.round(legacyCreatedMs)
+        : Date.now();
+  const origin: PwaSessionMessageOrigin | undefined =
+    raw.origin === "proactive"
+      ? options?.allowProactiveOrigin
+        ? "proactive"
+        : undefined
+      : raw.origin === "user" || raw.origin === "assistant"
+        ? raw.origin
+        : undefined;
 
   let images: PwaSessionImageRef[] | undefined;
   if (raw.role === "user" && Array.isArray(raw.images) && raw.images.length > 0) {
@@ -1659,6 +2024,7 @@ function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
     role: raw.role,
     content,
     ts,
+    ...(origin ? { origin } : {}),
     ...(images ? { images } : {}),
     ...(stickers ? { stickers } : {}),
     ...(reasoning ? { reasoning } : {}),
@@ -1674,10 +2040,28 @@ function sanitizeSessionMessage(raw: unknown): PwaSessionMessage | null {
   };
 }
 
+const MAX_DELETED_MESSAGE_IDS = 2000;
+
+function trimDeletedMessageIds(ids: Iterable<string>): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== "string") continue;
+    const clean = id.trim().slice(0, 120);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    unique.push(clean);
+  }
+  return unique.length > MAX_DELETED_MESSAGE_IDS
+    ? unique.slice(-MAX_DELETED_MESSAGE_IDS)
+    : unique;
+}
+
 export function normalizeChatSession(
   personaId: string,
   sessionId: string,
-  input: unknown
+  input: unknown,
+  options?: { allowProactiveOrigin?: boolean }
 ): PwaChatSession {
   const raw = isRecord(input) ? input : {};
   const now = Date.now();
@@ -1687,16 +2071,37 @@ export function normalizeChatSession(
       : typeof raw.name === "string" && raw.name.trim()
         ? raw.name.trim()
         : "新对话";
-  const createdAtRaw = Number(raw.createdAt);
-  const updatedAtRaw = Number(raw.updatedAt);
+  const createdAtRaw =
+    typeof raw.createdAt === "number"
+      ? raw.createdAt
+      : typeof raw.createdAt === "string"
+        ? Date.parse(raw.createdAt)
+        : NaN;
+  const updatedAtRaw =
+    typeof raw.updatedAt === "number"
+      ? raw.updatedAt
+      : typeof raw.updatedAt === "string"
+        ? Date.parse(raw.updatedAt)
+        : NaN;
   const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.round(createdAtRaw) : now;
   const updatedAt = Number.isFinite(updatedAtRaw) && updatedAtRaw > 0 ? Math.round(updatedAtRaw) : now;
+  const revision =
+    typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0
+      ? raw.revision
+      : 0;
+  const historyEpoch =
+    typeof raw.historyEpoch === "number" && Number.isSafeInteger(raw.historyEpoch) && raw.historyEpoch >= 0
+      ? raw.historyEpoch
+      : 0;
 
   const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
   const messages = rawMessages
     .slice(-MAX_SESSION_MESSAGES)
-    .map(sanitizeSessionMessage)
+    .map((m) => sanitizeSessionMessage(m, options))
     .filter((m): m is PwaSessionMessage => Boolean(m));
+  const deletedMessageIds = Array.isArray(raw.deletedMessageIds)
+    ? trimDeletedMessageIds(raw.deletedMessageIds)
+    : [];
 
   const rollingSummary =
     typeof raw.rollingSummary === "string" ? raw.rollingSummary.trim().slice(0, 8000) : "";
@@ -1744,7 +2149,9 @@ export function normalizeChatSession(
     typeof raw.seededHandoffId === "string" ? raw.seededHandoffId.trim().slice(0, 120) : "";
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    revision,
+    historyEpoch,
     id: sessionId,
     personaId,
     title: rawTitle.slice(0, 120),
@@ -1758,6 +2165,7 @@ export function normalizeChatSession(
     ...(dismissedHandoffIds.length > 0 ? { dismissedHandoffIds } : {}),
     ...(seededHandoffId ? { seededHandoffId } : {}),
     ...(handoffContext ? { handoffContext } : {}),
+    ...(deletedMessageIds.length > 0 ? { deletedMessageIds } : {}),
     messages
   };
 }
@@ -1869,7 +2277,7 @@ export async function loadSession(
   try {
     const parsed = (await obj.json()) as unknown;
     if (!isRecord(parsed)) return null;
-    return normalizeChatSession(personaId, sessionId, parsed);
+    return normalizeChatSession(personaId, sessionId, parsed, { allowProactiveOrigin: true });
   } catch {
     return null;
   }
@@ -1917,42 +2325,13 @@ export interface SaveSessionResult {
   evictedIds: string[];
 }
 
-export async function saveSession(
+async function syncSessionIndexEntry(
   bucket: R2Bucket,
   rawPrefix: string | undefined,
   personaId: string,
-  sessionId: string,
-  input: unknown
+  savedSession: PwaChatSession
 ): Promise<SaveSessionResult> {
-  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
-  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
-  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
-  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
-
-  const normalized = normalizeChatSession(personaId, sessionId, input);
-  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
-
-  const savedSession = await casWriteObject(
-    bucket,
-    objKey,
-    (currentText) => {
-      let existing: PwaChatSession | null = null;
-      if (currentText) {
-        try {
-          existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText));
-        } catch {
-          existing = null;
-        }
-      }
-      const merged = mergeServerRollingSummary(normalized, existing);
-      return {
-        body: JSON.stringify(merged, null, 2) + "\n",
-        result: merged
-      };
-    },
-    { contentType: "application/json; charset=utf-8" }
-  );
-
+  const sessionId = savedSession.id;
   const entry = buildSessionIndexEntry(savedSession);
   const idxKey = sessionIndexKey(rawPrefix, personaId);
   const { activeCount, totalCount, evictedIds, autoArchivedIds } = await casWriteObject(
@@ -2010,7 +2389,7 @@ export async function saveSession(
         }
       };
     },
-    { contentType: "application/json; charset=utf-8" }
+    { contentType: "application/json; charset=utf-8", maxRetries: 12 }
   );
 
   // Best-effort cleanup of evicted session blobs and archiving flag sync on auto-archived blobs.
@@ -2028,18 +2407,426 @@ export async function saveSession(
           bucket,
           sessionObjectKey(rawPrefix, personaId, archId),
           (text) => {
-            if (!text) return null;
-            const parsed = normalizeChatSession(personaId, archId, JSON.parse(text));
+            if (!text) return { kind: "noop", result: undefined };
+            const parsed = normalizeChatSession(personaId, archId, JSON.parse(text), {
+              allowProactiveOrigin: true
+            });
+            if (parsed.archived) return { kind: "noop", result: undefined };
             parsed.archived = true;
+            parsed.revision += 1;
             return { body: JSON.stringify(parsed, null, 2) + "\n", result: undefined };
           },
-          { contentType: "application/json; charset=utf-8", maxRetries: 2 }
+          { contentType: "application/json; charset=utf-8", maxRetries: 3 }
         ).catch(() => undefined)
       )
     );
   }
 
   return { session: savedSession, entry, activeCount, totalCount, evictedIds };
+}
+
+function mergeSessionSnapshot(
+  incoming: PwaChatSession,
+  existing: PwaChatSession | null,
+  rawInput: unknown
+): PwaChatSession {
+  const now = Date.now();
+  if (!existing) {
+    return {
+      ...incoming,
+      schemaVersion: 2,
+      revision: Math.max(1, incoming.revision || 1),
+      historyEpoch: incoming.historyEpoch || 0,
+      updatedAt: incoming.updatedAt || now
+    };
+  }
+
+  const rawRec = isRecord(rawInput) ? rawInput : {};
+  const hasExplicitRev =
+    typeof rawRec.baseRevision === "number" && Number.isSafeInteger(rawRec.baseRevision)
+      ? rawRec.baseRevision
+      : typeof rawRec.revision === "number" && Number.isSafeInteger(rawRec.revision)
+        ? rawRec.revision
+        : null;
+  const hasExplicitEpoch =
+    typeof rawRec.historyEpoch === "number" && Number.isSafeInteger(rawRec.historyEpoch)
+      ? rawRec.historyEpoch
+      : null;
+
+  const existingDeleted = new Set(existing.deletedMessageIds ?? []);
+  const existingById = new Map(existing.messages.map((m) => [m.id, m]));
+  const incomingById = new Map<string, PwaSessionMessage>();
+  for (const m of incoming.messages) {
+    if (existingDeleted.has(m.id)) continue;
+    const prev = existingById.get(m.id);
+    // Preserve authentic server-stamped proactive origin, never allow client forgery on new messages.
+    incomingById.set(
+      m.id,
+      prev?.origin === "proactive" ? { ...m, origin: "proactive" } : m
+    );
+  }
+
+  const clientIsStale =
+    (hasExplicitRev !== null && hasExplicitRev < existing.revision) ||
+    (hasExplicitEpoch !== null && hasExplicitEpoch < existing.historyEpoch) ||
+    (hasExplicitRev === null && existing.revision > 0);
+
+  let mergedMessages: PwaSessionMessage[];
+  let nextDeleted = new Set(existingDeleted);
+  let nextEpoch = existing.historyEpoch;
+
+  if (clientIsStale) {
+    // Stale/offline client snapshot: preserve all current server messages (including proactive
+    // appends and concurrent edits), respect server tombstones (no resurrection!), and append
+    // genuinely new non-deleted client messages by stable id.
+    mergedMessages = existing.messages.map((serverMsg) => {
+      const clientVersion = incomingById.get(serverMsg.id);
+      if (!clientVersion || serverMsg.origin === "proactive") return serverMsg;
+      // Preserve existing content on stale snapshot; only enrich non-destructive metadata if identical.
+      return serverMsg;
+    });
+    const mergedIds = new Set(mergedMessages.map((m) => m.id));
+    const additions: PwaSessionMessage[] = [];
+    for (const m of incomingById.values()) {
+      if (!mergedIds.has(m.id) && !nextDeleted.has(m.id)) {
+        mergedIds.add(m.id);
+        additions.push(m);
+      }
+    }
+    if (additions.length > 0) {
+      mergedMessages = [...mergedMessages, ...additions].sort((a, b) => a.ts - b.ts);
+    }
+  } else {
+    // Up-to-date client matching server revision: honor client edits/removals while keeping
+    // any concurrent server-proactive messages and recording removed IDs as tombstones.
+    mergedMessages = [];
+    const seen = new Set<string>();
+    for (const m of incoming.messages) {
+      if (nextDeleted.has(m.id) || seen.has(m.id)) continue;
+      seen.add(m.id);
+      const prev = existingById.get(m.id);
+      mergedMessages.push(prev?.origin === "proactive" ? { ...m, origin: "proactive" } : m);
+    }
+    let removedAny = false;
+    for (const old of existing.messages) {
+      if (seen.has(old.id)) continue;
+      if (old.origin === "proactive") {
+        // Never silently drop proactive messages via whole-snapshot PUT; use explicit delete mutation.
+        mergedMessages.push(old);
+        seen.add(old.id);
+      } else {
+        nextDeleted.add(old.id);
+        removedAny = true;
+      }
+    }
+    if (removedAny) {
+      nextEpoch += 1;
+    }
+    if (incoming.deletedMessageIds) {
+      for (const id of incoming.deletedMessageIds) nextDeleted.add(id);
+    }
+  }
+
+  const boundedMessages = mergedMessages.slice(-MAX_SESSION_MESSAGES);
+  const deletedList = trimDeletedMessageIds(nextDeleted);
+  const baseMerged: PwaChatSession = {
+    ...incoming,
+    schemaVersion: 2,
+    revision: existing.revision + 1,
+    historyEpoch: nextEpoch,
+    createdAt: Math.min(existing.createdAt || now, incoming.createdAt || now),
+    updatedAt: Math.max(existing.updatedAt || 0, incoming.updatedAt || 0) || now,
+    ...(deletedList.length > 0 ? { deletedMessageIds: deletedList } : {}),
+    messages: boundedMessages
+  };
+  return mergeServerRollingSummary(baseMerged, existing);
+}
+
+/**
+ * Authoritative server-side idempotent append (used by proactive check-ins & Cron).
+ * Never overwrites concurrent user messages, skips tombstoned IDs, stamps canonical `ts` and `origin`.
+ */
+export async function appendSessionMessages(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string,
+  messages: unknown[],
+  options?: {
+    origin?: PwaSessionMessageOrigin;
+    defaultTitle?: string;
+  }
+): Promise<SaveSessionResult> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const allowProactive = options?.origin === "proactive";
+  const sanitized = messages
+    .map((m) => sanitizeSessionMessage(m, { allowProactiveOrigin: allowProactive }))
+    .filter((m): m is PwaSessionMessage => Boolean(m))
+    .map((m) => (options?.origin ? { ...m, origin: options.origin } : m));
+  if (sanitized.length === 0) {
+    throw new VaultError("没有可追加的有效消息", 400);
+  }
+
+  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
+  const savedSession = await casWriteObject<PwaChatSession>(
+    bucket,
+    objKey,
+    (currentText) => {
+      const now = Date.now();
+      let existing: PwaChatSession | null = null;
+      if (currentText) {
+        try {
+          existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
+            allowProactiveOrigin: true
+          });
+        } catch {
+          throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
+        }
+      }
+      const base: PwaChatSession =
+        existing ?? {
+          schemaVersion: 2,
+          revision: 0,
+          historyEpoch: 0,
+          id: sessionId,
+          personaId,
+          title: (options?.defaultTitle || "日常陪伴").slice(0, 120),
+          createdAt: now,
+          updatedAt: now,
+          messages: []
+        };
+      const existingIds = new Set(base.messages.map((m) => m.id));
+      const deletedIds = new Set(base.deletedMessageIds ?? []);
+      const toAdd: PwaSessionMessage[] = [];
+      for (const m of sanitized) {
+        if (existingIds.has(m.id) || deletedIds.has(m.id)) continue;
+        existingIds.add(m.id);
+        toAdd.push(m);
+      }
+      if (existing && toAdd.length === 0) {
+        return { kind: "noop", result: base };
+      }
+      const merged = [...base.messages, ...toAdd].slice(-MAX_SESSION_MESSAGES);
+      const next: PwaChatSession = {
+        ...base,
+        schemaVersion: 2,
+        revision: base.revision + 1,
+        updatedAt: Math.max(base.updatedAt || 0, ...toAdd.map((m) => m.ts), now),
+        messages: merged
+      };
+      return {
+        kind: "write",
+        body: JSON.stringify(next, null, 2) + "\n",
+        result: next
+      };
+    },
+    { contentType: "application/json; charset=utf-8", maxRetries: 12 }
+  );
+
+  return syncSessionIndexEntry(bucket, rawPrefix, personaId, savedSession);
+}
+
+/**
+ * Versioned session mutation protocol (`append`, `edit`, `delete`, `truncate`).
+ * Destructive operations require `baseRevision` and record deleted message tombstones + bump `historyEpoch`.
+ */
+export async function mutateSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string,
+  mutation: SessionMutation
+): Promise<SaveSessionResult> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
+  const savedSession = await casWriteObject<PwaChatSession>(
+    bucket,
+    objKey,
+    (currentText) => {
+      const now = Date.now();
+      let existing: PwaChatSession | null = null;
+      if (currentText) {
+        try {
+          existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
+            allowProactiveOrigin: true
+          });
+        } catch {
+          throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
+        }
+      }
+
+      if (mutation.type === "append") {
+        const base: PwaChatSession =
+          existing ?? {
+            schemaVersion: 2,
+            revision: 0,
+            historyEpoch: 0,
+            id: sessionId,
+            personaId,
+            title: (mutation.title || "新对话").trim().slice(0, 120) || "新对话",
+            createdAt: now,
+            updatedAt: now,
+            messages: []
+          };
+        const existingIds = new Set(base.messages.map((m) => m.id));
+        const deletedIds = new Set(base.deletedMessageIds ?? []);
+        const incoming = Array.isArray(mutation.messages)
+          ? mutation.messages
+              .map((m) => sanitizeSessionMessage(m, { allowProactiveOrigin: false }))
+              .filter((m): m is PwaSessionMessage => Boolean(m))
+          : [];
+        const toAdd: PwaSessionMessage[] = [];
+        for (const m of incoming) {
+          if (existingIds.has(m.id) || deletedIds.has(m.id)) continue;
+          existingIds.add(m.id);
+          toAdd.push(m);
+        }
+        const titleChanged = typeof mutation.title === "string" && mutation.title.trim() && mutation.title.trim().slice(0, 120) !== base.title;
+        const archivedChanged = typeof mutation.archived === "boolean" && mutation.archived !== Boolean(base.archived);
+        if (existing && toAdd.length === 0 && !titleChanged && !archivedChanged) {
+          return { kind: "noop", result: base };
+        }
+        const next: PwaChatSession = {
+          ...base,
+          schemaVersion: 2,
+          revision: base.revision + 1,
+          title: titleChanged ? mutation.title!.trim().slice(0, 120) : base.title,
+          ...(typeof mutation.archived === "boolean" ? (mutation.archived ? { archived: true } : { archived: undefined }) : {}),
+          updatedAt: Math.max(base.updatedAt || 0, now),
+          messages: [...base.messages, ...toAdd].slice(-MAX_SESSION_MESSAGES)
+        };
+        if (next.archived === undefined) delete next.archived;
+        return { kind: "write", body: JSON.stringify(next, null, 2) + "\n", result: next };
+      }
+
+      // edit / delete / truncate require existing session and matching baseRevision
+      if (!existing) throw new VaultError("云端未找到该会话", 404);
+      if (
+        !Number.isSafeInteger(mutation.baseRevision) ||
+        mutation.baseRevision !== existing.revision ||
+        (mutation.historyEpoch !== undefined && mutation.historyEpoch !== existing.historyEpoch)
+      ) {
+        const err = new VaultError("会话已被更新，请刷新后重试", 409, "SESSION_CONFLICT");
+        err.conflict = { session: existing };
+        throw err;
+      }
+
+      const deletedSet = new Set(existing.deletedMessageIds ?? []);
+      let nextMessages = [...existing.messages];
+
+      if (mutation.type === "edit") {
+        const idx = nextMessages.findIndex((m) => m.id === mutation.messageId);
+        if (idx < 0) throw new VaultError("要编辑的消息不存在", 404);
+        if (nextMessages[idx].origin === "proactive") {
+          throw new VaultError("服务端主动消息不支持直接改写原文", 403);
+        }
+        nextMessages[idx] = {
+          ...nextMessages[idx],
+          content: String(mutation.content ?? "").slice(0, 40000)
+        };
+      } else if (mutation.type === "delete") {
+        const idx = nextMessages.findIndex((m) => m.id === mutation.messageId);
+        if (idx < 0) {
+          if (deletedSet.has(mutation.messageId)) return { kind: "noop", result: existing };
+          throw new VaultError("要删除的消息不存在", 404);
+        }
+        nextMessages.splice(idx, 1);
+        deletedSet.add(mutation.messageId);
+      } else if (mutation.type === "truncate") {
+        let cutIdx = -1;
+        if (mutation.fromMessageId) {
+          cutIdx = nextMessages.findIndex((m) => m.id === mutation.fromMessageId);
+        } else if (mutation.afterMessageId) {
+          const afterIdx = nextMessages.findIndex((m) => m.id === mutation.afterMessageId);
+          cutIdx = afterIdx >= 0 ? afterIdx + 1 : -1;
+        }
+        if (cutIdx < 0) throw new VaultError("未找到截断锚点消息", 404);
+        const removed = nextMessages.slice(cutIdx);
+        for (const r of removed) deletedSet.add(r.id);
+        nextMessages = nextMessages.slice(0, cutIdx);
+      }
+
+      const summaryStillValid =
+        Boolean(existing.rollingSummary) &&
+        (!existing.summarizedUpToMessageId ||
+          nextMessages.some((m) => m.id === existing.summarizedUpToMessageId));
+      const deletedList = trimDeletedMessageIds(deletedSet);
+      const next: PwaChatSession = {
+        ...existing,
+        schemaVersion: 2,
+        revision: existing.revision + 1,
+        historyEpoch: existing.historyEpoch + 1,
+        updatedAt: now,
+        ...(deletedList.length > 0 ? { deletedMessageIds: deletedList } : {}),
+        messages: nextMessages
+      };
+      if (!summaryStillValid) {
+        delete next.rollingSummary;
+        delete next.rollingSummaryUpdatedAt;
+        delete next.summarizedCount;
+        delete next.summarizedUpToMessageId;
+      } else if (existing.summarizedUpToMessageId) {
+        next.summarizedCount =
+          nextMessages.findIndex((m) => m.id === existing.summarizedUpToMessageId) + 1;
+      }
+      return { kind: "write", body: JSON.stringify(next, null, 2) + "\n", result: next };
+    },
+    { contentType: "application/json; charset=utf-8", maxRetries: 12 }
+  );
+
+  return syncSessionIndexEntry(bucket, rawPrefix, personaId, savedSession);
+}
+
+export async function saveSession(
+  bucket: R2Bucket,
+  rawPrefix: string | undefined,
+  personaId: string,
+  sessionId: string,
+  input: unknown
+): Promise<SaveSessionResult> {
+  if (!isValidId(personaId)) throw new VaultError("无效的人设 ID", 400);
+  if (!isValidId(sessionId)) throw new VaultError("无效的会话 ID", 400);
+  const persona = await loadPersonaCard(bucket, rawPrefix, personaId);
+  if (!persona) throw new VaultError("R2 金库中尚未找到该人设", 404);
+
+  const normalized = normalizeChatSession(personaId, sessionId, input, {
+    allowProactiveOrigin: false
+  });
+  const objKey = sessionObjectKey(rawPrefix, personaId, sessionId);
+
+  const savedSession = await casWriteObject<PwaChatSession>(
+    bucket,
+    objKey,
+    (currentText) => {
+      let existing: PwaChatSession | null = null;
+      if (currentText) {
+        try {
+          existing = normalizeChatSession(personaId, sessionId, JSON.parse(currentText), {
+            allowProactiveOrigin: true
+          });
+        } catch {
+          throw new VaultError("云端会话数据已损坏，已停止覆盖", 500);
+        }
+      }
+      const merged = mergeSessionSnapshot(normalized, existing, input);
+      return {
+        kind: "write",
+        body: JSON.stringify(merged, null, 2) + "\n",
+        result: merged
+      };
+    },
+    { contentType: "application/json; charset=utf-8", maxRetries: 12 }
+  );
+
+  return syncSessionIndexEntry(bucket, rawPrefix, personaId, savedSession);
 }
 
 export interface ApplyRollingSummaryInput {
@@ -2074,14 +2861,18 @@ export async function applySessionRollingSummary(
       let base: PwaChatSession | null = null;
       if (currentText) {
         try {
-          base = normalizeChatSession(input.personaId, input.sessionId, JSON.parse(currentText));
+          base = normalizeChatSession(input.personaId, input.sessionId, JSON.parse(currentText), {
+            allowProactiveOrigin: true
+          });
         } catch {
           base = null;
         }
       }
       if (!base) {
-        if (!input.fallbackSession) return null;
-        base = normalizeChatSession(input.personaId, input.sessionId, input.fallbackSession);
+        if (!input.fallbackSession) return { kind: "noop", result: null };
+        base = normalizeChatSession(input.personaId, input.sessionId, input.fallbackSession, {
+          allowProactiveOrigin: true
+        });
       }
 
       let nextCount = Math.max(0, Math.min(base.messages.length, Math.round(input.summarizedCount)));
@@ -2094,7 +2885,7 @@ export async function applySessionRollingSummary(
           // Fallback to positional watermark when ids were generated transiently.
           nextUpToId = base.messages[Math.min(nextCount, base.messages.length) - 1].id;
         } else {
-          return { body: JSON.stringify(base, null, 2) + "\n", result: base };
+          return { kind: "noop", result: base };
         }
       } else if (nextCount > 0 && base.messages[nextCount - 1]) {
         nextUpToId = base.messages[nextCount - 1].id;
@@ -2102,23 +2893,28 @@ export async function applySessionRollingSummary(
 
       // Do not regress an already further-advanced summary.
       if ((base.summarizedCount ?? 0) > nextCount && base.rollingSummary) {
-        return { body: JSON.stringify(base, null, 2) + "\n", result: base };
+        return { kind: "noop", result: base };
       }
 
       const nextSession: PwaChatSession = {
         ...base,
+        schemaVersion: 2,
+        revision: base.revision + 1,
         rollingSummary: cleanSummary,
         rollingSummaryUpdatedAt: nowIso,
         summarizedCount: nextCount,
         ...(nextUpToId ? { summarizedUpToMessageId: nextUpToId } : {})
       };
       return {
+        kind: "write",
         body: JSON.stringify(nextSession, null, 2) + "\n",
         result: nextSession
       };
     },
     { contentType: "application/json; charset=utf-8" }
   );
+
+  if (!updated) return null;
 
   // Sync rollingSummaryUpdatedAt into index.json.
   const idxKey = sessionIndexKey(rawPrefix, input.personaId);

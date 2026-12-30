@@ -38,6 +38,7 @@ export interface VaultPaths {
   legacyThumbsDir: string;
   exportsDir: string;
   indexDbPath: string;
+  operationDbPath: string;
 }
 
 export function resolveDataDir(overrideDir?: string): string {
@@ -63,7 +64,8 @@ export function getVaultPaths(overrideDir?: string): VaultPaths {
     legacyBlobsDir: path.join(rootDir, "blobs"),
     legacyThumbsDir: path.join(rootDir, "thumbs"),
     exportsDir: path.join(rootDir, "exports"),
-    indexDbPath: path.join(rootDir, "index.sqlite")
+    indexDbPath: path.join(rootDir, "index.sqlite"),
+    operationDbPath: path.join(rootDir, "operations.sqlite")
   };
 
   for (const dir of [paths.rootDir, paths.vaultDir, paths.personasDir, paths.exportsDir]) {

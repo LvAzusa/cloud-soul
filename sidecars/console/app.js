@@ -7011,23 +7011,71 @@ function pwaApprovalThumbnailAssetId(request) {
   return localMatch?.id || "";
 }
 
+function formatApprovalDiffValue(value) {
+  if (value === undefined || value === null || value === "") return "（空）";
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (Array.isArray(value)) return value.length ? value.join("、") : "（空）";
+  if (typeof value === "object") return JSON.stringify(value);
+  const str = String(value);
+  return str.length > 180 ? str.slice(0, 180) + "…" : str;
+}
+
+function buildPersonaApprovalDiffItems(request, persona) {
+  if (request.action !== "persona.update" || !request.payload || typeof request.payload !== "object") {
+    return [];
+  }
+  const labels = {
+    name: "名称",
+    displayName: "显示名",
+    description: "简介",
+    anchorSummary: "身份锚点",
+    systemPrompt: "人设提示词",
+    tags: "标签",
+    avatarAssetId: "头像资源",
+    autoMemory: "自动记忆策略",
+    relationshipPolicy: "自主关系更新",
+    relationship: "与用户关系"
+  };
+  const items = [];
+  for (const [key, label] of Object.entries(labels)) {
+    if (!Object.prototype.hasOwnProperty.call(request.payload, key)) continue;
+    const beforeVal = persona ? persona[key] : undefined;
+    const afterVal = request.payload[key];
+    items.push({
+      key,
+      label,
+      before: formatApprovalDiffValue(beforeVal),
+      after: formatApprovalDiffValue(afterVal)
+    });
+  }
+  return items;
+}
+
 function pwaApprovalCardHtml(request) {
   const meta = PWA_ACTION_META[request.action] || { label: request.action, cls: "" };
   const pending = request.status === "pending";
+  const recoverable = request.status === "sync_pending" || request.status === "local_applied";
+  const needsReview = request.status === "needs_review";
+  const inProgress = request.status === "applying";
+  const actionable = pending || recoverable || needsReview;
   const persona = state.personas.find((item) => item.id === request.personaId) ||
     state.personas.find((item) => item.id === request.targetId);
   const personaLabel = persona ? persona.displayName || persona.name : request.personaId;
   const statusLabel = {
     pending: "待审批",
+    applying: "执行中",
+    local_applied: "本机已生效 · 待同步",
+    sync_pending: "本机已生效 · 同步待补齐",
+    needs_review: "需重新核对",
     approved: "已批准",
     rejected: "已拒绝",
     cancelled: "已取消"
   }[request.status] || request.status;
-  const statusClass = request.status === "pending"
+  const statusClass = pending
     ? "topic"
     : request.status === "approved"
       ? "ok"
-      : request.status === "rejected"
+      : request.status === "rejected" || needsReview || recoverable
         ? "danger"
         : "";
   const thumbAssetId = pwaApprovalThumbnailAssetId(request);
@@ -7037,16 +7085,32 @@ function pwaApprovalCardHtml(request) {
   const metaParts = [];
   if (request.payload?.autoMemory) metaParts.push("自动记忆 · " + (request.payload.autoMemory.enabled ? "开启" : "关闭"));
   if (request.payload?.relationshipPolicy) metaParts.push("自主关系更新 · " + (request.payload.relationshipPolicy.enabled ? "开启" : "关闭"));
+  if (request.targetBaseVersion !== undefined) metaParts.push(`基线 v${esc(String(request.targetBaseVersion))}`);
   if (request.targetMeta?.layer) metaParts.push(`层级 ${esc(request.targetMeta.layer)}`);
   if (request.targetMeta?.sha256) metaParts.push(`SHA-256 ${esc(request.targetMeta.sha256.slice(0, 12))}…`);
   const summary = request.targetMeta?.summary
     ? `<div class="muted">${esc(request.targetMeta.summary.slice(0, 220))}</div>`
     : "";
+  const diffItems = buildPersonaApprovalDiffItems(request, persona);
+  const diffHtml = diffItems.length
+    ? `<details class="pwa-approval-diff" ${actionable ? "open" : ""}>
+        <summary>变更差异（${diffItems.length} 项字段）</summary>
+        <div class="pwa-approval-diff-list">
+          ${diffItems.map((item) => `
+            <div class="pwa-approval-diff-row">
+              <strong>${esc(item.label)}</strong>
+              <div class="pwa-approval-diff-before">原值：${esc(item.before)}</div>
+              <div class="pwa-approval-diff-after">新值：${esc(item.after)}</div>
+            </div>`).join("")}
+        </div>
+      </details>`
+    : "";
   const resolutionHtml = pending ? "" : `
-    <div class="pwa-approval-resolution ${request.status === "rejected" ? "is-rejected" : ""}">
-      ${request.status === "approved" ? "已批准并执行" : request.status === "rejected" ? "已拒绝" : "已取消"}
-      · ${esc(formatLocalDateTime(request.resolvedAt) || request.resolvedAt || "")}
-      · 设备 ${esc(request.resolvedByDevice || "-")}
+    <div class="pwa-approval-resolution ${request.status === "rejected" || needsReview || recoverable ? "is-rejected" : ""}">
+      ${esc(statusLabel)}
+      ${request.resolvedAt || request.localAppliedAt || request.claimedAt ? ` · ${esc(formatLocalDateTime(request.resolvedAt || request.localAppliedAt || request.claimedAt) || request.resolvedAt || request.localAppliedAt || request.claimedAt)}` : ""}
+      ${request.resolvedByDevice || request.claimedByDevice ? ` · 设备 ${esc(request.resolvedByDevice || request.claimedByDevice)}` : ""}
+      ${request.syncError ? `<br>同步提示：${esc(request.syncError)}` : ""}
       ${request.resolutionNote ? `<br>备注：${esc(request.resolutionNote)}` : ""}
     </div>`;
   const actionsHtml = pending ? `
@@ -7056,9 +7120,22 @@ function pwaApprovalCardHtml(request) {
         <button type="button" class="btn-primary btn-sm" data-approval-decision="approved">批准并执行</button>
         <button type="button" class="btn-danger btn-sm" data-approval-decision="rejected">拒绝</button>
       </div>
-    </div>` : "";
+    </div>` : recoverable ? `
+    <div class="pwa-approval-actions">
+      <div class="pwa-approval-buttons">
+        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved">继续完成同步</button>
+      </div>
+    </div>` : needsReview ? `
+    <div class="pwa-approval-actions">
+      <textarea data-approval-note maxlength="1000" placeholder="可选：核对差异后填写备注"></textarea>
+      <div class="pwa-approval-buttons">
+        <button type="button" class="btn-primary btn-sm" data-approval-decision="approved" data-allow-stale="1">核对后仍批准</button>
+        <button type="button" class="btn-danger btn-sm" data-approval-decision="rejected">拒绝</button>
+      </div>
+    </div>` : inProgress ? `
+    <div class="pwa-approval-actions"><small class="muted">正在执行中，请勿重复操作。</small></div>` : "";
   return `
-    <div class="pwa-approval-card ${pending ? "is-pending" : "is-resolved"}" data-approval-id="${esc(request.id)}">
+    <div class="pwa-approval-card ${actionable ? "is-pending" : "is-resolved"}" data-approval-id="${esc(request.id)}">
       ${thumbHtml}
       <div class="pwa-approval-body">
         <div class="pwa-approval-head">
@@ -7073,6 +7150,7 @@ function pwaApprovalCardHtml(request) {
           ${metaParts.map((part) => `<span>${part}</span>`).join("")}
         </div>
         ${summary}
+        ${diffHtml}
         <div class="pwa-approval-reason">${esc(request.reason || "手机端未填写操作原因。")}</div>
         ${resolutionHtml}
         ${actionsHtml}
@@ -7138,12 +7216,25 @@ async function resolvePwaApprovalFromUi(requestId, decision) {
   if (!card) return;
   const meta = PWA_ACTION_META[request.action] || { label: request.action };
   const approve = decision === "approved";
+  const recoverable = request.status === "sync_pending" || request.status === "local_applied";
+  const allowStaleReview = request.status === "needs_review" && approve;
+  const persona = state.personas.find((item) => item.id === request.personaId) ||
+    state.personas.find((item) => item.id === request.targetId);
+  const diffLines = buildPersonaApprovalDiffItems(request, persona)
+    .map((item) => `· ${item.label}：${item.before} → ${item.after}`)
+    .join("\n");
   const confirmed = await confirmModal({
-    title: approve ? "批准并执行手机端请求" : "拒绝手机端请求",
-    message: approve
-      ? `将在本机 Vault 立即执行「${meta.label}」：\n${request.targetTitle || request.targetId}\n\n执行后会触发串行云同步；同步成功后才把审批 JSON 更新为 approved。`
-      : `将拒绝「${meta.label}」：\n${request.targetTitle || request.targetId}\n\n拒绝不会修改本机 Vault，也不会触发云同步。`,
-    confirmLabel: approve ? "批准并执行" : "确认拒绝",
+    title: recoverable
+      ? "继续完成云端同步"
+      : approve
+        ? "批准并执行手机端请求"
+        : "拒绝手机端请求",
+    message: recoverable
+      ? `本机变更此前已生效，现在直接补齐云端同步并完结审批（不会重复执行本机变更）：\n${request.targetTitle || request.targetId}`
+      : approve
+        ? `将在本机 Vault 执行「${meta.label}」：\n${request.targetTitle || request.targetId}${diffLines ? `\n\n变更明细：\n${diffLines}` : ""}\n\n流程：先云端条件抢占 → 本机幂等落盘 → 串行云同步 → 写回 approved。`
+        : `将拒绝「${meta.label}」：\n${request.targetTitle || request.targetId}\n\n拒绝不会修改本机 Vault，也不会触发云同步。`,
+    confirmLabel: recoverable ? "继续同步" : approve ? "批准并执行" : "确认拒绝",
     danger: !approve || request.action === "persona.delete"
   });
   if (!confirmed) return;
@@ -7153,14 +7244,14 @@ async function resolvePwaApprovalFromUi(requestId, decision) {
   try {
     await api(`/api/pwa/approvals/${encodeURIComponent(requestId)}/resolve`, {
       method: "POST",
-      body: JSON.stringify({ decision, note })
+      body: JSON.stringify({ decision, note, allowStaleReview })
     });
     toast(approve ? "已批准并执行：本机变更已同步，审批结果已写回 R2" : "已拒绝该手机端请求", "ok");
     await loadPwaApprovals({ silent: true });
     await refreshAll().catch(() => {});
   } catch (err) {
     toast("审批未完成：" + err.message, "err");
-    $("pwaApprovalFeedback").textContent = `审批未完成：${err.message}。请求保持待审批，可检查云端连接后重试。`;
+    $("pwaApprovalFeedback").textContent = `审批未完成：${err.message}（请以刷新后的最新状态为准）`;
     await loadPwaApprovals({ silent: true }).catch(() => {});
     await refreshAll().catch(() => {});
     if (card.isConnected) controls.forEach((control) => { control.disabled = false; });
