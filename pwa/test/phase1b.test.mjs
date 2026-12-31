@@ -23,7 +23,7 @@ import {
   listApprovals
 } from "../src/vault.ts";
 import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
-import { generateProactivePushMessage } from "../src/chat.ts";
+import { generateProactivePushMessage, stickerChanceForTurn } from "../src/chat.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
@@ -32,6 +32,7 @@ import {
   createDefaultPwaRetryPolicy,
   decryptRuntimeConfigEnvelope,
   loadRuntimeConfig,
+  normalizePwaRuntimeConfig,
   resolveExpressionConfig,
   resolvePersonaTtsConfig,
   summarizeVoiceCapabilities
@@ -1745,7 +1746,7 @@ test("PWA auth hardening: fail-closed session secret, no Bearer password bypass,
 
   const healthUnauth = await callWorker(env, "/api/health");
   assert.equal(healthUnauth.res.status, 200);
-  assert.equal(healthUnauth.body.version, "0.4.3");
+  assert.equal(healthUnauth.body.version, "0.5.0");
   assert.equal(healthUnauth.body.endpointCount, 2);
   for (const key of [
     "ok",
@@ -3460,6 +3461,37 @@ test("T16 T19 Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES2
   assert.equal(cooldownRun.sent, false);
   assert.equal(cooldownRun.reason, "push_cooldown");
 
+  // v0.5: a device can opt into two roles; disabled roles never trigger generation.
+  assert.equal(stateAfter.byPersona.luna.sentToday, 1);
+  seedPersona(bucket, { ...makeVault().persona, id: "second" });
+  const bind = ids => callWorker(env, "/api/push/subscribe", jsonInit("POST", {
+    subscription: { endpoint: bound.endpoint, keys: bound.keys },
+    personaId: "luna", personaIds: ids
+  }));
+  assert.equal((await bind(["luna", "missing"])).res.status, 400);
+  assert.equal((await bind(["luna", "second"])).res.status, 200);
+  const roles = { luna: { proactiveEnabled: false }, second: { proactiveDailyCap: 1 } };
+  bucket.seed(CONFIG_KEY, JSON.stringify(nodeEncrypt({
+    ...pushCfg, expression: { ...pushCfg.expression, personas: roles }
+  }, MASTER_KEY)));
+  const multiRun = await runProactivePushCron(env, {
+    nowMs: Date.parse("2026-12-27T12:00:00Z"),
+    fetchImpl: async url => String(url).includes("/chat/completions")
+      ? Response.json({ choices: [{ message: { content: "How was your day?" } }] })
+      : new Response("", { status: 201 })
+  });
+  assert.equal(multiRun.personaId, "second");
+  assert.equal(multiRun.delivered, 1);
+  const afterBoth = await readPushDeliveryState(bucket, "cloud-soul", 480, Date.parse("2026-12-27T12:05:00Z"));
+  assert.equal(afterBoth.sentToday, 2);
+  assert.equal(afterBoth.byPersona.second.sentToday, 1);
+  assert.equal(afterBoth.byPersona.luna.sentToday, 1);
+  const tomorrow = await readPushDeliveryState(bucket, "cloud-soul", 480, Date.parse("2026-12-28T06:00:00Z"));
+  assert.equal(tomorrow.byPersona.second.sentToday, 0);
+  assert.ok(tomorrow.byPersona.second.lastPushAt);
+  assert.equal((await bind(["luna"])).res.status, 200);
+  assert.equal((await listPushSubscriptions(bucket, "cloud-soul"))[0].personaIds, undefined);
+
   // Unsubscribe cleanly removes device
   const unsubRes = await callWorker(
     env,
@@ -5122,4 +5154,45 @@ test("A deleted persona cannot receive a social link during automatic evolution"
     groupId: group.id, historyEpoch: group.historyEpoch, relationLabel: "friend"
   }], true);
   assert.equal(graph.links.length, 0);
+});
+
+test("v0.5: independent DM/group expression defaults, zero probability and voice selection", () => {
+  const cfg = normalizePwaRuntimeConfig(makeConfig({
+    tts: { enabled: true, apiKey: "local-only", voiceId: "Leda", provider: "gemini-tts",
+      personaVoices: { a: { voiceId: "Kore" } } },
+    expression: { stickerProbability: 45, voiceAutoMode: "manual", personas: {
+      a: { stickerProbability: 0, voiceAutoMode: "probability", voiceAutoProbability: 0 },
+      b: { stickerProbability: 80, stageDirectionLevel: "vivid" }
+    }}
+  }));
+  assert.equal(resolveExpressionConfig(cfg, "a").voiceAutoProbability, 0);
+  assert.equal(resolveExpressionConfig(cfg, "b").stageDirectionLevel, "vivid");
+  assert.equal(resolveExpressionConfig(cfg, "b").voiceAutoMode, "manual");
+  assert.equal(stickerChanceForTurn(cfg, "a", false, () => 0), 0);
+  assert.equal(stickerChanceForTurn(cfg, "b", true, () => 0.79), 100);
+  assert.equal(stickerChanceForTurn(cfg, "b", true, () => 0.8), 0);
+  assert.equal(stickerChanceForTurn(cfg, "legacy"), 45);
+  assert.equal(stickerChanceForTurn(cfg, "legacy", true), 35);
+  assert.equal(resolvePersonaTtsConfig(cfg.tts, "a").voiceId, "Kore");
+  assert.equal(resolvePersonaTtsConfig(cfg.tts, "b").voiceId, "Leda");
+  assert.equal(JSON.stringify(summarizeVoiceCapabilities(cfg, "a")).includes("local-only"), false);
+});
+
+test("v0.5: persona push gates only tighten global limits", () => {
+  const nowMs = Date.parse("2026-12-27T06:00:00Z");
+  const gate = (over, global = {}) => evaluateProactivePushGate({
+    nowMs, personaId: "a", subscriptionsCount: 1,
+    config: makeConfig({ expression: { proactiveDailyCap: 3, ...global, personas: { a: over } },
+      webPush: { enabled: true, vapidPublicKey: "test", vapidPrivateKeyJwk: {}, timezoneOffsetMinutes: 480, cooldownMinutes: 60 } }),
+    deliveryState: { dateKey: "2026-12-27", sentToday: 1, byPersona: {
+      a: { sentToday: 1, lastPushAt: "2026-12-27T04:00:00Z" }
+    }}
+  });
+  assert.equal(gate({}).eligible, true);
+  assert.equal(gate({ proactiveEnabled: false }).reason, "persona_disabled");
+  assert.equal(gate({ proactiveDailyCap: 1 }).reason, "persona_daily_cap");
+  assert.equal(gate({ cooldownMinutes: 180 }).reason, "persona_cooldown");
+  assert.equal(gate({ quietHoursStart: "13:00", quietHoursEnd: "15:00" }).reason, "persona_quiet_hours");
+  assert.equal(gate({ proactiveDailyCap: 5 }, { proactiveDailyCap: 1 }).reason, "daily_cap_reached");
+  assert.equal(gate({ proactiveEnabled: true }, { quietHoursStart: "13:00", quietHoursEnd: "15:00" }).reason, "quiet_hours");
 });

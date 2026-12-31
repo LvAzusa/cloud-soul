@@ -2188,3 +2188,26 @@ test("Version changes while awaiting remote claim cannot be overwritten", async 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+test("v0.5 role drafts survive encryption, public projection and a legacy client update", () => {
+  const base = createDefaultPwaRuntimeConfig();
+  const options = { deviceId: "test" };
+  const first = buildUpdatedPwaRuntimeConfig({
+    expression: { stickerProbability: 33, personas: {
+      a: { stickerProbability: 0, voiceAutoMode: "manual", proactiveEnabled: false },
+      b: { voiceAutoProbability: 150, quietHoursStart: "25:77", proactiveDailyCap: 1 }
+    }},
+    tts: { personaVoices: { a: { voiceId: "Kore" } } }
+  }, base, options);
+  const restored = decryptPwaRuntimeConfig(encryptPwaRuntimeConfig(first, "fixture-key"), "fixture-key");
+  const legacy = buildUpdatedPwaRuntimeConfig({ expression: { stickerProbability: 60 } }, restored, options);
+  const pub = redactPwaRuntimeConfig(legacy);
+  assert.deepEqual(pub.expression.personas, {
+    a: { stickerProbability: 0, voiceAutoMode: "manual", proactiveEnabled: false },
+    b: { voiceAutoProbability: 100, proactiveDailyCap: 1 }
+  });
+  assert.equal(pub.tts?.personaVoices?.a.voiceId, "Kore");
+  assert.equal(pub.expression.stickerProbability, 60);
+  const cleared = buildUpdatedPwaRuntimeConfig({ expression: { personas: {} } }, legacy, options);
+  assert.deepEqual(cleared.expression?.personas, {});
+  assert.equal(cleared.tts?.personaVoices?.a.voiceId, "Kore");
+});

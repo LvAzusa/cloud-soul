@@ -145,7 +145,7 @@ export interface Env extends RuntimeConfigEnv {
   PWA_CONFIG_KEY?: string;
 }
 
-const SERVICE_VERSION = "0.4.3";
+const SERVICE_VERSION = "0.5.0";
 const MAX_LOGIN_BODY_BYTES = 4 * 1024;
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024;
@@ -641,7 +641,9 @@ async function handleRequest(
               endpoints: listEndpointSummaries(config),
               summaryEndpointId: config.summaryEndpointId ?? null,
               features: config.features,
-              voice: summarizeVoiceCapabilities(config),
+              voice: summarizeVoiceCapabilities(config, vault.persona.id),
+              voiceRevision: config.updatedAt,
+              ...speakerPlaybackFlags(config),
               allowClientModelSwitch: config.llm.allowClientModelSwitch,
               configSource: resolved.source
             }
@@ -1969,6 +1971,7 @@ async function handleRequest(
               id: s.id,
               deviceLabel: s.deviceLabel || "移动设备",
               personaId: s.personaId || null,
+              personaIds: s.personaIds || (s.personaId ? [s.personaId] : []),
               updatedAt: s.updatedAt
             })),
             dailyCap: expr.proactiveDailyCap,
@@ -1991,9 +1994,20 @@ async function handleRequest(
             if (!validated.personaId || !(await loadPersonaCard(bucket, prefix, validated.personaId))) {
               return json({ ok: false, error: "请选择有效人设后绑定推送" }, 400);
             }
+            const ids = body.personaIds ?? [validated.personaId];
+            if (!Array.isArray(ids) || !ids.length || ids.length > 32 || !ids.includes(validated.personaId) ||
+                !ids.every(id => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id))) {
+              return json({ ok: false, error: "请选择 1 至 32 个有效人设" }, 400);
+            }
+            const personaIds = [...new Set<string>(ids)];
+            for (const id of personaIds) {
+              if (id !== validated.personaId && !(await loadPersonaCard(bucket, prefix, id)))
+                return json({ ok: false, error: "人设不存在，无法绑定" }, 400);
+            }
             const ua = request.headers.get("user-agent") || undefined;
             const { subscription, total } = await upsertPushSubscription(bucket, prefix, {
               ...validated,
+              personaIds,
               userAgent: ua
             });
             return json({
@@ -2177,6 +2191,26 @@ async function appendProactiveMessageToSession(
   return { sessionId: saved.session.id, title: saved.session.title, messageId: msgId };
 }
 
+// Do not include credentials or full behavior records in the vault response.
+function speakerPlaybackFlags(config: Parameters<typeof summarizeVoiceCapabilities>[0]) {
+  const flags = (id?: string) => {
+    const { ttsEnabled, expression } = summarizeVoiceCapabilities(config, id);
+    const role = id ? config.expression?.personas?.[id] : undefined;
+    return {
+      ttsEnabled, mode: expression.voiceAutoMode, probability: expression.voiceAutoProbability,
+      groupAuto: role?.voiceAutoMode !== undefined || role?.voiceAutoProbability !== undefined
+    };
+  };
+  const ids = new Set([
+    ...Object.keys(config.expression?.personas ?? {}),
+    ...Object.keys(config.tts?.personaVoices ?? {})
+  ]);
+  return {
+    defaultPlayback: flags(),
+    speakerPlayback: Object.fromEntries([...ids].map(id => [id, flags(id)]))
+  };
+}
+
 export interface ProactiveCronRunResult {
   needsRebind?: number;
   sent: boolean;
@@ -2212,36 +2246,55 @@ export async function runProactivePushCron(
     nowMs
   );
 
-  const preferredId = webPush.activePersonaId || subscriptions.find((s) => s.personaId)?.personaId;
-  const { targets, needsRebind } = selectPushTargets(subscriptions, preferredId);
-  if (!preferredId || !targets.length) return { sent: false, reason: "no_matching_subscriptions", needsRebind };
-  const targetPersona = await loadPersonaCard(bucket, prefix, preferredId);
-  if (!targetPersona) return { sent: false, reason: "persona_unavailable", needsRebind };
-  if (!backgroundEndpoints(resolved.config, "proactive").length) return { sent: false, reason: "proactive_unauthorized" };
-
-  let lastActivityAtMs: number | null = null;
-  try {
-    const sessionIndex = await listSessions(bucket, prefix, targetPersona.id);
-    if (sessionIndex.sessions.length > 0 && sessionIndex.sessions[0].updatedAt) {
-      const rawUpdated = sessionIndex.sessions[0].updatedAt as number | string;
-      const parsed = typeof rawUpdated === "number" ? rawUpdated : Date.parse(rawUpdated);
-      if (Number.isFinite(parsed)) lastActivityAtMs = parsed;
+  const { needsRebind } = selectPushTargets(subscriptions);
+  // A new opt-in must not silently enable unrelated legacy subscriptions.
+  const legacy = webPush.activePersonaId || subscriptions.find(s => s.personaId)?.personaId;
+  const candidates = [...new Set(subscriptions.flatMap(s => {
+    if (!s.personaId) return [];
+    if (s.personaIds?.length) return s.personaIds;
+    const role = resolved.config.expression?.personas?.[s.personaId];
+    return s.personaId === legacy || role?.proactiveEnabled === true ? [s.personaId] : [];
+  }))];
+  const last = (id: string) => deliveryState.byPersona?.[id]?.lastPushAt || "";
+  candidates.sort((a, b) => last(a).localeCompare(last(b)));
+  let reason = "no_matching_subscriptions";
+  let selected: Awaited<ReturnType<typeof loadPersonaCard>> = null;
+  for (const id of candidates) {
+    const { targets } = selectPushTargets(subscriptions, id);
+    if (!targets.length) continue;
+    if (!backgroundEndpoints(resolved.config, "proactive").length) return { sent: false, reason: "proactive_unauthorized" };
+    const early = evaluateProactivePushGate({ config: resolved.config, subscriptionsCount: targets.length,
+      personaId: id, deliveryState, nowMs });
+    if (!early.eligible) { reason = early.reason || "ineligible"; continue; }
+    const targetPersona = await loadPersonaCard(bucket, prefix, id);
+    if (!targetPersona) { reason = "persona_unavailable"; continue; }
+    let lastActivityAtMs: number | null = null;
+    try {
+      const sessionIndex = await listSessions(bucket, prefix, targetPersona.id);
+      if (sessionIndex.sessions.length > 0 && sessionIndex.sessions[0].updatedAt) {
+        const rawUpdated = sessionIndex.sessions[0].updatedAt as number | string;
+        const parsed = typeof rawUpdated === "number" ? rawUpdated : Date.parse(rawUpdated);
+        if (Number.isFinite(parsed)) lastActivityAtMs = parsed;
+      }
+    } catch {
+      reason = "activity_unavailable";
+      continue;
     }
-  } catch {
-    lastActivityAtMs = null;
-  }
 
-  const gate = evaluateProactivePushGate({
-    config: resolved.config,
-    subscriptionsCount: targets.length,
-    deliveryState,
-    lastActivityAtMs,
-    nowMs
-  });
-  if (!gate.eligible) {
-    return { sent: false, reason: gate.reason };
+    const gate = evaluateProactivePushGate({
+      config: resolved.config,
+      personaId: targetPersona.id,
+      subscriptionsCount: targets.length,
+      deliveryState,
+      lastActivityAtMs,
+      nowMs
+    });
+    if (!gate.eligible) { reason = gate.reason || "ineligible"; continue; }
+    selected = targetPersona;
+    break;
   }
-
+  if (!selected) return { sent: false, reason, needsRebind };
+  const targetPersona = selected;
   const vault = await loadPersonaVault(bucket, prefix, targetPersona.id);
   if (!vault) return { sent: false, reason: "persona_vault_missing" };
   const dailyStatus = await readDailyStatus(bucket, prefix, targetPersona.id);
@@ -2290,6 +2343,13 @@ export async function runProactivePushCron(
   await savePushDeliveryState(bucket, prefix, {
     dateKey: today,
     sentToday: nextCount,
+    byPersona: {
+      ...deliveryState.byPersona,
+      [targetPersona.id]: {
+        sentToday: (deliveryState.byPersona?.[targetPersona.id]?.sentToday ?? 0) + (summary.delivered > 0 ? 1 : 0),
+        lastPushAt: new Date(nowMs).toISOString()
+      }
+    },
     lastPushAt: new Date(nowMs).toISOString(),
     lastPersonaId: targetPersona.id,
     lastSessionId: appended.sessionId,

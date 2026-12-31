@@ -1662,7 +1662,13 @@ $("btnContextTop").addEventListener("click", () => openContextPreviewModal());
 
 async function loadPersonas() {
   const data = await api("/api/personas");
+  const roster = (list) => JSON.stringify(list.map(p => [p.id, p.displayName]));
+  const rosterChanged = roster(state.personas) !== roster(data.personas);
   state.personas = data.personas;
+  if (rosterChanged && state.pwaDraft?.tts) {
+    renderPersonaVoicesEditor();
+    renderBehaviorScope();
+  }
   state.globalMemoryEnabled = data.globalEnabled;
   state.activePersonaId = data.activePersonaId;
   state.workspaceBindings = data.workspaceBindings || {};
@@ -5234,6 +5240,7 @@ function setPwaDraftFromPublic(config) {
                 {
                   provider: entry?.provider || "",
                   credentialId: entry?.credentialId || "",
+                  hasPrivateEndpoint: Boolean(entry?.hasApiKey || entry?.baseUrl),
                   model: entry?.model || "",
                   voiceId: entry?.voiceId || "",
                   baseStyle: entry?.baseStyle || ""
@@ -5262,6 +5269,7 @@ function setPwaDraftFromPublic(config) {
       endpointId: String(config?.stt?.endpointId || "")
     },
     expression: {
+      personas: structuredClone(config?.expression?.personas || {}),
       stickerProbability: Math.max(0, Math.min(100, Math.round(Number(config?.expression?.stickerProbability ?? 45)))),
       voiceAutoMode: ["manual", "always", "probability", "emotional"].includes(config?.expression?.voiceAutoMode)
         ? config.expression.voiceAutoMode
@@ -5551,7 +5559,7 @@ function updatePwaDirtyIndicator() {
   if (state.pwaDirty) {
     text = "有未保存更改，点击“保存并加密推送”后生效";
   } else if (canSave) {
-    text = "所有更改已保存到加密配置";
+    text = info.remoteExists ? "所有更改已保存到加密配置" : "尚未保存配置，当前显示默认值";
   } else {
     text = "先配置 S3/R2 并保存本地 pwaConfigKey，再保存运行时配置";
   }
@@ -5686,8 +5694,8 @@ function capturePwaForm() {
         const model = row.querySelector('[data-pv-field="model"]')?.value?.trim() || "";
         const voiceId = row.querySelector('[data-pv-field="voiceId"]')?.value?.trim() || "";
         const baseStyle = row.querySelector('[data-pv-field="baseStyle"]')?.value?.trim() || "";
-        if (provider || credentialId || model || voiceId || baseStyle) {
-          nextPv[pid] = { provider, credentialId, model, voiceId, baseStyle };
+        if (provider || credentialId || model || voiceId || baseStyle || nextPv[pid]?.hasPrivateEndpoint) {
+          nextPv[pid] = { ...nextPv[pid], provider, credentialId, model, voiceId, baseStyle };
         } else delete nextPv[pid];
       });
       draft.tts.personaVoices = nextPv;
@@ -5987,6 +5995,7 @@ $("pwaPersonaVoicesList")?.addEventListener("click", (event) => {
     if (field === "provider") syncNativeSelect(input);
   }
   markPwaDirty();
+  renderLiveCompanionPreview(false);
   toast("已复制到草稿。保存并加密推送后生效，凭证仍沿用全局。", "ok");
 });
 
@@ -6102,7 +6111,7 @@ function renderPwaConfig() {
     .filter((ep) => typeof ep?.id === "string" && ep.id.trim().length > 0);
   const target = draft.webPush.activePersonaId;
   const controls = $("policyControls");
-  controls.innerHTML = `<label>主动推送目标<select id="pushTarget">
+  controls.innerHTML = `<label>旧版单人推送目标（多角色订阅按设备选择）<select id="pushTarget">
     <option value="">最近绑定的人设</option>
     ${target && !state.personas.some((p) => p.id === target) ? `<option selected value="${esc(target)}">目标不可用，暂停发送</option>` : ""}
     ${state.personas.map((p) => `<option value="${esc(p.id)}" ${p.id === target ? "selected" : ""}>${esc(p.displayName)}</option>`).join("")}
@@ -6190,6 +6199,7 @@ function renderPwaConfig() {
     updatePwaTtsFallbackVisibility();
     renderPwaTtsTestResult();
     renderPersonaVoicesEditor();
+    renderBehaviorScope();
   }
   if (draft.stt && $("pwaSttEnabled")) {
     $("pwaSttEnabled").checked = draft.stt.enabled !== false;
@@ -6840,6 +6850,7 @@ async function savePwaConfigFromForm() {
     ...(draft.expression
       ? {
           expression: {
+            personas: draft.expression.personas || {},
             stickerProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.stickerProbability) || 0))),
             voiceAutoMode: draft.expression.voiceAutoMode || "manual",
             voiceAutoProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.voiceAutoProbability) || 0))),
@@ -7698,7 +7709,7 @@ $("btnStudioCreateVoice")?.addEventListener("click", async () => {
         })
       });
       const r = data.result || {};
-      state.pwaStudioResult = r;
+      state.pwaStudioResult = { ...r, provider };
       if (resultEl) {
         resultEl.className = `pwa-test-result ${r.ok ? "is-ok" : "is-error"}`;
         resultEl.textContent = r.ok
@@ -7729,10 +7740,7 @@ $("btnStudioAdoptVoice")?.addEventListener("click", () => {
   const voiceId = state.pwaStudioResult?.voiceId;
   const targetModel = state.pwaStudioResult?.targetModel;
   if (!voiceId || !$("pwaTtsVoiceId")) return;
-  $("pwaTtsVoiceId").value = voiceId;
-  if (targetModel && $("pwaTtsModel")) {
-    $("pwaTtsModel").value = targetModel;
-  }
+  if (applyStudioVoice({ voiceId, provider: state.pwaStudioResult.provider, model: targetModel || state.pwaDraft.tts.model }) === false) return;
   markPwaDirty();
   renderLiveCompanionPreview(true);
   toast(
@@ -7780,7 +7788,7 @@ $("btnStudioListVoices")?.addEventListener("click", async () => {
               <div class="muted mono" style="font-size:11px;overflow:hidden;text-overflow:ellipsis">${esc(v.id)}${v.targetModel ? ` · ${esc(v.targetModel)}` : v.baseVoice ? ` · Remix from ${esc(v.baseVoice)}` : ""}</div>
             </div>
             <div class="row" style="gap:4px;flex:none">
-              <button type="button" class="btn-secondary btn-sm" data-studio-pick-voice="${esc(v.id)}" data-studio-pick-model="${esc(v.targetModel || "")}">采用</button>
+              <button type="button" class="btn-secondary btn-sm" data-studio-provider="${esc(provider)}" data-studio-pick-voice="${esc(v.id)}" data-studio-pick-model="${esc(v.targetModel || "")}">采用</button>
               ${provider === "gemini-tts" ? `<button type="button" class="btn-ghost btn-sm" data-studio-remix-voice="${esc(v.id)}">再微调</button>` : ""}
             </div>
           </div>`
@@ -7798,8 +7806,7 @@ $("pwaStudioVoiceList")?.addEventListener("click", (ev) => {
   if (pickBtn && $("pwaTtsVoiceId")) {
     const vid = pickBtn.dataset.studioPickVoice;
     const tModel = pickBtn.dataset.studioPickModel;
-    $("pwaTtsVoiceId").value = vid;
-    if (tModel && $("pwaTtsModel")) $("pwaTtsModel").value = tModel;
+    if (applyStudioVoice({ voiceId: vid, provider: pickBtn.dataset.studioProvider, model: tModel || state.pwaDraft.tts.model }) === false) return;
     markPwaDirty();
     renderLiveCompanionPreview(true);
     toast(tModel ? `已采用 ${vid} 并同步模型 ${tModel}` : `已采用声线 ${vid}`, "ok");
@@ -8360,7 +8367,7 @@ function renderDesktopWebPushUi() {
     } else {
       const pubPreview = `${wp.vapidPublicKey.slice(0, 14)}…${wp.vapidPublicKey.slice(-6)}`;
       const devList = (state.desktopPushStatus?.devices || [])
-        .map((d) => (d.deviceLabel || "移动设备") + " · " + (d.personaId || "未绑定，需重新确认"))
+        .map((d) => (d.deviceLabel || "移动设备") + " · " + (d.personaIds?.join("、") || d.personaId || "未绑定，需重新确认"))
         .join("、");
       stateEl.textContent =
         `VAPID 公钥已就绪（${pubPreview}，私钥仅加密留存 R2）· 当前已订阅 ${subCount} 台设备` +
@@ -8392,8 +8399,8 @@ function getActivePersonaForUi() {
 function renderLiveCompanionPreview(pulse = false) {
   const host = $("liveCompanionPreview");
   if (!host) return;
-  const persona = getActivePersonaForUi();
-  const displayName = persona?.displayName || persona?.name || "白洲月";
+  const persona = state.personas.find(p => p.id === state.behaviorId) || getActivePersonaForUi();
+  const displayName = persona?.displayName || persona?.name || "角色预览";
   const avatarAsset = persona?.avatarAssetId
     ? state.heroAssets.find((a) => a.id === persona.avatarAssetId) ||
       state.assets.find((a) => a.id === persona.avatarAssetId)
@@ -8401,7 +8408,7 @@ function renderLiveCompanionPreview(pulse = false) {
   const avatarHtml = avatarAsset
     ? `<img src="${assetThumbUrl(avatarAsset.id)}" alt="${esc(displayName)}" />`
     : esc(displayName.slice(0, 1));
-  const expr = state.pwaDraft?.expression || {
+  const globalExpr = state.pwaDraft?.expression || {
     stickerProbability: 45,
     voiceAutoMode: "manual",
     voiceAutoProbability: 60,
@@ -8411,11 +8418,11 @@ function renderLiveCompanionPreview(pulse = false) {
     quietHoursStart: "23:30",
     quietHoursEnd: "08:30"
   };
-  const tts = state.pwaDraft?.tts || {
-    enabled: false,
-    voiceId: "Leda",
-    emotionMode: "local"
-  };
+  const expr = { ...globalExpr, ...globalExpr.personas?.[state.behaviorId] };
+  const base = state.pwaDraft?.tts || {};
+  const tts = { ...base, voiceId: base.personaVoices?.[state.behaviorId]?.voiceId || base.voiceId };
+  expr.proactiveDailyCap = expr.proactiveEnabled === false || !state.pwaDraft?.webPush?.enabled
+    ? 0 : Math.min(globalExpr.proactiveDailyCap, expr.proactiveDailyCap);
 
   let stageLine = "（轻轻晃着猫耳，凑近屏幕眉眼弯弯地看向你）";
   if (expr.stageDirectionLevel === "concise") {
@@ -8812,7 +8819,122 @@ function renderVoiceAnalyzeResult(res) {
   }
 }
 
+function applyStudioVoice(patch) {
+  const id = state.behaviorId;
+  if (!id) {
+    if (patch.provider && patch.provider !== $("pwaTtsProvider").value) {
+      toast("当前引擎已变化，请重新加载声线列表", "warn");
+      return false;
+    }
+    if (patch.voiceId) $("pwaTtsVoiceId").value = patch.voiceId;
+    if (patch.model) $("pwaTtsModel").value = patch.model;
+    if (patch.baseStyle) $("pwaTtsBaseStyle").value = patch.baseStyle;
+    return;
+  }
+  const tts = state.pwaDraft.tts;
+  const current = tts.personaVoices[id] || {};
+  tts.personaVoices[id] = { ...current, ...patch };
+  renderPersonaVoicesEditor();
+  renderBehaviorScope();
+}
+
+function renderBehaviorScope() {
+  const picker = $("behaviorPersona");
+  if (!picker || !state.pwaDraft?.expression) return;
+  if (!state.personas.some(p => p.id === state.behaviorId)) state.behaviorId = "";
+  picker.innerHTML = '<option value="">全局默认与限制</option>' + state.personas.map(p =>
+    `<option value="${esc(p.id)}">${esc(p.displayName || p.name || p.id)}</option>`).join("");
+  picker.value = state.behaviorId;
+  enhanceNativeSelect(picker);
+  const id = state.behaviorId;
+  $("tab-voice").classList.toggle("editing-role", !!id);
+  $("behaviorHint").textContent = id
+    ? "仅修改所选角色。未单独设置的项目跟随全局，保存后跨设备生效。"
+    : "在左侧选择角色，分别设置声线、表达和主动推送。全局限制对所有角色生效。";
+  for (const row of $("pwaPersonaVoicesList").querySelectorAll("[data-pv-persona]")) {
+    row.hidden = row.dataset.pvPersona !== id;
+  }
+  if (!id) return;
+  const draft = state.pwaDraft;
+  const defaults = draft.expression;
+  const role = defaults.personas?.[id] || {};
+  const value = { ...defaults, ...role };
+  const choice = (key, title, entries, selected) =>
+    `<label class="field">${title}<select data-behavior="${key}">${entries.map(([v,label]) =>
+      `<option value="${v}" ${v === selected ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
+  const range = (key,title) =>
+    `<label class="expr-slider-block"><span class="row between"><span class="expr-label">${title}</span>
+      <output class="expr-val-pill">${Number(value[key])}%</output></span>
+      <input type="range" min="0" max="100" step="1" data-behavior="${key}" value="${Number(value[key])}"></label>`;
+  const head = (title,keys) => `<div class="row between"><strong>${title}</strong>
+    <span class="badge ${keys.some(k=>role[k]!==undefined) ? "topic" : ""}">${keys.some(k=>role[k]!==undefined) ? "已自定义" : "跟随全局"}</span>
+    <button type="button" class="btn-ghost btn-sm" data-reset-keys="${keys.join(",")}">恢复全局设置</button></div>`;
+  $("role-expression").innerHTML = head("角色表达",["stickerProbability","voiceAutoMode","voiceAutoProbability","stageDirectionLevel"]) +
+    range("stickerProbability","表情包触发概率") + range("voiceAutoProbability","自动朗读概率") +
+    `<div class="grid2">${choice("voiceAutoMode","语音朗读",[["manual","仅手动"],["always","每条朗读"],["probability","按概率"],["emotional","高情绪时按概率"]],value.voiceAutoMode)}
+    ${choice("stageDirectionLevel","动作描写",[["concise","克制"],["balanced","适中"],["vivid","丰富"]],value.stageDirectionLevel)}</div>
+    <div class="muted">朗读概率仅用于两种概率模式。设备端的手动播放偏好优先。独立概率按每轮抽取，抽中后模型仍可根据语境不发送。</div>`;
+  $("role-push").innerHTML = head("角色主动推送",["proactiveEnabled","proactiveDailyCap","cooldownMinutes","quietHoursStart","quietHoursEnd"]) +
+    `<div class="muted">全局${draft.webPush.enabled ? "已开启" : "已关闭"} · 每天共 ${defaults.proactiveDailyCap} 条 · 间隔至少 ${draft.webPush.cooldownMinutes} 分钟 · 勿扰 ${esc(defaults.quietHoursStart)}–${esc(defaults.quietHoursEnd)}</div>
+    ${choice("proactiveEnabled","定时主动消息",[["","跟随原有订阅"],["true","允许"],["false","关闭"]],String(role.proactiveEnabled ?? ""))}
+    <div class="grid2">
+    <label class="field">角色每日上限（条）<input type="number" min="0" max="5" data-behavior="proactiveDailyCap" value="${Number(value.proactiveDailyCap)}"></label>
+    <label class="field">最小间隔（分钟）<input type="number" min="0" max="1440" data-behavior="cooldownMinutes" value="${Number(role.cooldownMinutes ?? draft.webPush.cooldownMinutes)}"></label>
+    ${["quietHoursStart","quietHoursEnd"].map((k,i)=>`<label class="field">额外勿扰${i?"结束":"开始"}<input type="time" data-behavior="${k}" value="${esc(role[k] || "00:00")}"></label>`).join("")}
+    </div><div class="muted">以更严格的限制为准，额外勿扰起止相同表示不追加限制。只向手机端明确绑定此角色的设备发送。</div>`;
+  for (const pane of [$("role-expression"), $("role-push")]) {
+    enhanceAllNativeSelects(pane);
+    const update = (event) => {
+      const input = event.target;
+      const key = input.dataset.behavior;
+      if (!key) return;
+      const map = defaults.personas ||= {};
+      const entry = map[id] ||= {};
+      if (input.type === "range" || input.type === "number") {
+        if (input.value === "") delete entry[key];
+        else entry[key] = Math.min(Number(input.max),Math.max(0,Math.round(Number(input.value))));
+        if (input.type === "range") input.closest("label").querySelector("output").textContent = entry[key] + "%";
+      } else if (input.type === "time") {
+        for (const el of pane.querySelectorAll('input[type="time"]')) entry[el.dataset.behavior] = el.value || "00:00";
+      } else if (!input.value) delete entry[key];
+      else entry[key] = key === "proactiveEnabled" ? input.value === "true" : input.value;
+      markPwaDirty();
+      renderLiveCompanionPreview(false);
+      if (event.type === "change") {
+        const focused = document.activeElement === input;
+        renderBehaviorScope();
+        if (focused) pane.querySelector('[data-behavior="' + key + '"]')?.focus({ preventScroll: true });
+      }
+    };
+    pane.oninput = update;
+    pane.onchange = update;
+    pane.querySelector("[data-reset-keys]").onclick = e => {
+      const entry = defaults.personas?.[id];
+      if (entry) for (const key of e.currentTarget.dataset.resetKeys.split(",")) delete entry[key];
+      markPwaDirty();
+      renderBehaviorScope();
+      renderLiveCompanionPreview(false);
+    };
+  }
+}
+
+function initBehaviorScope() {
+  $("behaviorPersona").onchange = e => {
+    state.behaviorId = e.target.value;
+    renderBehaviorScope();
+    renderLiveCompanionPreview(false);
+  };
+  $("resetRoleVoice").onclick = () => {
+    delete state.pwaDraft.tts.personaVoices[state.behaviorId];
+    renderPersonaVoicesEditor();
+    renderBehaviorScope();
+    markPwaDirty();
+    renderLiveCompanionPreview(false);
+  };
+}
+
 function initVoiceAndExpressionEvents() {
+  initBehaviorScope();
   const dz = $("voiceAnalyzeDropzone");
   const input = $("voiceAnalyzeInput");
   if (dz && input) {
@@ -8900,7 +9022,7 @@ function initVoiceAndExpressionEvents() {
   const applyBaseStyle = () => {
     const r = state.voiceAnalyzeResult;
     if (!r?.ok) return;
-    if ($("pwaTtsBaseStyle") && r.baseStyle) $("pwaTtsBaseStyle").value = r.baseStyle;
+    if (r.baseStyle) applyStudioVoice({ baseStyle: r.baseStyle });
     markPwaDirty();
     renderLiveCompanionPreview(true);
     toast("已将反推气质填入基础声线风格（baseStyle）", "ok");
@@ -8908,7 +9030,7 @@ function initVoiceAndExpressionEvents() {
   const applyRemix = () => {
     const r = state.voiceAnalyzeResult;
     if (!r?.ok) return;
-    if ($("pwaTtsVoiceId") && r.recommendedPrebuilt) $("pwaTtsVoiceId").value = r.recommendedPrebuilt;
+    if (r.recommendedPrebuilt) applyStudioVoice({ voiceId: r.recommendedPrebuilt });
     if ($("pwaStudioMode")) $("pwaStudioMode").value = "remix";
     if ($("pwaStudioBaseVoice") && r.recommendedPrebuilt) $("pwaStudioBaseVoice").value = r.recommendedPrebuilt;
     if ($("pwaStudioPrompt") && r.remixInstruction) $("pwaStudioPrompt").value = r.remixInstruction;
@@ -8925,8 +9047,8 @@ function initVoiceAndExpressionEvents() {
   $("btnApplyVoiceAll")?.addEventListener("click", () => {
     const r = state.voiceAnalyzeResult;
     if (!r?.ok) return;
-    if ($("pwaTtsBaseStyle") && r.baseStyle) $("pwaTtsBaseStyle").value = r.baseStyle;
-    if ($("pwaTtsVoiceId") && r.recommendedPrebuilt) $("pwaTtsVoiceId").value = r.recommendedPrebuilt;
+    if (r.baseStyle) applyStudioVoice({ baseStyle: r.baseStyle });
+    if (r.recommendedPrebuilt) applyStudioVoice({ voiceId: r.recommendedPrebuilt });
     if ($("pwaStudioMode")) $("pwaStudioMode").value = "design";
     if ($("pwaStudioPrompt") && r.voiceDesignPrompt) $("pwaStudioPrompt").value = r.voiceDesignPrompt;
     if ($("pwaVoiceStudioWrap")) $("pwaVoiceStudioWrap").open = true;
@@ -8991,6 +9113,7 @@ function initVoiceAndExpressionEvents() {
   $("btnResetExpressionDefaults")?.addEventListener("click", () => {
     if (!state.pwaDraft) return;
     state.pwaDraft.expression = {
+      personas: state.pwaDraft.expression?.personas || {},
       stickerProbability: 45,
       voiceAutoMode: "manual",
       voiceAutoProbability: 60,
@@ -9011,15 +9134,18 @@ function initVoiceAndExpressionEvents() {
   $("tab-voice")?.addEventListener("input", (event) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
+    if (target.id === "behaviorPersona" || target.hasAttribute("data-behavior")) return;
     if (target.id === "voiceAnalyzeHint" || target.id === "voiceAnalyzeInput" || target.id === "exprStickerProb" || target.id === "exprVoiceProb") return;
     markPwaDirty();
-    if (target.id === "pwaTtsVoiceId" || target.id === "pwaTtsBaseStyle") {
+    if (target.hasAttribute("data-pv-field") || target.id === "pwaTtsVoiceId" || target.id === "pwaTtsBaseStyle") {
       renderLiveCompanionPreview(false);
     }
   });
   $("tab-voice")?.addEventListener("change", (event) => {
     const target = event.target;
     if (!(target instanceof HTMLElement)) return;
+    if (target.id === "behaviorPersona" || target.hasAttribute("data-behavior")) return;
+    if (target.hasAttribute("data-pv-field")) { markPwaDirty(); renderLiveCompanionPreview(false); return; }
     if (target.id === "voiceAnalyzeInput") return;
     if (target.id === "pwaTtsCredentialId") {
       const prof = getApiProfileById(target.value);
@@ -9171,6 +9297,10 @@ function initVoiceAndExpressionEvents() {
   $("btnCloneClipToQwen")?.addEventListener("click", async () => {
     if (!state.voiceAnalyzeFile?.base64) {
       toast("请先上传 3~15 秒清晰参考音频片段", "warn");
+      return;
+    }
+    if (state.behaviorId && $("pwaTtsProvider")?.value !== "qwen-tts") {
+      toast("请先在全局语音引擎中选择通义千问，再为该角色复刻。", "warn");
       return;
     }
     if ($("pwaTtsProvider") && $("pwaTtsProvider").value !== "qwen-tts") {

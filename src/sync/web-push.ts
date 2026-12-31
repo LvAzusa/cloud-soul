@@ -21,6 +21,7 @@ export interface DesktopStoredPushSubscription {
   keys: { p256dh: string; auth: string };
   deviceLabel?: string;
   personaId?: string;
+  personaIds?: string[];
   createdAt?: string;
   updatedAt?: string;
 }

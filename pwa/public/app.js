@@ -2281,7 +2281,12 @@ const TTS_RATE_OPTIONS = [1.0, 1.2, 0.8];
 let activeTtsAudio = null;
 let activeTtsObjectUrl = "";
 
-function voiceCapabilities() {
+function voiceCapabilities(speakerId) {
+  if (speakerId && state.vault?.defaultPlayback) {
+    const flags = state.vault.speakerPlayback?.[speakerId] || state.vault.defaultPlayback;
+    return { ...state.vault.voice, ttsEnabled: flags.ttsEnabled,
+      expression: { voiceAutoMode: flags.mode, voiceAutoProbability: flags.probability } };
+  }
   return state.vault?.voice || {
     ttsEnabled: false,
     ttsAutoPlay: false,
@@ -2293,8 +2298,8 @@ function voiceCapabilities() {
   };
 }
 
-function isTtsAutoPlayEffective() {
-  const cap = voiceCapabilities();
+function isTtsAutoPlayEffective(speakerId) {
+  const cap = voiceCapabilities(speakerId);
   if (!cap.ttsEnabled) return false;
   if (state.ttsAutoPlayOverride === "true") return true;
   if (state.ttsAutoPlayOverride === "false") return false;
@@ -2307,12 +2312,12 @@ const HIGH_EMOTION_VOICE_RE =
   /晚安|早安|心疼|抱抱|贴贴|亲亲|蹭|耳边|轻声|压低|脸红|害羞|傲娇|委屈|撒娇|喜欢你|想你|陪你|乖|哄|轻笑|偷笑|叹气|（[^（）]{2,40}）/;
 
 function shouldAutoPlayAssistantMessage(msg) {
-  if (!isTtsAutoPlayEffective()) return false;
+  if (!isTtsAutoPlayEffective(msg?.speakerPersonaId)) return false;
   const text = String(msg?.content || "").trim();
   if (!text) return false;
   // Local manual override "true" always plays.
   if (state.ttsAutoPlayOverride === "true") return true;
-  const expr = voiceCapabilities().expression;
+  const expr = voiceCapabilities(msg?.speakerPersonaId).expression;
   const mode = expr?.voiceAutoMode || "always";
   const prob = typeof expr?.voiceAutoProbability === "number" ? expr.voiceAutoProbability : 60;
   if (mode === "manual") return false;
@@ -2342,7 +2347,7 @@ function formatAudioSeconds(sec) {
 }
 
 function renderVoiceCapsule(msg, visibleText) {
-  const cap = voiceCapabilities();
+  const cap = voiceCapabilities(msg.speakerPersonaId);
   if (!cap.ttsEnabled) return "";
   const clean = String(visibleText || "").trim();
   if (!clean) return "";
@@ -2434,7 +2439,7 @@ function stopActiveTtsPlayback() {
 }
 
 async function fetchOrCacheTtsBlob(personaId, text) {
-  const cacheUrl = `${location.origin}/__tts_cache__/${encodeURIComponent(personaId || "default")}/${fnv1aHash(text)}`;
+  const cacheUrl = `${location.origin}/__tts_cache__/${encodeURIComponent(state.vault?.voiceRevision || "legacy")}/${encodeURIComponent(personaId || "default")}/${fnv1aHash(text)}`;
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(TTS_CACHE_NAME);
@@ -2532,9 +2537,25 @@ function ensureVoiceCapsuleMounted(msg) {
   if (el) bubble.insertAdjacentElement("afterend", el);
 }
 
+// Queue group speakers in completion order, without interrupting manual playback.
+let groupSpeech = Promise.resolve();
+function enqueueGroupSpeech(group, msg) {
+  if (!state.vault?.speakerPlayback?.[msg.speakerPersonaId]?.groupAuto || !shouldAutoPlayAssistantMessage(msg)) return;
+  groupSpeech = groupSpeech.then(async () => {
+    if (state.activeGroup !== group || state.chatMode !== "group" || state.ttsPlayingId ||
+        state.ttsLoadingId || !isTtsAutoPlayEffective(msg.speakerPersonaId)) return;
+    await toggleMessageTts(msg, { silentOnFail: true, group });
+    const audio = activeTtsAudio;
+    if (!audio || audio.ended || audio.paused || state.ttsPlayingId !== msg.id) return;
+    await new Promise(resolve => {
+      for (const event of ["ended", "pause", "error", "emptied"]) audio.addEventListener(event, resolve, { once: true });
+    });
+  }).catch(() => {});
+}
+
 async function toggleMessageTts(msg, opts = {}) {
   if (!msg || !msg.id) return;
-  const cap = voiceCapabilities();
+  const cap = voiceCapabilities(msg.speakerPersonaId);
   if (!cap.ttsEnabled) {
     if (!opts.silentOnFail) showToast("尚未启用云端语音，请在桌面端控制台配置声音引擎");
     return;
@@ -2562,6 +2583,7 @@ async function toggleMessageTts(msg, opts = {}) {
     if (state.ttsLoadingId !== msg.id) return;
     state.ttsLoadingId = "";
 
+    if (opts.group && (state.activeGroup !== opts.group || state.chatMode !== "group" || !isTtsAutoPlayEffective(msg.speakerPersonaId))) return;
     if (!result.ok) {
       updateVoiceCapsuleDom(msg.id);
       if (!opts.silentOnFail) {
@@ -2659,7 +2681,8 @@ function syncVoiceUiControls() {
   if (group) group.hidden = !cap.ttsEnabled;
   if (toggle) toggle.checked = isTtsAutoPlayEffective();
   if (sub) {
-    const provLabel = cap.ttsProvider === "openai-tts" ? "OpenAI 兼容 TTS" : "Gemini 3.8 TTS";
+    const provLabel = cap.ttsProvider === "openai-tts" ? "OpenAI 兼容 TTS"
+      : cap.ttsProvider === "qwen-tts" ? "通义千问 TTS" : "Gemini TTS";
     const emoLabel =
       cap.ttsEmotionMode === "llm"
         ? "LLM 精细导演"
@@ -2675,7 +2698,10 @@ function syncVoiceUiControls() {
           : expr?.voiceAutoMode === "always"
             ? "每条自动朗读"
             : "手动点击播放";
-    sub.textContent = `${provLabel} · ${emoLabel} · ${triggerLabel}`;
+    const local = state.ttsAutoPlayOverride;
+    const reset = document.getElementById("followRoleVoice");
+    if (reset) reset.hidden = local !== "true" && local !== "false";
+    sub.textContent = [provLabel, emoLabel, local === "true" ? "本机始终朗读" : local === "false" ? "本机仅手动" : triggerLabel].join(" · ");
   }
 }
 
@@ -7153,9 +7179,15 @@ function setupEvents() {
     renderAll();
   });
 
+  document.getElementById("followRoleVoice")?.addEventListener("click", () => {
+    state.ttsAutoPlayOverride = null;
+    storageSet("cs_tts_autoplay", "");
+    syncVoiceUiControls();
+  });
   document.getElementById("chkVoiceAutoPlay")?.addEventListener("change", (e) => {
     state.ttsAutoPlayOverride = e.target.checked ? "true" : "false";
     storageSet("cs_tts_autoplay", state.ttsAutoPlayOverride);
+    syncVoiceUiControls();
     showToast(e.target.checked ? "已开启 AI 回复自动朗读" : "已关闭自动朗读（仍可手动点击播放）");
   });
 
@@ -8290,19 +8322,28 @@ function renderMobilePolicies(srv) {
   const root = document.getElementById("policyControls");
   if (!root) return;
   const devices = (Array.isArray(srv.devices) ? srv.devices : []).map((d) => {
-    const p = state.personas.find((item) => item.id === d.personaId);
-    return `<div>${escapeHtml(d.deviceLabel)} · ${escapeHtml(p?.displayName || d.personaId || "未绑定，需重新确认")}</div>`;
+    const ids = d.personaIds || (d.personaId ? [d.personaId] : []);
+    const names = ids.map(id => state.personas.find(p => p.id === id)?.displayName || id);
+    return `<div>${escapeHtml(d.deviceLabel)} · ${escapeHtml(names.join("、") || "未绑定，需重新确认")}</div>`;
   }).join("");
   root.innerHTML = `<strong>已订阅设备与人设</strong>${devices || "<small>暂无订阅</small>"}
-    <button class="btn-secondary btn-sm" type="button" id="rebindPush">将本机绑定到当前人设</button>
+    <fieldset><legend>本机接收哪些角色的推送</legend>
+      ${state.personas.map(p => `<label><input type="checkbox" data-push-role value="${escapeHtml(p.id)}"
+        ${(pushUiState.boundIds || [state.activePersonaId]).includes(p.id) ? "checked" : ""}>${escapeHtml(p.displayName || p.id)}</label>`).join("")}
+      <button class="btn-secondary btn-sm" type="button" id="rebindPush">保存本机角色订阅</button>
+    </fieldset>
     ${policyFields(srv.backgroundPolicy, Array.isArray(srv.endpoints) ? srv.endpoints : [], srv.privacyMode)}
     ${srv.canEditPolicies ? '<button class="btn-secondary" type="button" id="saveMobilePolicies">加密保存通知与后台权限</button>' :
       "<small>请从桌面启用 PWA 登录保护后再修改，或直接在桌面配置。</small>"}`;
   const rebind = root.querySelector("#rebindPush");
   rebind.disabled = !srv.vapidPublicKey || !("serviceWorker" in navigator && "PushManager" in window && "Notification" in window);
-  rebind.onclick = () => toggleWebPushSubscription(true);
+  rebind.onclick = () => {
+    const ids = [...root.querySelectorAll("[data-push-role]:checked")].map(el => el.value);
+    if (!ids.length || ids.length > 32) return showToast("请选择 1 至 32 个角色");
+    toggleWebPushSubscription(true, ids);
+  };
   if (!srv.canEditPolicies) {
-    root.querySelectorAll("input, select").forEach((el) => { el.disabled = true; });
+    root.querySelectorAll("input:not([data-push-role]), select").forEach((el) => { el.disabled = true; });
     return;
   }
   root.querySelector("#saveMobilePolicies").onclick = async (event) => {
@@ -8402,7 +8443,7 @@ async function loadPushStatus() {
     const res = await api("/api/push/status");
     if (res.ok) {
       pushUiState.server = await res.json();
-      renderMobilePolicies(pushUiState.server);
+      pushUiState.boundIds = null;
       renderPersonaPermissions();
     }
   } catch {
@@ -8413,14 +8454,21 @@ async function loadPushStatus() {
       const reg = await navigator.serviceWorker.ready;
       const existing = await reg.pushManager.getSubscription();
       pushUiState.localEndpoint = existing?.endpoint || "";
+      if (existing?.endpoint && crypto.subtle) {
+        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(existing.endpoint));
+        const id = [...new Uint8Array(hash, 0, 8)].map(b => b.toString(16).padStart(2,"0")).join("");
+        const device = pushUiState.server?.devices?.find(d => d.id === id);
+        if (device) pushUiState.boundIds = device.personaIds || [device.personaId];
+      }
     }
   } catch {
     pushUiState.localEndpoint = "";
   }
+  if (pushUiState.server) renderMobilePolicies(pushUiState.server);
   renderPushSettingsUi();
 }
 
-async function toggleWebPushSubscription(enable) {
+async function toggleWebPushSubscription(enable, ids = [state.activePersonaId]) {
   if (pushUiState.busy) return;
   const srv = pushUiState.server;
   const chk = document.getElementById("chkPushSubscribe");
@@ -8455,7 +8503,8 @@ async function toggleWebPushSubscription(enable) {
         body: JSON.stringify({
           subscription: subJson,
           deviceLabel: label,
-          personaId: state.activePersonaId || undefined
+          personaId: ids[0],
+          personaIds: ids
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -9380,6 +9429,7 @@ async function sendGroupChatMessage(opts = {}) {
               msgObj.autoMemories = ev.autoMemories;
             }
             if (ev.ts) msgObj.ts = ev.ts;
+            enqueueGroupSpeech(group, msgObj);
           }
           if (state.groupStreaming) state.groupStreaming.activeMessageId = "";
           renderGroupFeed();

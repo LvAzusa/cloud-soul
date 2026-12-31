@@ -336,9 +336,43 @@ export function buildPushPayload(
   };
 }
 
-export function selectPushTargets<T extends { personaId?: string }>(all: T[], personaId?: string) {
+export interface PersonaBehavior {
+  stickerProbability?: number;
+  voiceAutoMode?: "manual" | "always" | "probability" | "emotional";
+  voiceAutoProbability?: number;
+  stageDirectionLevel?: "concise" | "balanced" | "vivid";
+  proactiveEnabled?: boolean;
+  proactiveDailyCap?: number;
+  cooldownMinutes?: number;
+  quietHoursStart?: string;
+  quietHoursEnd?: string;
+}
+
+// Sparse overrides: missing fields continue to track the global settings.
+export function normalizePersonaBehaviors(input: unknown): Record<string, PersonaBehavior> {
+  const result: Record<string, PersonaBehavior> = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return result;
+  for (const [id, raw] of Object.entries(input)) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id) || !raw || typeof raw !== "object") continue;
+    const b: PersonaBehavior = {};
+    for (const key of ["stickerProbability", "voiceAutoProbability", "proactiveDailyCap", "cooldownMinutes"] as const) {
+      const max = key === "proactiveDailyCap" ? 5 : key === "cooldownMinutes" ? 1440 : 100;
+      if (Number.isFinite(raw[key])) b[key] = Math.max(0, Math.min(max, Math.round(raw[key])));
+    }
+    if (["manual", "always", "probability", "emotional"].includes(raw.voiceAutoMode)) b.voiceAutoMode = raw.voiceAutoMode;
+    if (["concise", "balanced", "vivid"].includes(raw.stageDirectionLevel)) b.stageDirectionLevel = raw.stageDirectionLevel;
+    if (typeof raw.proactiveEnabled === "boolean") b.proactiveEnabled = raw.proactiveEnabled;
+    for (const key of ["quietHoursStart", "quietHoursEnd"] as const) {
+      if (typeof raw[key] === "string" && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(raw[key])) b[key] = raw[key];
+    }
+    if (Object.keys(b).length) result[id] = b;
+  }
+  return result;
+}
+
+export function selectPushTargets<T extends { personaId?: string; personaIds?: string[] }>(all: T[], personaId?: string) {
   return {
-    targets: all.filter((s) => Boolean(personaId) && s.personaId === personaId),
+    targets: all.filter((s) => !!personaId && !!s.personaId && (Array.isArray(s.personaIds) ? s.personaIds.includes(s.personaId) && s.personaIds.includes(personaId) : s.personaId === personaId)),
     needsRebind: all.filter((s) => !s.personaId).length
   };
 }
@@ -376,12 +410,14 @@ export function normalizeBackgroundPolicy(raw?: Partial<BackgroundModelPolicy>):
 /** A delayed Gone response must not delete a refreshed or rebound subscription. */
 export function sameSubscription(a: SubscriptionIdentity, b: SubscriptionIdentity) {
   return a.id === b.id && a.endpoint === b.endpoint && a.personaId === b.personaId &&
+    JSON.stringify(a.personaIds) === JSON.stringify(b.personaIds) &&
     a.updatedAt === b.updatedAt && a.keys?.p256dh === b.keys?.p256dh && a.keys?.auth === b.keys?.auth;
 }
 interface SubscriptionIdentity {
   id: string;
   endpoint: string;
   personaId?: string;
+  personaIds?: string[];
   updatedAt?: string;
   keys: { p256dh: string; auth: string };
 }

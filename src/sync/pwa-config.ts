@@ -1,4 +1,4 @@
-import { canonicalJson, normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../types.js";
+import { normalizePersonaBehaviors, type PersonaBehavior, canonicalJson, normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../types.js";
 export type { BackgroundModelPolicy, BackgroundPurpose } from "../types.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -187,6 +187,7 @@ export type PwaVoiceAutoMode = "manual" | "always" | "probability" | "emotional"
 export type PwaAutoMemorySensitivity = "low" | "medium" | "high";
 
 export interface PwaExpressionConfig {
+  personas?: Record<string, PersonaBehavior>;
   stickerProbability: number;
   voiceAutoMode: PwaVoiceAutoMode;
   voiceAutoProbability: number;
@@ -1685,6 +1686,7 @@ export function buildUpdatedPwaRuntimeConfig(
     rawMemSens === "low" || rawMemSens === "medium" ? rawMemSens : "high";
 
   const expression: PwaExpressionConfig = {
+    personas: normalizePersonaBehaviors(updateExpr?.personas ?? existingExpr.personas),
     stickerProbability: boundedNumber(
       updateExpr?.stickerProbability,
       boundedNumber(existingExpr.stickerProbability, defaultExpr.stickerProbability, 0, 100),
@@ -1971,6 +1973,7 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
           ? raw.autoMemorySensitivity
           : "high";
       return {
+        personas: normalizePersonaBehaviors(raw?.personas),
         stickerProbability: boundedNumber(raw?.stickerProbability, def.stickerProbability, 0, 100),
         voiceAutoMode: mode,
         voiceAutoProbability: boundedNumber(raw?.voiceAutoProbability, def.voiceAutoProbability, 0, 100),

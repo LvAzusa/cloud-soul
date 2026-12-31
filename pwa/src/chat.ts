@@ -686,6 +686,14 @@ export function extractStickerCatalog(
   return out;
 }
 
+// Roll once per reply (not per streaming chunk or retry). Keep legacy prompt-only defaults.
+export function stickerChanceForTurn(config: PwaRuntimeConfig, id: string, group = false, random = Math.random): number {
+  const rate = config.expression?.personas?.[id]?.stickerProbability;
+  if (rate !== undefined) return random() * 100 < rate ? 100 : 0;
+  const fallback = resolveExpressionConfig(config).stickerProbability;
+  return group ? Math.min(fallback, 35) : fallback;
+}
+
 export function buildStickerInstruction(
   catalog: StickerCatalogItem[],
   stickerProbability = 45
@@ -1721,14 +1729,15 @@ export async function streamCompatibleChat(
       ? contextWindow.windowMessages
       : fullIncomingHistory.slice(-MAX_CONTEXT_WINDOW_MESSAGES);
 
-  const expression = resolveExpressionConfig(config);
-  const stickerList = extractStickerCatalog(vault.assets);
+  const expression = resolveExpressionConfig(config, vault.persona.id);
+  const chance = stickerChanceForTurn(config, vault.persona.id);
+  const stickerList = chance ? extractStickerCatalog(vault.assets) : [];
   const stickerCatalog = new Map(stickerList.map((item) => [item.id, item]));
   const outfitSection = buildOutfitPromptSection(options?.outfit, vault.assets);
   const dailyStatusSection = buildDailyStatusPromptSection(options?.dailyStatus);
   const socialLinksSection = buildSocialLinksHintSection(options?.socialGraph, options?.personaNameMap);
   const recentGroupsSection = buildRecentGroupDigestsSection(options?.recentGroupDigests);
-  const stickerSection = buildStickerInstruction(stickerList, expression.stickerProbability);
+  const stickerSection = buildStickerInstruction(stickerList, chance);
 
   const autoMemory = resolveAutoMemoryPermission(
     vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled

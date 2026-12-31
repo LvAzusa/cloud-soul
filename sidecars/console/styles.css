@@ -3636,6 +3636,17 @@ button:active:not(:disabled),
   border-color: rgba(var(--accent-rgb), 0.34);
 }
 
+.behavior-scope { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.behavior-scope label.field { flex: 1 1 180px; }
+.behavior-scope .muted { flex: 2 1 220px; }
+#tab-voice:not(.editing-role) .role-panel,
+#tab-voice.editing-role .global-panel,
+#tab-voice [data-pv-persona][hidden] { display: none; }
+.role-panel .expr-slider-block { padding: 6px 0; }
+.role-panel .row > .badge { margin-right: auto; }
+.role-panel .grid2 { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.preview-voice-capsule .mono { overflow-wrap: anywhere; }
+
 /* Modular Voice Mini-Console Switcher */
 .voice-module-bar {
   position: relative;

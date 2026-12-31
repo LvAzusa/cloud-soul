@@ -2254,6 +2254,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           id: s.id,
           deviceLabel: s.deviceLabel || "移动设备",
           personaId: s.personaId || null,
+          personaIds: s.personaIds || (s.personaId ? [s.personaId] : []),
           updatedAt: s.updatedAt || s.createdAt || null
         }))
       });

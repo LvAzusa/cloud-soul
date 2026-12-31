@@ -32,6 +32,7 @@ export interface StoredPushSubscription {
   deviceLabel?: string;
   userAgent?: string;
   personaId?: string;
+  personaIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -39,6 +40,7 @@ export interface StoredPushSubscription {
 export interface PushDeliveryState {
   dateKey: string;
   sentToday: number;
+  byPersona?: Record<string, { sentToday: number; lastPushAt?: string }>;
   lastPushAt?: string;
   lastPersonaId?: string;
   lastSessionId?: string;
@@ -511,6 +513,8 @@ export async function listPushSubscriptions(
         ...(typeof r.deviceLabel === "string" && r.deviceLabel ? { deviceLabel: r.deviceLabel } : {}),
         ...(typeof r.userAgent === "string" && r.userAgent ? { userAgent: r.userAgent } : {}),
         ...(typeof r.personaId === "string" && r.personaId ? { personaId: r.personaId } : {}),
+        ...(Array.isArray(r.personaIds) ? { personaIds: r.personaIds.filter((id): id is string =>
+          typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) } : {}),
         createdAt: typeof r.createdAt === "string" ? r.createdAt : new Date().toISOString(),
         updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : ""
       });
@@ -547,6 +551,7 @@ export async function upsertPushSubscription(
     deviceLabel?: string;
     userAgent?: string;
     personaId?: string;
+    personaIds?: string[];
   }
 ): Promise<{ subscription: StoredPushSubscription; total: number }> {
   const id = await subscriptionIdForEndpoint(input.endpoint);
@@ -560,6 +565,7 @@ export async function upsertPushSubscription(
       ...(input.deviceLabel ? { deviceLabel: input.deviceLabel } : prev?.deviceLabel ? { deviceLabel: prev.deviceLabel } : {}),
       ...(input.userAgent ? { userAgent: input.userAgent.slice(0, 180) } : prev?.userAgent ? { userAgent: prev.userAgent } : {}),
       ...(input.personaId ? { personaId: input.personaId } : prev?.personaId ? { personaId: prev.personaId } : {}),
+      ...((input.personaIds?.length ?? 0) > 1 ? { personaIds: input.personaIds } : {}),
       createdAt: prev?.createdAt || now,
       updatedAt: now
     };
@@ -601,9 +607,22 @@ export async function readPushDeliveryState(
       storedDate === today && typeof raw.sentToday === "number" && Number.isFinite(raw.sentToday)
         ? Math.max(0, Math.round(raw.sentToday))
         : 0;
+    const byPersona: NonNullable<PushDeliveryState["byPersona"]> = {};
+    if (raw.byPersona && typeof raw.byPersona === "object") {
+      for (const [id, entry] of Object.entries(raw.byPersona)) {
+        if (!entry || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) continue;
+        byPersona[id] = {
+          sentToday: storedDate === today && Number.isFinite(entry.sentToday) ? Math.max(0, entry.sentToday) : 0,
+          ...(typeof entry.lastPushAt === "string" ? { lastPushAt: entry.lastPushAt } : {})
+        };
+      }
+    } else if (typeof raw.lastPersonaId === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(raw.lastPersonaId)) {
+      byPersona[raw.lastPersonaId] = { sentToday, lastPushAt: typeof raw.lastPushAt === "string" ? raw.lastPushAt : undefined };
+    }
     return {
       dateKey: today,
       sentToday,
+      byPersona,
       ...(typeof raw.lastPushAt === "string" && raw.lastPushAt ? { lastPushAt: raw.lastPushAt } : {}),
       ...(typeof raw.lastPersonaId === "string" && raw.lastPersonaId ? { lastPersonaId: raw.lastPersonaId } : {}),
       ...(typeof raw.lastSessionId === "string" && raw.lastSessionId ? { lastSessionId: raw.lastSessionId } : {}),
@@ -664,6 +683,7 @@ export interface ProactivePushGateResult {
 
 export function evaluateProactivePushGate(params: {
   config: PwaRuntimeConfig;
+  personaId?: string;
   subscriptionsCount: number;
   deliveryState: PushDeliveryState;
   lastActivityAtMs?: number | null;
@@ -697,7 +717,21 @@ export function evaluateProactivePushGate(params: {
     return { eligible: false, reason: "quiet_hours" };
   }
 
+  const id = params.personaId;
+  const role = id ? params.config.expression?.personas?.[id] : undefined;
+  const stats = id ? params.deliveryState.byPersona?.[id] : undefined;
   const cooldownMs = webPush.cooldownMinutes * 60_000;
+  const roleCooldown = Math.max(cooldownMs, (role?.cooldownMinutes ?? 0) * 60_000);
+  if (role) {
+    if (role.proactiveEnabled === false) return { eligible: false, reason: "persona_disabled" };
+    const count = params.deliveryState.dateKey === today ? stats?.sentToday ?? 0 : 0;
+    if (count >= (role.proactiveDailyCap ?? expr.proactiveDailyCap)) return { eligible: false, reason: "persona_daily_cap" };
+    if (role.quietHoursStart && role.quietHoursEnd &&
+        isWithinQuietHours(nowMs, webPush.timezoneOffsetMinutes, role.quietHoursStart, role.quietHoursEnd))
+      return { eligible: false, reason: "persona_quiet_hours" };
+    if (stats?.lastPushAt && nowMs - Date.parse(stats.lastPushAt) < roleCooldown)
+      return { eligible: false, reason: "persona_cooldown" };
+  }
   if (params.deliveryState.lastPushAt) {
     const lastPushMs = Date.parse(params.deliveryState.lastPushAt);
     if (Number.isFinite(lastPushMs) && nowMs - lastPushMs < cooldownMs) {
@@ -705,7 +739,7 @@ export function evaluateProactivePushGate(params: {
     }
   }
   if (typeof params.lastActivityAtMs === "number" && Number.isFinite(params.lastActivityAtMs)) {
-    if (nowMs - params.lastActivityAtMs < cooldownMs) {
+    if (nowMs - params.lastActivityAtMs < roleCooldown) {
       return { eligible: false, reason: "recent_chat_cooldown" };
     }
   }

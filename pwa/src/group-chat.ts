@@ -31,6 +31,7 @@ import {
   buildExpressionStyleSection,
   buildOutfitPromptSection,
   buildStickerInstruction,
+  stickerChanceForTurn,
   extractDelta,
   extractMessageContent,
   extractStickerCatalog,
@@ -425,7 +426,8 @@ export function buildGroupMemberSystemPrompt(
   group: PwaGroupSession,
   allMembers: GroupMemberInput[],
   config: PwaRuntimeConfig,
-  requestEnabled?: boolean
+  requestEnabled?: boolean,
+  stickerChance = stickerChanceForTurn(config, speaker.personaId, true)
 ): string {
   const { persona } = speaker.vault;
   const selfName = persona.displayName || persona.name;
@@ -471,12 +473,12 @@ export function buildGroupMemberSystemPrompt(
     sections.push(`## 你对在场群成员的主观印象与关系\n${linkLines.join("\n")}`);
   }
 
-  const expression = resolveExpressionConfig(config);
+  const expression = resolveExpressionConfig(config, persona.id);
   const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(persona, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled;
   sections.push(buildExpressionStyleSection(expression, autoMemory, persona.autoMemory));
 
   const stickerList = extractStickerCatalog(speaker.vault.assets);
-  const stickerSec = buildStickerInstruction(stickerList, Math.min(expression.stickerProbability, 35));
+  const stickerSec = buildStickerInstruction(stickerList, stickerChance);
   if (stickerSec) sections.push(stickerSec);
 
   const outfitSec = buildOutfitPromptSection(speaker.outfit, speaker.vault.assets);
@@ -764,14 +766,15 @@ export async function streamGroupChat(
           const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(
             member.vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
           ).effectiveEnabled;
-          const systemPrompt = buildGroupMemberSystemPrompt(member, group, descriptors, config, body.autoMemoryEnabled);
+          const chance = stickerChanceForTurn(config, pid, true);
+          const systemPrompt = buildGroupMemberSystemPrompt(member, group, descriptors, config, body.autoMemoryEnabled, chance);
           const upstreamMessages = buildGroupUpstreamMessages(
             systemPrompt,
             pid,
             workingHistory,
             body.localTime
           );
-          const stickerItems = extractStickerCatalog(member.vault.assets);
+          const stickerItems = chance ? extractStickerCatalog(member.vault.assets) : [];
           const stickerCatalog = new Map(stickerItems.map((s) => [s.id, s]));
           const stickerAliasMap = new Map(stickerItems.map((s) => [s.code.toLowerCase(), s.id]));
           const memoryFilter = new MemoryTagFilter(autoMemory);

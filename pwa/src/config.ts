@@ -1,4 +1,4 @@
-import { normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../../src/types.ts";
+import { normalizePersonaBehaviors, type PersonaBehavior, normalizeBackgroundPolicy, pushPrivacyMode, type BackgroundModelPolicy, type PushPrivacyMode } from "../../src/types.ts";
 export type { BackgroundModelPolicy, BackgroundPurpose } from "../../src/types.ts";
 /**
  * CloudSoul PWA runtime configuration (shared contract with desktop `src/sync/pwa-config.ts`).
@@ -122,6 +122,7 @@ export type PwaVoiceAutoMode = "manual" | "always" | "probability" | "emotional"
 export type PwaAutoMemorySensitivity = "low" | "medium" | "high";
 
 export interface PwaExpressionConfig {
+  personas?: Record<string, PersonaBehavior>;
   stickerProbability: number;
   voiceAutoMode: PwaVoiceAutoMode;
   voiceAutoProbability: number;
@@ -520,6 +521,7 @@ export function normalizePwaRuntimeConfig(input: unknown): PwaRuntimeConfig {
   };
   const expression: PwaExpressionConfig | undefined = exprRaw
     ? {
+        personas: normalizePersonaBehaviors(exprRaw.personas),
         stickerProbability: boundedNumber(exprRaw.stickerProbability, 45, 0, 100),
         voiceAutoMode:
           exprVoiceMode === "always" ||
@@ -900,8 +902,9 @@ export function listEndpointSummaries(config: PwaRuntimeConfig): RedactedEndpoin
   }));
 }
 
-export function resolveExpressionConfig(config: PwaRuntimeConfig): PwaExpressionConfig {
-  const expr = config.expression;
+export function resolveExpressionConfig(config: PwaRuntimeConfig, personaId?: string): PwaExpressionConfig {
+  const override = personaId && config.expression?.personas?.[personaId];
+  const expr = override ? { ...config.expression, ...override } : config.expression;
   return {
     stickerProbability: expr ? boundedNumber(expr.stickerProbability, 45, 0, 100) : 45,
     voiceAutoMode:
@@ -969,8 +972,8 @@ export function resolvePersonaTtsConfig(
 }
 
 /** Secret-free voice, expression & push capability flags exposed to authenticated PWA clients. */
-export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVoiceCapabilities {
-  const tts = config.tts;
+export function summarizeVoiceCapabilities(config: PwaRuntimeConfig, personaId?: string): RedactedVoiceCapabilities {
+  const tts = resolvePersonaTtsConfig(config.tts, personaId);
   const primaryConfigured = Boolean(tts?.apiKey?.trim());
   const fbType: PwaTtsFallbackType =
     tts?.fallback?.type === "gemini-tts" ||
@@ -987,7 +990,7 @@ export function summarizeVoiceCapabilities(config: PwaRuntimeConfig): RedactedVo
         : "gemini-tts";
   const emotionMode: PwaTtsEmotionMode =
     tts?.emotionMode === "llm" || tts?.emotionMode === "off" ? tts.emotionMode : "local";
-  const expression = resolveExpressionConfig(config);
+  const expression = resolveExpressionConfig(config, personaId);
   const webPush = resolveWebPushConfig(config);
   const pushReady = Boolean(webPush.vapidPublicKey && webPush.vapidPrivateKeyJwk);
   return {
