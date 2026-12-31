@@ -1,6 +1,6 @@
 {
   "name": "cloud-soul-pwa",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "CloudSoul mobile/tablet PWA powered by Cloudflare Workers and R2.",
   "type": "module",

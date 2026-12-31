@@ -5567,6 +5567,7 @@ function markPwaDirty() {
     state.pwaDirty = true;
     updatePwaDirtyIndicator();
   }
+  refreshVoiceSummaries();
   renderPwaOnboarding();
 }
 
@@ -5676,7 +5677,8 @@ function capturePwaForm() {
     draft.tts.fallback.voiceId = String($("pwaTtsFallbackVoice")?.value || "").trim();
     const pvWrap = $("pwaPersonaVoicesList");
     if (pvWrap) {
-      const nextPv = {};
+      // A partially synced desktop may not have every cloud persona yet.
+      const nextPv = { ...draft.tts.personaVoices };
       pvWrap.querySelectorAll("[data-pv-persona]").forEach((row) => {
         const pid = row.dataset.pvPersona;
         const provider = row.querySelector('[data-pv-field="provider"]')?.value?.trim() || "";
@@ -5686,7 +5688,7 @@ function capturePwaForm() {
         const baseStyle = row.querySelector('[data-pv-field="baseStyle"]')?.value?.trim() || "";
         if (provider || credentialId || model || voiceId || baseStyle) {
           nextPv[pid] = { provider, credentialId, model, voiceId, baseStyle };
-        }
+        } else delete nextPv[pid];
       });
       draft.tts.personaVoices = nextPv;
     }
@@ -5885,6 +5887,38 @@ function renderPwaTtsAudioPreview(audioId, result) {
   }
 }
 
+function refreshVoiceSummaries() {
+  const host = $("pwaPersonaVoicesList");
+  const tts = state.pwaDraft?.tts;
+  if (!host || !tts) return;
+  const info = state.pwaInfo;
+  const source = !info ? "正在读取配置" : info.loadError ? "云端配置读取失败"
+    : !info.storageReady ? "未连接 R2" : !info.hasConfigKey ? "缺少 pwaConfigKey"
+    : !info.remoteExists ? "云端尚无配置" : "";
+  const status = host.querySelector("[data-voice-status]");
+  if (!status) return;
+  const map = tts.personaVoices || {};
+  const count = Object.values(map).filter(v => v.voiceId).length;
+  status.textContent = [source || "已读取云端配置", state.pwaDirty ? "当前为未保存草稿" : "",
+    !tts.enabled ? "语音未启用" : "", !source || state.pwaDirty ? "专属音色 " + count + " 个" : ""]
+    .filter(Boolean).join(" · ");
+  const unknown = source && !state.pwaDirty;
+  for (const row of host.querySelectorAll("[data-pv-persona]")) {
+    const ov = map[row.dataset.pvPersona] || {};
+    const badge = row.querySelector("[data-voice-badge]");
+    badge.textContent = unknown ? "待确认" : ov.voiceId ? "专属音色" : "全局音色";
+    badge.classList.toggle("topic", Boolean(!unknown && ov.voiceId));
+    const provider = ov.provider || tts.provider;
+    const name = {"qwen-tts":"通义千问","gemini-tts":"Gemini","openai-tts":"OpenAI"}[provider] || provider;
+    const summary = row.querySelector("[data-voice-summary]");
+    summary.textContent = unknown ? "暂时无法确认线上声线" :
+      [name, "模型 " + (ov.model || tts.model || "默认"), "音色 " + (ov.voiceId || tts.voiceId || "默认"),
+       ov.baseStyle ? "专属气质" : "", ov.credentialId ? "专属凭证" : ""].filter(Boolean).join(" · ");
+    const pin = row.querySelector("[data-voice-pin]");
+    pin.hidden = Boolean(unknown || ov.voiceId || ov.model || ov.provider || ov.credentialId || !tts.voiceId || !tts.model);
+  }
+}
+
 function renderPersonaVoicesEditor() {
   const host = $("pwaPersonaVoicesList");
   const draft = state.pwaDraft;
@@ -5895,15 +5929,22 @@ function renderPersonaVoicesEditor() {
     return;
   }
   const map = draft.tts.personaVoices || {};
-  host.innerHTML = personas
+  host.innerHTML = '<div class="muted" data-voice-status></div>' + personas
     .map((p) => {
       const ov = map[p.id] || {};
       return `
         <div class="item-card" data-pv-persona="${esc(p.id)}" style="padding:10px 12px;gap:8px">
           <div class="row between">
             <strong style="font-size:12.5px">${esc(p.displayName)} <span class="muted mono" style="font-size:11px">(${esc(p.id)})</span></strong>
-            <span class="badge ${ov.voiceId || ov.model ? "topic" : ""}">${ov.voiceId ? `专属：${esc(ov.voiceId)}` : "沿用全局主声线"}</span>
+            <div class="row">
+              <span class="badge" data-voice-badge></span>
+              <button type="button" class="btn-secondary btn-sm" data-voice-pin hidden
+                title="将当前全局服务商、模型和音色复制到角色草稿，凭证仍沿用全局">
+                ${uiIcon("bookmark")} 固定当前音色
+              </button>
+            </div>
           </div>
+          <div class="muted" data-voice-summary></div>
           <div class="grid3">
             <label class="field">服务商覆盖
               <select data-pv-field="provider">
@@ -5932,7 +5973,22 @@ function renderPersonaVoicesEditor() {
     })
     .join("");
   enhanceAllNativeSelects(host);
+  refreshVoiceSummaries();
 }
+
+$("pwaPersonaVoicesList")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-voice-pin]");
+  if (!btn || btn.hidden) return;
+  const row = btn.closest("[data-pv-persona]");
+  const tts = state.pwaDraft.tts;
+  for (const field of ["provider", "model", "voiceId"]) {
+    const input = row.querySelector(`[data-pv-field="${field}"]`);
+    input.value = tts[field];
+    if (field === "provider") syncNativeSelect(input);
+  }
+  markPwaDirty();
+  toast("已复制到草稿。保存并加密推送后生效，凭证仍沿用全局。", "ok");
+});
 
 function renderPwaTtsTestResult() {
   const holder = $("pwaTtsTestResult");
@@ -6587,6 +6643,8 @@ async function loadPwaConfig({ force = false } = {}) {
     }
     renderPwaConfig();
   } catch (err) {
+    state.pwaInfo = { ...state.pwaInfo, loadError: err.message || "读取失败" };
+    refreshVoiceSummaries();
     const badge = $("pwaStatusBadge");
     if (badge) {
       badge.textContent = "读取失败";
