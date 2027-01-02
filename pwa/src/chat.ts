@@ -900,7 +900,7 @@ export function buildExpressionStyleSection(
   if (emojiPolicy === "ban") {
     lines.push("- 系统 Emoji：严格禁止在正文里使用任何系统彩色 Emoji（如 ✨🐾🍵☁️😊）；优先靠语气词或表情包传情。");
   } else if (emojiPolicy === "minimal") {
-    lines.push("- 系统 Emoji：默认不要使用系统彩色 Emoji（连续多轮里极偶尔在情绪特别浓烈时才允许用 1 个），严禁句尾双拼 Emoji（如 ✨🐾、🍵✨），也绝不要连续多条重复同一个颜文字；优先用表情包传情。");
+    lines.push("- 系统 Emoji：绝大多数消息保持纯文字，严禁句尾双拼装饰 Emoji（如 ✨🐾、🍵✨、☁️✨）及连续复读同一颜文字；仅在语境刚好戳中时极偶尔单用 1 个中文聊天常用 Emoji（如吐槽 😅、亲昵 ❤️、看戏 👀），优先用表情包传情。");
   } else {
     lines.push("- 系统 Emoji：可按语境自然点缀，但不要每条结尾重复同一组符号。");
   }
