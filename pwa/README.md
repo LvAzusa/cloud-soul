@@ -1,39 +1,40 @@
 # CloudSoul PWA (Cloudflare Workers + R2)
 
-Mobile & tablet Progressive Web App for **CloudSoul** (`per-persona-v2` vault), running as a single Cloudflare Worker with Static Assets + R2 Binding.
+Mobile & tablet Progressive Web App for **CloudSoul v0.5.0** (`per-persona-v2` vault), running as a single Cloudflare Worker with Static Assets, R2 Binding, and a Cron trigger (`*/30 * * * *`).
 
-Phase 1B aligns the PWA with the desktop Sidecar Console while keeping the phone's permissions deliberately narrow: **all destructive / high-risk mutations must be confirmed on the desktop** through the R2 secondary-approval queue.
+The PWA shares the same R2 bucket as the desktop Sidecar Console while keeping mobile permissions deliberately narrow: **all destructive or high-risk mutations must be confirmed on the desktop** through the R2 multi-stage CAS approval queue.
 
 ## Features
 
-- **Encrypted runtime config (R2 hot update)**: decrypts `<VAULT_PREFIX>/pwa/runtime-config.enc.json` with WebCrypto AES-256-GCM using the shared desktop KDF. Caches decrypted config for 30s in the isolate; `POST /api/config/refresh` forces a reload. Falls back to `.dev.vars` when `PWA_CONFIG_KEY` is unset, the object is missing, or decryption fails (`/api/health` reports `configSource: "r2" | "env"` and a secret-free `configError`).
-- **Password auth + instant remote logout**: supports the desktop salted hash `SHA-256("cloud-soul-pwa-pw-v1:" + salt + ":" + password.trim())`, HMAC-signed `HttpOnly` session cookies (30 days) that embed `v: authVersion`. When the desktop bumps `authVersion` (password change / 「一键全员下线」) old cookies are rejected after a forced config re-read.
-- **Resilient multi-endpoint LLM router**: primary → fallbacks, per-endpoint retry with exponential backoff on configurable status codes (default `[429, 502, 503, 504]`) and timeouts/network errors before any text delta, per-endpoint cooldown, optional client endpoint switch when `allowClientModelSwitch` is true. SSE status events (`retrying` / `fallback` / `connected`) drive a live status strip.
-- **Partial-output protection**: once a delta is visible, errors never erase text — the PWA emits `partial_error` and the chat offers 「继续生成」 / 「换备用重试」.
-- **Rich chat**: multi-session manager per persona, model endpoint selector, safe Markdown (XSS-escaped, fenced code with copy), per-message copy / regenerate / edit & resend, multimodal vision attachments (canvas-resized ≤1280px JPEG/WebP; choose/camera or pick from Gallery), optional "同时存入资源库", AI 提炼手记 (`POST /api/chat/summarize-memory`), automatic `<cloud_soul_memory>` proposals stripped cleanly from the stream, and cross-device handoff.
-- **Journal (手记)**: card / day-grouped timeline toggle, layer chips, 自主回忆 filter, show-archived toggle, realtime search, newest/oldest sort, create & edit modal with linked-asset picker, clickable linked thumbnails, and 「申请归档」 (approval only).
-- **Gallery (资源库)**: grid / list toggle, search, tag chips, upload modal (browser generates a ~25KB WebP thumb; worker SHA-256 dedupes), lightbox with 下载原图 / 编辑摘要标签 / 申请设为头像 / 申请归档.
-- **Status tab**: persona details & switcher, endpoint list, pending approval queue with 撤回申请, runtime config source/error, refresh config, refresh vault, lock/logout.
-- **iPhone & iPad ready**: standalone meta, safe-area insets, responsive sidebar/bottom-tab layout.
+- **Encrypted runtime config (R2 hot update)**: decrypts `<VAULT_PREFIX>/pwa/runtime-config.enc.json` with WebCrypto AES-256-GCM using the shared desktop KDF. Caches decrypted config for 30s per isolate; `POST /api/config/refresh` forces a reload, and `POST /api/config/policies` lets authorized mobile clients update non-secret policy fields while preserving secrets and rejecting stale versions. Falls back to `.dev.vars` when `PWA_CONFIG_KEY` is unset, the object is missing, or decryption fails (`/api/health` reports `configSource: "r2" | "env"` and a secret-free `configError`).
+- **Password auth + instant remote logout**: supports the desktop salted hash `SHA-256("cloud-soul-pwa-pw-v1:" + salt + ":" + password.trim())` and HMAC-signed `HttpOnly` session cookies (`cs_session`, 30 days) embedding `v: authVersion`. Raw-password Bearer auth is intentionally rejected so bumping `authVersion` (password change / 「一键全员下线」) revokes old sessions cleanly.
+- **Resilient multi-endpoint LLM router**: primary → fallbacks, per-endpoint retry with exponential backoff on configurable status codes (default `[429, 502, 503, 504]`) and timeouts/network errors before any text delta, per-endpoint cooldown, and optional client endpoint switching when `allowClientModelSwitch` is enabled. Once a delta is visible, `partial_error` preserves streamed output and offers 「继续生成」 / 「换备用重试」.
+- **Cloud sessions & token-efficient chat**: multi-session manager per persona stored in R2 (`pwa/sessions/<personaId>/`, 30 active cap, ETag CAS updates, rolling summary via `POST /api/sessions/:id/summarize`), prefix-cache friendly system prompts, historical image stripping (retaining the last 3 user turns with asset summaries), safe Markdown, vision attachments (canvas-resized ≤1280px), `<cloud_soul_memory>` proposals (gated by unified `resolveAutoMemoryPermission`), `<sticker:id>` / `S#` short codes, AI 提炼手记 (`POST /api/chat/summarize-memory`), and cross-device handoff with AI summary (`POST /api/chat/summarize-handoff`) and status lifecycle (`POST /api/handoff/status`).
+- **Nebula Message Hub & multi-persona group chat (PWA-only)**: multi-persona group chats (`pwa/groups/`), monotonic `seq` and `historyEpoch`, two-stage message loading, rolling group summaries, custom group avatars, 3×2 bubble action sheet, directed per-persona relationship graph (`social-links.json` v2 with per-edge CAS, lock/unlock, and `source`), and auto-summarized memories & social links.
+- **Voice & expression studio (TTS / STT)**: pure cloud API `POST /api/tts` (Gemini TTS, Alibaba DashScope Qwen3-TTS, and OpenAI-compatible TTS with failover, local/LLM emotion director, and PCM→WAV wrapping) and `POST /api/stt` transcription. Supports global defaults plus **per-persona voice, auto-playback, and expression overrides (v0.5.0)**.
+- **Proactive Web Push**: pure WebCrypto RFC 8291 (`aes128gcm`) + RFC 8292 (`VAPID ES256`) delivery with Worker Cron (`*/30 * * * *`) scheduling. Supports explicit multi-persona device subscriptions (`personaIds`), global quiet hours and daily quotas, **per-persona proactive enablement / daily cap / cooldown / quiet-hours overrides (v0.5.0)**, and privacy modes (`private`, `persona_only`, `preview`).
+- **Gallery v2 & companion atmosphere**: A+B categorized library (`wardrobe`, `stickers`, and custom categories via `/api/gallery/config`), sticker mood studio, multimodal AI classification (`/api/assets/classify`), outfit linkage (`/api/outfit`), cached daily status (`/api/daily-status`), ~25 KB WebP thumbnails with SHA-256 dedupe, and clickable memory↔asset links.
+- **Lightweight projections & Liquid Glass UI**: fast 1-GET boot via `pwa/index/personas.json`, `pwa/projections/<personaId>/overview.json`, and `pwa/approvals/index.json`, with `POST /api/projections/rebuild` on demand. Ships the same 6 theme presets as the desktop console (`ethereal`, `studio`, `editorial`, `neon`, `hydrogen`, `carbon`), unified linear SVG icons, and iPhone/iPad standalone safe-area polish.
 
-## Permission boundaries (Phase 1B)
+## Permission boundaries
 
-The PWA Worker intentionally has **no direct archive/delete endpoints** for memories, assets or personas.
+The PWA Worker intentionally has **no direct archive/delete endpoints** for memories, assets, or personas.
 
 | Mobile action | API | How it takes effect |
 | --- | --- | --- |
-| Create / edit memory | `POST /api/memories` | Appends `memory.upsert`; `archived` is never settable (`archived: true` → 400). |
-| Upload asset | `POST /api/assets` (multipart; feature-gated) | Writes immutable blob / thumb + `asset.register`. Deduped by SHA-256. |
-| Edit asset metadata | `PATCH /api/assets/:id` | Appends `asset.update`; rejects `archived`. |
-| Handoff to desktop | `POST /api/handoff` (feature-gated) | Writes `personas/<id>/handoff.json`. |
-| Archive memory / asset, set avatar, update/delete persona | `POST /api/approvals` | Creates pending `pwa/approvals/req-<ulid>.json` for the desktop to approve or reject. |
+| Create / edit memory | `POST /api/memories` | Appends `memory.upsert`; `archived` is never settable (`archived: true` → 400). Automatic/core writes obey unified grant checks. |
+| Upload asset | `POST /api/assets` (multipart; feature-gated) | Writes immutable blob / thumb + `asset.register`. Deduped by SHA-256; magic-byte sniffed. |
+| Edit asset metadata / category | `PATCH /api/assets/:id` | Appends `asset.update`; rejects `archived`. |
+| Update outfit / gallery config / social links | `PUT/DELETE /api/outfit`, `/api/gallery/config`, `/api/social-links` | Persists persona-scoped JSON state with validation and ETag CAS where applicable. |
+| Handoff to desktop | `POST /api/handoff`, `POST /api/handoff/status` | Writes or completes/reactivates `personas/<id>/handoff.json`. |
+| Archive memory / asset, set avatar, update/delete persona | `POST /api/approvals` | Creates pending `pwa/approvals/req-<ulid>.json` for desktop CAS resolution. |
 | Withdraw own pending request | `DELETE /api/approvals/:id` | Marks `status: "cancelled"` (never deletes the audit object). |
 
-Approval files match desktop `PwaApprovalRequest` (`id`, `personaId`, `action`, `targetId`, `targetTitle`, `targetMeta?`, `reason?`, `payload?`, `status`, `requestedByDevice`, `requestedAt`, resolved fields). Allowed actions: `memory.archive`, `asset.archive`, `asset.set_avatar`, `persona.update`, `persona.delete`. Duplicate pending requests for the same `(personaId, action, targetId)` are deduplicated.
+Approval requests match desktop `PwaApprovalRequest` (`pending`, `applying`, `local_applied`, `sync_pending`, `approved`, `rejected`, `cancelled`, `needs_review`). Allowed actions: `memory.archive`, `asset.archive`, `asset.set_avatar`, `persona.update`, `persona.delete`. Duplicate pending requests for the same `(personaId, action, targetId)` are deduplicated.
 
 ### Secrets never leave the Worker
 
-`/api/health` and `/api/vault` expose only redacted endpoint summaries `{ id, name, model, isPrimary, enabled }` plus feature flags. They never return `apiKey`, `baseUrl`, `passwordHash`, `passwordSalt` or `PWA_CONFIG_KEY`.
+`/api/health` and `/api/vault` expose only redacted endpoint summaries, capability flags, and safe per-persona playback flags. They never return `apiKey`, `baseUrl`, `passwordHash`, `passwordSalt`, `vapidPrivateKeyJwk`, or `PWA_CONFIG_KEY`. Background tasks (`proactive`, `daily_status`, `rolling_summary`, `group_director`, `group_summary`, `social_evolution`, `dreaming`) enforce explicit endpoint allowlists, context consent flags, and a shared daily UTC call budget.
 
 ## API overview
 
@@ -42,18 +43,29 @@ Approval files match desktop `PwaApprovalRequest` (`id`, `personaId`, `action`, 
 | `GET /api/health` | Public status: config source, secret-free config error, redacted endpoints, auth state. |
 | `POST /api/auth/login` / `POST /api/auth/logout` | Password session sign-in / cookie clear. |
 | `POST /api/config/refresh` | Force re-read + decrypt runtime config (bypass 30s cache). |
-| `GET /api/personas` | Persona summaries. |
-| `GET /api/vault?personaId=&includeArchived=0\|1` | persona, memories, assets, handoff, approvals, endpoints, features, counts. |
+| `POST /api/config/policies` | Update non-secret policy settings in encrypted R2 config (version-checked). |
+| `GET /api/personas` | Persona summaries (reads directory projection when available). |
+| `POST /api/projections/rebuild` | Rebuild derived `pwa/index/personas.json` & overview projections. |
+| `GET /api/vault?personaId=&includeArchived=0\|1` | Persona, memories, assets, handoff, approvals, endpoints, playback flags, features, counts. |
+| `GET /api/social-hub` | Lightweight multi-persona Message Hub overview (directory + groups + projections). |
+| `GET/POST /api/social-links`, `POST /api/social-links/auto-summarize` | Read/mutate directed `social-links.json` v2 edges or AI-summarize relationship updates. |
+| `GET/POST /api/groups`, `GET/PATCH/DELETE /api/groups/:id` | Multi-persona group CRUD & metadata management. |
+| `POST /api/groups/:id/chat`, `POST /api/groups/:id/summarize-memory` | Group chat SSE relay and memory proposal extraction. |
+| `GET /api/groups/avatars/:sha256`, `POST/DELETE /api/groups/:id/avatar` | Read or manage custom group avatars. |
+| `GET /api/sessions`, `GET/PUT/DELETE /api/sessions/:id`, `POST /api/sessions/:id/summarize` | Cloud session CRUD & rolling summary generation. |
 | `POST /api/chat` | SSE chat: `status`, `reasoning`, `delta`, `memory_proposal`, `partial_error`, `done`, `error`. |
-| `POST /api/chat/summarize-memory` | Non-streaming JSON memory proposal via the same router. |
-| `POST /api/memories` | Create (no `id`) or edit (`id` present). |
-| `POST /api/assets` | Multipart upload: `file`, optional `thumb`, `personaId`, `summary`, `tags`, `filename` (max 15MB). |
-| `PATCH /api/assets/:id` | Edit `summary`, `tags`, `linkedMemoryIds`. |
+| `POST /api/chat/summarize-memory`, `POST /api/chat/summarize-handoff` | Non-streaming journal or cross-device handoff proposals via the LLM router. |
+| `POST /api/tts`, `POST /api/stt` | Cloud TTS synthesis (with emotion director & failover) and STT transcription. |
+| `POST /api/memories` | Create (no `id`) or edit (`id` present) a memory item. |
+| `GET/PUT /api/gallery/config`, `POST /api/assets/classify` | Gallery custom categories / sticker moods CRUD and AI asset classification. |
+| `POST /api/assets`, `PATCH /api/assets/:id` | Multipart upload (max 15 MB, SHA-256 dedupe) and metadata/category edits. |
 | `GET /api/assets/:personaId/:sha256/thumb\|blob` | Asset media (thumbnail falls back to original blob). |
-| `GET/POST /api/handoff?personaId=` | Read / write `SessionHandoff` JSON. |
-| `GET/POST /api/approvals`, `DELETE /api/approvals/:id` | List (newest first) / create pending request / cancel own pending request. |
+| `GET/PUT/DELETE /api/outfit`, `GET /api/daily-status` | Persona outfit state and cached daily status schedule. |
+| `GET/POST /api/handoff`, `POST /api/handoff/status` | Read/write `SessionHandoff` and update active/completed status. |
+| `GET/POST /api/approvals`, `DELETE /api/approvals/:id` | List (newest first, index-accelerated), create pending request, or cancel own pending request. |
+| `GET /api/push/status`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`, `POST /api/push/test` | Web Push status, multi-persona subscription management, and quick/AI test delivery. |
 
-Chat request body: `{ personaId?, messages: [{ role, content, images?: [{ dataUrl }] }], endpointId?, localTime?, autoMemoryEnabled? }`. Vision accepts up to 4 images per message (png/jpeg/webp/gif base64 data URLs, bounded size); they are mapped to OpenAI-compatible `content: [{type:"text",text},{type:"image_url",image_url:{url}}]`.
+Chat request body: `{ personaId?, messages: [{ role, content, images?: [{ dataUrl }] }], endpointId?, localTime?, autoMemoryEnabled?, handoffContext? }`. Vision accepts up to 4 images per message (png/jpeg/webp/gif base64 data URLs, bounded size); they are mapped to OpenAI-compatible `content: [{type:"text",text},{type:"image_url",image_url:{url}}]`.
 
 SSE events emitted by the router:
 
@@ -95,7 +107,7 @@ SSE events emitted by the router:
 
 ## Runtime configuration (desktop → R2)
 
-In the desktop Sidecar Console, configure the PWA runtime config (password, primary + fallback LLM endpoints, retry policy, feature flags) with a `pwaConfigKey`. The desktop writes the AES-256-GCM envelope to `<VAULT_PREFIX>/pwa/runtime-config.enc.json`.
+In the desktop Sidecar Console, configure the PWA runtime config (password, primary + fallback LLM endpoints, retry policy, TTS/STT, expression, per-persona voice/expression/push overrides, Web Push VAPID keys, background model policies, and feature flags) with a `pwaConfigKey`. The desktop writes the AES-256-GCM envelope to `<VAULT_PREFIX>/pwa/runtime-config.enc.json`.
 
 Set the same master key in the Worker:
 
@@ -128,13 +140,13 @@ When `PWA_CONFIG_KEY` is unset, the R2 object is missing, or decryption fails, t
 1. Click **Deploy to Cloudflare Workers**, then sign in and authorize GitHub / Cloudflare.
 2. Follow the wizard to create or bind an R2 bucket as `VAULT_BUCKET` (check `bucket_name` and `VAULT_PREFIX` in `wrangler.jsonc` if you use an existing bucket).
 3. Open the deployed Worker in the Cloudflare dashboard → **Settings → Variables and Secrets**, and add the secret `PWA_CONFIG_KEY` with the same value as the local key generated by the desktop console.
-4. Open the Worker URL in the desktop console's **PWA** tab, run **线上体检**, save and push the encrypted runtime config, then scan the QR code on your phone.
+4. Open the Worker URL in the desktop console's **移动端 PWA** tab, run **线上体检**, save and push the encrypted runtime config, then scan the QR code on your phone.
 
 To update later, re-run the deploy flow from the same repository or connect the repository to Cloudflare Workers Builds for automatic deploys.
 
 ### Option 2: Deploy with Wrangler CLI
 
-1. Confirm `bucket_name` and `VAULT_PREFIX` in `wrangler.jsonc`.
+1. Confirm `bucket_name`, `VAULT_PREFIX`, and `triggers.crons` (`["*/30 * * * *"]`) in `wrangler.jsonc`.
 2. Set production secrets (never stored in code or git):
 
    ```powershell
@@ -152,6 +164,7 @@ To update later, re-run the deploy flow from the same repository or connect the 
 ## Notes / limits
 
 - Worker-side retry safety clamp: `retryCount ≤ 10`, per-wait ≤ 10s, cooldown ≤ 10min, timeout ≤ 120s.
-- Image uploads are capped at 15MB; thumbs at 2MB; chat attachments are canvas-resized to ≤1280px on the client before sending.
+- Image uploads are capped at 15 MB; thumbs at 2 MB; chat attachments are canvas-resized to ≤1280px on the client before sending.
+- Cloud sessions retain up to 30 active sessions per persona and strip historical base64 images beyond the last 3 user turns.
 - `POST /api/memories` with `id` preserves `createdAt`; editing archived memories is rejected.
-- `npm test` uses Node ≥ 22.18 / 24 native TypeScript type stripping (no build step) and native WebCrypto to verify the Node-encrypted envelope decrypts through `pwa/src/config.ts`, salted password verification, `authVersion` session invalidation, and the 503→fallback SSE router.
+- `npm test` uses Node ≥ 22.18 / 24 native TypeScript type stripping (no build step) and native WebCrypto to verify the encrypted config envelope, salted password/authVersion revocation, failover SSE router, cloud sessions, gallery v2, TTS/STT, Web Push RFC 8291/VAPID, multi-persona group chat, social graph v2 CAS, and v0.5.0 per-persona policies.
