@@ -656,6 +656,7 @@ export class VaultStore {
     displayName?: string;
     description?: string;
     systemPrompt: string;
+    chatSystemPrompt?: string | null;
     anchorSummary?: string;
     avatarAssetId?: string | null;
     tags?: string[];
@@ -712,12 +713,19 @@ export class VaultStore {
         : input.avatarAssetId === null || input.avatarAssetId === ""
           ? undefined
           : input.avatarAssetId;
+    const resolvedChatPrompt =
+      input.chatSystemPrompt === undefined
+        ? existing?.chatSystemPrompt
+        : input.chatSystemPrompt === null || input.chatSystemPrompt.trim() === ""
+          ? undefined
+          : input.chatSystemPrompt.trim();
     const card: PersonaCard = {
       id,
       name: input.name.trim(),
       displayName: (input.displayName || input.name).trim(),
       description: (input.description || "").trim(),
       systemPrompt: input.systemPrompt,
+      ...(resolvedChatPrompt ? { chatSystemPrompt: resolvedChatPrompt } : {}),
       anchorSummary: resolvedAnchor,
       ...(resolvedAvatar ? { avatarAssetId: resolvedAvatar } : {}),
       tags: input.tags ?? existing?.tags ?? [],
@@ -810,6 +818,7 @@ export class VaultStore {
       displayName: existing.displayName,
       description: existing.description,
       systemPrompt: existing.systemPrompt,
+      chatSystemPrompt: existing.chatSystemPrompt,
       anchorSummary: existing.anchorSummary,
       avatarAssetId,
       tags: existing.tags,
@@ -909,6 +918,7 @@ export class VaultStore {
       displayName: snap.displayName,
       description: snap.description,
       systemPrompt: snap.systemPrompt,
+      chatSystemPrompt: snap.chatSystemPrompt ?? null,
       anchorSummary: snap.anchorSummary,
       avatarAssetId: snap.avatarAssetId,
       tags: snap.tags

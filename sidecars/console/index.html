@@ -743,10 +743,11 @@
               <div class="grid2">
                 <div class="expr-seg-block">
                   <span class="expr-label">括号动作细腻度</span>
-                  <div class="seg-control seg-3" id="exprStageGroup" role="radiogroup" aria-label="括号动作细腻度">
-                    <button type="button" class="seg-btn" data-expr-stage="concise">精简克制</button>
-                    <button type="button" class="seg-btn active" data-expr-stage="balanced">自然平衡</button>
-                    <button type="button" class="seg-btn" data-expr-stage="vivid">细腻生动</button>
+                  <div class="seg-control" id="exprStageGroup" role="radiogroup" aria-label="括号动作细腻度">
+                    <button type="button" class="seg-btn active" data-expr-stage="none">纯聊天</button>
+                    <button type="button" class="seg-btn" data-expr-stage="concise">极少轻描</button>
+                    <button type="button" class="seg-btn" data-expr-stage="balanced">自然平衡</button>
+                    <button type="button" class="seg-btn" data-expr-stage="vivid">小剧场</button>
                   </div>
                 </div>
                 <div class="expr-seg-block">
@@ -756,6 +757,36 @@
                     <button type="button" class="seg-btn" data-expr-memory="medium">适中</button>
                     <button type="button" class="seg-btn active" data-expr-memory="high">高敏温柔</button>
                   </div>
+                </div>
+              </div>
+
+              <div class="grid2" style="margin-top:8px">
+                <div class="expr-seg-block">
+                  <span class="expr-label">消息气泡节奏</span>
+                  <div class="seg-control seg-2" id="exprCadenceGroup" role="radiogroup" aria-label="消息气泡节奏">
+                    <button type="button" class="seg-btn active" data-expr-cadence="burst">自然连发</button>
+                    <button type="button" class="seg-btn" data-expr-cadence="single">单条消息</button>
+                  </div>
+                </div>
+                <div class="expr-seg-block">
+                  <span class="expr-label">回复篇幅偏好</span>
+                  <div class="seg-control seg-3" id="exprLengthGroup" role="radiogroup" aria-label="回复篇幅偏好">
+                    <button type="button" class="seg-btn" data-expr-length="short">简短轻快</button>
+                    <button type="button" class="seg-btn active" data-expr-length="medium">自然适中</button>
+                    <button type="button" class="seg-btn" data-expr-length="free">自由展开</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="expr-seg-block" style="margin-top:8px">
+                <div class="row between">
+                  <span class="expr-label">系统 Emoji 控制</span>
+                  <span class="muted" style="font-size:11px">优先用表情包传情，减少每句末尾刷系统 Emoji</span>
+                </div>
+                <div class="seg-control seg-3" id="exprEmojiGroup" role="radiogroup" aria-label="系统 Emoji 控制">
+                  <button type="button" class="seg-btn" data-expr-emoji="ban">完全禁用</button>
+                  <button type="button" class="seg-btn active" data-expr-emoji="minimal">克制极少</button>
+                  <button type="button" class="seg-btn" data-expr-emoji="allow">自由使用</button>
                 </div>
               </div>
             </div>

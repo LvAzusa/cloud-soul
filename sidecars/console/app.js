@@ -2680,8 +2680,12 @@ function openPersonaEditorModal(card = null) {
         <textarea id="epAnchor" style="min-height:64px">${esc(card?.anchorSummary || "")}</textarea>
       </label>
       <label class="field">
-        <span class="row between"><span>完整人设 Prompt 正文 *</span><span id="epCount" class="muted"></span></span>
-        <textarea id="epPrompt" style="min-height:200px">${esc(card?.systemPrompt || "")}</textarea>
+        <span class="row between"><span>完整人设 Prompt 正文 *（桌面工作 + 通用兜底）</span><span id="epCount" class="muted"></span></span>
+        <textarea id="epPrompt" style="min-height:190px">${esc(card?.systemPrompt || "")}</textarea>
+      </label>
+      <label class="field">
+        <span class="row between"><span>手机 PWA 聊天专用精简人设（可选，留空自动使用完整人设）</span><span id="epChatCount" class="muted"></span></span>
+        <textarea id="epChatPrompt" style="min-height:120px" placeholder="可放 500–800 字高纯度性格、称呼与聊天节奏（剥离桌面工作准则，大幅提升轻量模型沉浸感）">${esc(card?.chatSystemPrompt || "")}</textarea>
       </label>
     `,
     footerHtml: `
@@ -2691,11 +2695,16 @@ function openPersonaEditorModal(card = null) {
     onMount: (body, footer) => {
       const promptEl = body.querySelector("#epPrompt");
       const countEl = body.querySelector("#epCount");
+      const chatPromptEl = body.querySelector("#epChatPrompt");
+      const chatCountEl = body.querySelector("#epChatCount");
       const updateCount = () => {
         const len = promptEl.value.length;
         countEl.textContent = `${len} 字符 · ≈ ${Math.ceil(len * 0.65)} Tokens`;
+        const cLen = chatPromptEl.value.trim().length;
+        chatCountEl.textContent = cLen > 0 ? `${cLen} 字符 · ≈ ${Math.ceil(cLen * 0.65)} Tokens` : "未设置（回退完整人设）";
       };
       promptEl.addEventListener("input", updateCount);
+      chatPromptEl.addEventListener("input", updateCount);
       updateCount();
 
       footer.querySelector("#epCancel").onclick = closeModal;
@@ -2713,6 +2722,7 @@ function openPersonaEditorModal(card = null) {
               tags: splitTags(body.querySelector("#epTags").value),
               anchorSummary: body.querySelector("#epAnchor").value || undefined,
               systemPrompt: promptEl.value,
+              chatSystemPrompt: chatPromptEl.value.trim() || null,
               autoMemory: card?.permission?.needsConfirmation && !body.querySelector("#epAutoEnabled").checked ? undefined : {
                 enabled: body.querySelector("#epAutoEnabled").checked,
                 sensitivity: body.querySelector("#epAutoSens").value,
@@ -5277,9 +5287,16 @@ function setPwaDraftFromPublic(config) {
           ? "always"
           : "manual",
       voiceAutoProbability: Math.max(0, Math.min(100, Math.round(Number(config?.expression?.voiceAutoProbability ?? 60)))),
-      stageDirectionLevel: ["concise", "balanced", "vivid"].includes(config?.expression?.stageDirectionLevel)
+      stageDirectionLevel: ["none", "concise", "balanced", "vivid"].includes(config?.expression?.stageDirectionLevel)
         ? config.expression.stageDirectionLevel
-        : "balanced",
+        : "none",
+      replyCadence: config?.expression?.replyCadence === "single" ? "single" : "burst",
+      replyLength: ["short", "medium", "free"].includes(config?.expression?.replyLength)
+        ? config.expression.replyLength
+        : "medium",
+      emojiPolicy: ["ban", "minimal", "allow"].includes(config?.expression?.emojiPolicy)
+        ? config.expression.emojiPolicy
+        : "minimal",
       autoMemorySensitivity: ["low", "medium", "high"].includes(config?.expression?.autoMemorySensitivity)
         ? config.expression.autoMemorySensitivity
         : "high",
@@ -5722,6 +5739,12 @@ function capturePwaForm() {
     if (activeVoiceMode) draft.expression.voiceAutoMode = activeVoiceMode;
     const activeStage = document.querySelector("#exprStageGroup .seg-btn.active")?.dataset?.exprStage;
     if (activeStage) draft.expression.stageDirectionLevel = activeStage;
+    const activeCadence = document.querySelector("#exprCadenceGroup .seg-btn.active")?.dataset?.exprCadence;
+    if (activeCadence) draft.expression.replyCadence = activeCadence;
+    const activeLength = document.querySelector("#exprLengthGroup .seg-btn.active")?.dataset?.exprLength;
+    if (activeLength) draft.expression.replyLength = activeLength;
+    const activeEmoji = document.querySelector("#exprEmojiGroup .seg-btn.active")?.dataset?.exprEmoji;
+    if (activeEmoji) draft.expression.emojiPolicy = activeEmoji;
     const activeMem = document.querySelector("#exprMemoryGroup .seg-btn.active")?.dataset?.exprMemory;
     if (activeMem) draft.expression.autoMemorySensitivity = activeMem;
     if ($("exprProactiveCap")) {
@@ -6854,7 +6877,10 @@ async function savePwaConfigFromForm() {
             stickerProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.stickerProbability) || 0))),
             voiceAutoMode: draft.expression.voiceAutoMode || "manual",
             voiceAutoProbability: Math.max(0, Math.min(100, Math.round(Number(draft.expression.voiceAutoProbability) || 0))),
-            stageDirectionLevel: draft.expression.stageDirectionLevel || "balanced",
+            stageDirectionLevel: draft.expression.stageDirectionLevel || "none",
+            replyCadence: draft.expression.replyCadence || "burst",
+            replyLength: draft.expression.replyLength || "medium",
+            emojiPolicy: draft.expression.emojiPolicy || "minimal",
             autoMemorySensitivity: draft.expression.autoMemorySensitivity || "high",
             proactiveDailyCap: Math.max(0, Math.min(5, Math.round(Number(draft.expression.proactiveDailyCap) || 0))),
             quietHoursStart: draft.expression.quietHoursStart || "23:30",
@@ -8238,7 +8264,10 @@ function syncExpressionControlsFromDraft() {
     stickerProbability: 45,
     voiceAutoMode: "manual",
     voiceAutoProbability: 60,
-    stageDirectionLevel: "balanced",
+    stageDirectionLevel: "none",
+    replyCadence: "burst",
+    replyLength: "medium",
+    emojiPolicy: "minimal",
     autoMemorySensitivity: "high",
     proactiveDailyCap: 2,
     quietHoursStart: "23:30",
@@ -8267,6 +8296,15 @@ function syncExpressionControlsFromDraft() {
   });
   document.querySelectorAll("#exprStageGroup .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.exprStage === expr.stageDirectionLevel);
+  });
+  document.querySelectorAll("#exprCadenceGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprCadence === (expr.replyCadence || "burst"));
+  });
+  document.querySelectorAll("#exprLengthGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprLength === (expr.replyLength || "medium"));
+  });
+  document.querySelectorAll("#exprEmojiGroup .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.exprEmoji === (expr.emojiPolicy || "minimal"));
   });
   document.querySelectorAll("#exprMemoryGroup .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.exprMemory === expr.autoMemorySensitivity);
@@ -8412,7 +8450,10 @@ function renderLiveCompanionPreview(pulse = false) {
     stickerProbability: 45,
     voiceAutoMode: "manual",
     voiceAutoProbability: 60,
-    stageDirectionLevel: "balanced",
+    stageDirectionLevel: "none",
+    replyCadence: "burst",
+    replyLength: "medium",
+    emojiPolicy: "minimal",
     autoMemorySensitivity: "high",
     proactiveDailyCap: 2,
     quietHoursStart: "23:30",
@@ -8424,16 +8465,22 @@ function renderLiveCompanionPreview(pulse = false) {
   expr.proactiveDailyCap = expr.proactiveEnabled === false || !state.pwaDraft?.webPush?.enabled
     ? 0 : Math.min(globalExpr.proactiveDailyCap, expr.proactiveDailyCap);
 
-  let stageLine = "（轻轻晃着猫耳，凑近屏幕眉眼弯弯地看向你）";
+  let stageLine = "";
   if (expr.stageDirectionLevel === "concise") {
     stageLine = "（微微歪头）";
+  } else if (expr.stageDirectionLevel === "balanced") {
+    stageLine = "（轻轻晃着猫耳，凑近屏幕眉眼弯弯地看向你）";
   } else if (expr.stageDirectionLevel === "vivid") {
     stageLine = "（耳朵尖微微发红，毛茸茸的大尾巴在身后开心地轻轻晃成一朵小扇子，凑近你压低声音）";
   }
   const replyText =
-    expr.stageDirectionLevel === "concise"
-      ? "嗯，声音和偏好我都记住啦，今晚也陪你把剩下的收尾做完。"
-      : "哼……新的声线和表达节奏本猫猫已经全部收好啦，不管在电脑还是手机上都会照着你喜欢的样子陪你哦～";
+    expr.stageDirectionLevel === "none"
+      ? expr.replyCadence === "burst"
+        ? "声线和偏好我都记好啦\n今晚准备先忙正事，还是先陪我聊会儿？"
+        : "声线和偏好我都记好啦，今晚准备先忙正事还是先聊会儿？"
+      : expr.stageDirectionLevel === "concise"
+        ? "嗯，声音和偏好我都记住啦，今晚也陪你把剩下的收尾做完。"
+        : "哼……新的声线和表达节奏我都收好啦，不管在电脑还是手机上都会照着你喜欢的样子陪你哦～";
 
   const sampleSticker = (state.assets || []).find(
     (a) => a.category === "stickers" && isImageAsset(a) && (a.hasThumb || a.cachedLocally)
@@ -8481,8 +8528,8 @@ function renderLiveCompanionPreview(pulse = false) {
       <span class="badge topic">Live</span>
     </div>
     <div class="preview-bubble${pulse ? " is-pulsing" : ""}">
-      <div class="preview-stage">${esc(stageLine)}</div>
-      <div>${esc(replyText)}</div>
+      ${stageLine ? `<div class="preview-stage">${esc(stageLine)}</div>` : ""}
+      <div>${esc(replyText).replace(/\n/g, "<br />")}</div>
       ${stickerHtml}
       <div class="preview-voice-capsule">
         <span class="preview-voice-dot">${uiIcon("play", 10)}</span>
@@ -8643,7 +8690,7 @@ function renderConsoleOverview() {
   const memCount = state.memories?.length ?? Number($("cntMemories")?.textContent || 0);
   const assetCount = state.assets?.length ?? Number($("cntAssets")?.textContent || 0);
   const stickerCount = (state.assets || []).filter((a) => a.category === "stickers").length;
-  const expr = state.pwaDraft?.expression || { stickerProbability: 45, voiceAutoMode: "manual", stageDirectionLevel: "balanced" };
+  const expr = state.pwaDraft?.expression || { stickerProbability: 45, voiceAutoMode: "manual", stageDirectionLevel: "none", replyCadence: "burst" };
   const tts = state.pwaDraft?.tts;
   const ttsModelLabel =
     tts?.model?.trim() ||
@@ -8698,7 +8745,7 @@ function renderConsoleOverview() {
       tab: "voice",
       icon: "sliders",
       title: "角色表达与概率控制",
-      badge: expr.stageDirectionLevel === "vivid" ? "细腻生动" : expr.stageDirectionLevel === "concise" ? "精简克制" : "自然平衡",
+      badge: expr.stageDirectionLevel === "vivid" ? "小剧场" : expr.stageDirectionLevel === "balanced" ? "自然平衡" : expr.stageDirectionLevel === "concise" ? "极少轻描" : "纯聊天",
       metric: `表情 ${expr.stickerProbability}%`,
       desc: `语音策略：${VOICE_MODE_HINTS[expr.voiceAutoMode] || "手动播放"} · 实时伴侣回复预览。`,
       foot: "调校表达偏好"
@@ -8869,10 +8916,13 @@ function renderBehaviorScope() {
   const head = (title,keys) => `<div class="row between"><strong>${title}</strong>
     <span class="badge ${keys.some(k=>role[k]!==undefined) ? "topic" : ""}">${keys.some(k=>role[k]!==undefined) ? "已自定义" : "跟随全局"}</span>
     <button type="button" class="btn-ghost btn-sm" data-reset-keys="${keys.join(",")}">恢复全局设置</button></div>`;
-  $("role-expression").innerHTML = head("角色表达",["stickerProbability","voiceAutoMode","voiceAutoProbability","stageDirectionLevel"]) +
+  $("role-expression").innerHTML = head("角色表达",["stickerProbability","voiceAutoMode","voiceAutoProbability","stageDirectionLevel","replyCadence","replyLength","emojiPolicy"]) +
     range("stickerProbability","表情包触发概率") + range("voiceAutoProbability","自动朗读概率") +
     `<div class="grid2">${choice("voiceAutoMode","语音朗读",[["manual","仅手动"],["always","每条朗读"],["probability","按概率"],["emotional","高情绪时按概率"]],value.voiceAutoMode)}
-    ${choice("stageDirectionLevel","动作描写",[["concise","克制"],["balanced","适中"],["vivid","丰富"]],value.stageDirectionLevel)}</div>
+    ${choice("stageDirectionLevel","括号动作",[["none","纯聊天（禁括号）"],["concise","极少轻描"],["balanced","自然平衡"],["vivid","小剧场"]],value.stageDirectionLevel)}</div>
+    <div class="grid2">${choice("replyCadence","消息气泡节奏",[["burst","自然连发"],["single","单条消息"]],value.replyCadence || "burst")}
+    ${choice("replyLength","回复篇幅",[["short","简短轻快"],["medium","自然适中"],["free","自由展开"]],value.replyLength || "medium")}</div>
+    ${choice("emojiPolicy","系统 Emoji 控制",[["ban","完全禁用"],["minimal","克制极少"],["allow","自由使用"]],value.emojiPolicy || "minimal")}
     <div class="muted">朗读概率仅用于两种概率模式。设备端的手动播放偏好优先。独立概率按每轮抽取，抽中后模型仍可根据语境不发送。</div>`;
   $("role-push").innerHTML = head("角色主动推送",["proactiveEnabled","proactiveDailyCap","cooldownMinutes","quietHoursStart","quietHoursEnd"]) +
     `<div class="muted">全局${draft.webPush.enabled ? "已开启" : "已关闭"} · 每天共 ${defaults.proactiveDailyCap} 条 · 间隔至少 ${draft.webPush.cooldownMinutes} 分钟 · 勿扰 ${esc(defaults.quietHoursStart)}–${esc(defaults.quietHoursEnd)}</div>
@@ -9101,6 +9151,33 @@ function initVoiceAndExpressionEvents() {
     renderLiveCompanionPreview(true);
   });
 
+  $("exprCadenceGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-cadence]");
+    if (!btn) return;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.replyCadence = btn.dataset.exprCadence;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprLengthGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-length]");
+    if (!btn) return;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.replyLength = btn.dataset.exprLength;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
+  $("exprEmojiGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-expr-emoji]");
+    if (!btn) return;
+    if (state.pwaDraft?.expression) state.pwaDraft.expression.emojiPolicy = btn.dataset.exprEmoji;
+    syncExpressionControlsFromDraft();
+    markPwaDirty();
+    renderLiveCompanionPreview(true);
+  });
+
   $("exprMemoryGroup")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-expr-memory]");
     if (!btn) return;
@@ -9117,7 +9194,10 @@ function initVoiceAndExpressionEvents() {
       stickerProbability: 45,
       voiceAutoMode: "manual",
       voiceAutoProbability: 60,
-      stageDirectionLevel: "balanced",
+      stageDirectionLevel: "none",
+      replyCadence: "burst",
+      replyLength: "medium",
+      emojiPolicy: "minimal",
       autoMemorySensitivity: "high",
       proactiveDailyCap: 2,
       quietHoursStart: "23:30",

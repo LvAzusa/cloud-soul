@@ -4048,6 +4048,9 @@ input[type="range"].glass-range::-moz-range-thumb {
 .seg-control.seg-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
+.seg-control.seg-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .seg-btn {
   border: 1px solid transparent;
   background: transparent;

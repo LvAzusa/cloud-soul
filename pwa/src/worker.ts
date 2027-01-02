@@ -145,7 +145,7 @@ export interface Env extends RuntimeConfigEnv {
   PWA_CONFIG_KEY?: string;
 }
 
-const SERVICE_VERSION = "0.5.0";
+const SERVICE_VERSION = "0.5.1";
 const MAX_LOGIN_BODY_BYTES = 4 * 1024;
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024;
@@ -292,6 +292,9 @@ function sanitizePersonaPayload(raw: Record<string, unknown>): Record<string, un
       const value = (raw[key] as string).trim();
       if (value) payload[key] = value.slice(0, 20000);
     }
+  }
+  if (typeof raw.chatSystemPrompt === "string") {
+    payload.chatSystemPrompt = raw.chatSystemPrompt.trim().slice(0, 20000);
   }
   if (Array.isArray(raw.tags)) {
     payload.tags = cleanStringList(raw.tags, 20, 40);

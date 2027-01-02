@@ -627,6 +627,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       displayName?: string;
       description?: string;
       systemPrompt: string;
+      chatSystemPrompt?: string | null;
       anchorSummary?: string;
       avatarAssetId?: string;
       tags?: string[];

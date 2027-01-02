@@ -2211,3 +2211,99 @@ test("v0.5 role drafts survive encryption, public projection and a legacy client
   assert.deepEqual(cleared.expression?.personas, {});
   assert.equal(cleared.tts?.personaVoices?.a.voiceId, "Kore");
 });
+
+test("v0.5.1 defaults stageDirectionLevel to none, preserves explicit balanced, and round-trips chatSystemPrompt & expression v2", async () => {
+  const base = createDefaultPwaRuntimeConfig();
+  assert.equal(base.expression?.stageDirectionLevel, "none");
+  assert.equal(base.expression?.replyCadence, "burst");
+  assert.equal(base.expression?.replyLength, "medium");
+  assert.equal(base.expression?.emojiPolicy, "minimal");
+
+  const updated = buildUpdatedPwaRuntimeConfig(
+    {
+      expression: {
+        stageDirectionLevel: "balanced",
+        replyCadence: "single",
+        replyLength: "short",
+        emojiPolicy: "ban",
+        personas: {
+          baizhouyue: {
+            stageDirectionLevel: "none",
+            replyCadence: "burst",
+            replyLength: "medium",
+            emojiPolicy: "minimal"
+          },
+          shirakimio: {
+            stageDirectionLevel: "concise",
+            replyCadence: "burst",
+            replyLength: "short",
+            emojiPolicy: "ban"
+          }
+        }
+      }
+    },
+    base,
+    { deviceId: "desktop-v051" }
+  );
+  const restored = decryptPwaRuntimeConfig(encryptPwaRuntimeConfig(updated, "v051-key"), "v051-key");
+  const redacted = redactPwaRuntimeConfig(restored);
+  assert.equal(redacted.expression.stageDirectionLevel, "balanced");
+  assert.equal(redacted.expression.replyCadence, "single");
+  assert.equal(redacted.expression.replyLength, "short");
+  assert.equal(redacted.expression.emojiPolicy, "ban");
+  assert.deepEqual(redacted.expression.personas?.baizhouyue, {
+    stageDirectionLevel: "none",
+    replyCadence: "burst",
+    replyLength: "medium",
+    emojiPolicy: "minimal"
+  });
+  assert.deepEqual(redacted.expression.personas?.shirakimio, {
+    stageDirectionLevel: "concise",
+    replyCadence: "burst",
+    replyLength: "short",
+    emojiPolicy: "ban"
+  });
+
+  // PersonaCard.chatSystemPrompt survives save, avatar change, approval update, and explicit clear.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-soul-v051-persona-"));
+  const store = new VaultStore(dir);
+  const storage = new InMemoryObjectStorage();
+  try {
+    const saved = store.savePersona({
+      id: "mio",
+      name: "白栖澪",
+      systemPrompt: "完整桌面与工作人设",
+      chatSystemPrompt: "精简手机陪伴人设"
+    });
+    assert.equal(saved.chatSystemPrompt, "精简手机陪伴人设");
+
+    const afterAvatar = store.setPersonaAvatar("mio", "ast-avatar-1");
+    assert.equal(afterAvatar.chatSystemPrompt, "精简手机陪伴人设");
+
+    const req = makeApproval("persona.update", "mio", "mio", "白栖澪", {
+      payload: { chatSystemPrompt: "审批更新后的手机精简人设" },
+      targetBaseVersion: afterAvatar.version
+    });
+    await writePwaApproval(storage, req);
+    await resolvePwaApprovalRequest({
+      requestId: req.id,
+      storage,
+      store,
+      deviceId: "desktop-v051",
+      decision: "approved",
+      sync: async () => replicate(store, storage)
+    });
+    assert.equal(store.getPersona("mio")?.chatSystemPrompt, "审批更新后的手机精简人设");
+
+    const clearedPrompt = store.savePersona({
+      id: "mio",
+      name: "白栖澪",
+      systemPrompt: "完整桌面与工作人设",
+      chatSystemPrompt: ""
+    });
+    assert.equal(clearedPrompt.chatSystemPrompt, undefined);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

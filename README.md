@@ -3,7 +3,7 @@
   <h1>CloudSoul · 云端人设与记忆资源库</h1>
   <p><strong>Bring your AI persona, memories, and assets across every device via S3.</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/version-0.5.0-7c5cff?style=flat-square" alt="Version 0.5.0" />
+    <img src="https://img.shields.io/badge/version-0.5.1-7c5cff?style=flat-square" alt="Version 0.5.1" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.5.0-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.5.0" />
     <img src="https://img.shields.io/badge/Cloudflare%20Workers-PWA-f38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers PWA" />
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -18,6 +18,7 @@
 
 ### 1. 独立人设库、工作区绑定与本机语气覆写
 - 支持全局默认人设、工作区独立绑定/禁用、历史版本快照回滚；控制台可自动发现 Antigravity 项目文件夹并过滤 scratch 临时目录。
+- **双轨人设卡（v0.5.1）**：支持在完整 `systemPrompt`（桌面工作与通用兜底）之外单独配置精简 `chatSystemPrompt`（手机 PWA 聊天专用，留空自动回退），把桌面工作准则与手机日常陪伴彻底解耦。
 - **羁绊与关系档案**（亲密度 `0–100`、关系称谓、心境与印象）随人设云端同步，支持通过 `persona_relationship_update` 自然演进。
 - **本机语气与称呼覆写**（原设 / 办公克制 / 居家贴贴 / 专注干练 / 深夜温柔 / 自定义）严格仅存本机，绝不上传云端。
 
@@ -35,7 +36,7 @@
 ### 4. 声线与表达工坊（TTS / STT）
 - 纯云端 API 驱动，支持 **Gemini TTS**、**阿里云 DashScope Qwen3-TTS** 与 **OpenAI 兼容 TTS**（含备用故障转移），以及基于多模态/音频接口的 **STT 语音转写**。
 - 支持情感导演模式（`emotionMode`）、参考音频声线分析、自定义音色设计与复刻（Qwen3-TTS VD/VC）及在线模型列表拉取。
-- **按人设独立管理（v0.5.0）**：保留全局默认配置，支持为不同人设独立覆盖音色、表达风格与语音触发策略，并在控制台直观展示每位人设当前生效的声线与置顶全局音色。
+- **按人设独立管理与沉浸表达（v0.5.0–v0.5.1）**：保留全局默认配置，支持为不同人设独立覆盖音色、表达风格、**4 档括号动作（默认 `纯聊天` 禁括号）**、自然多气泡连发、回复篇幅、系统 Emoji 控制与语音触发策略，并在控制台直观展示每位人设当前生效的声线与置顶全局音色。
 
 ### 5. 主动陪伴 Web Push
 - 内置纯 WebCrypto 实现的 **RFC 8291 (`aes128gcm`) + RFC 8292 (`VAPID ES256`)** Web Push 加密发送，零第三方推送中转依赖；移动端 Worker 通过 Cron（`*/30 * * * *`）定时调度。
@@ -60,8 +61,8 @@
 与桌面端共用同一个 S3/R2 Bucket（`per-persona-v2` 布局），以单个 Cloudflare Worker + Static Assets 提供手机与平板体验：
 
 - **Liquid Glass + 陪伴氛围界面**：完整适配 iPhone / iPad 独立主屏模式、安全区与动态状态栏色，内置同款 6 套主题预设。
-- **高可用对话与云端会话**：支持多模型主备路由、指数退避重试、冷却熔断、SSE 实时状态条与半途断流保护（`partial_error` 支持「继续生成」/「换备用重试」）；云端会话支持滚动摘要、图片剥离与版本化合并。
-- **星云消息中心与多人设群聊（PWA 端专属）**：支持多人设同群互动、单调 `seq` 与 `historyEpoch`、双阶段消息加载、3×2 气泡操作面板，以及按边 CAS 演进的社交关系图谱（`social-graph` v2，桌面控制台提供只读/管理与同步配合）。
+- **高可用对话、自然多气泡与抗漂移**：支持多模型主备路由、指数退避重试、冷却熔断、SSE 实时状态条与半途断流保护（`partial_error`）；支持自然多气泡短句连发（`bubble_break` / `bubbles[]`，不硬拆单句且支持情绪爆发连击）、`none` 档历史视图抗舞台剧风格传染，以及长按菜单一键「换短句无动作重说」止损；云端会话支持滚动摘要、图片剥离与版本化合并。
+- **星云消息中心与多人设群聊（PWA 端专属）**：支持多人设同群互动、在场成员公开简介注入防设定串台、角色节奏导演（`lead` / `riff` / `react` 主回应与短插嘴错落接力）、单调 `seq` 与 `historyEpoch`、双阶段消息加载、3×2 气泡操作面板，以及按边 CAS 演进的社交关系图谱（`social-graph` v2，桌面控制台提供只读/管理与同步配合）。
 - **语音、图库与手记协同**：内置 TTS/STT 语音互动、衣橱/表情包/壁纸联动、手记时间轴、画廊上传与分类浏览，并可接收主动 Web Push 提醒。
 - **一键部署流程**：
   1. 点击上方 **Deploy to Cloudflare** 按钮，授权 GitHub / Cloudflare，创建或绑定 R2 桶并保持绑定名为 `VAULT_BUCKET`。

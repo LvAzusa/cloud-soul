@@ -1588,6 +1588,38 @@ body.keyboard-open .app-shell::after {
   box-shadow: inset 0 1px 0 var(--glass-highlight), var(--glass-shadow);
 }
 
+.msg-bubble-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.msg-bubble-stack .assistant-bubble.is-burst-item {
+  border-radius: 6px 18px 18px 6px;
+  animation: burstBubblePop 0.22s var(--ease-spring) both;
+}
+
+.msg-bubble-stack .assistant-bubble.is-burst-item:first-child {
+  border-radius: 18px 18px 18px 6px;
+}
+
+.msg-bubble-stack .assistant-bubble.is-burst-item:last-child {
+  border-radius: 6px 18px 18px 5px;
+}
+
+@keyframes burstBubblePop {
+  from {
+    opacity: 0.35;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .msg-text {
   white-space: pre-wrap;
 }
@@ -8170,6 +8202,39 @@ html[data-theme="light"] .bubble-act-tile:hover {
 .bubble-act-tile .icon {
   width: 20px;
   height: 20px;
+}
+
+.bubble-act-strip {
+  grid-column: 1 / -1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.15s var(--ease-spring), background 0.16s ease, border-color 0.16s ease;
+}
+
+.bubble-act-strip:hover {
+  background: rgba(var(--accent-rgb), 0.2);
+  border-color: var(--accent);
+}
+
+.bubble-act-strip:active {
+  transform: scale(0.97);
+}
+
+.bubble-act-strip .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
 }
 
 .bubble-act-tile.is-accent {

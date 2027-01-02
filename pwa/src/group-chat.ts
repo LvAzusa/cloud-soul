@@ -23,6 +23,7 @@ import {
   type PwaRuntimeConfig
 } from "./config.ts";
 import {
+  BubbleSplitFilter,
   MemoryTagFilter,
   StickerTagFilter,
   buildAutoMemoryInstruction,
@@ -31,12 +32,16 @@ import {
   buildExpressionStyleSection,
   buildOutfitPromptSection,
   buildStickerInstruction,
+  postChatCompletionWithFallback,
   stickerChanceForTurn,
+  stripHistoricalStageDirections,
   extractDelta,
   extractMessageContent,
   extractStickerCatalog,
   formatCompactLocalTime,
   orderCandidateEndpoints,
+  type BubbleSplitOutput,
+  type ChatStyleHint,
   type IncomingChatImage,
   type IncomingChatSticker,
   type MemoryProposal
@@ -152,6 +157,27 @@ export interface GroupChatRequestBody {
   targetSpeakerId?: string;
   endpointId?: string;
   localTime?: string;
+  /** Optional per-request quick style override (e.g. concise retry without stage directions). */
+  styleHint?: ChatStyleHint;
+}
+
+export type GroupTurnRole = "lead" | "riff" | "react";
+
+export interface GroupSpeakerTurn {
+  personaId: string;
+  role: GroupTurnRole;
+}
+
+function assignFallbackRoles(ids: string[]): GroupSpeakerTurn[] {
+  return ids.map((personaId, index) => ({
+    personaId,
+    role: index === 0 ? "lead" : index === 1 ? "riff" : "react"
+  }));
+}
+
+function normalizeTurnRole(raw: unknown, index: number): GroupTurnRole {
+  if (raw === "lead" || raw === "riff" || raw === "react") return raw;
+  return index === 0 ? "lead" : index === 1 ? "riff" : "react";
 }
 
 interface TransientGroupImage extends PwaSessionImageRef {
@@ -292,7 +318,7 @@ function fallbackPickSpeakers(
  * - Otherwise asks an authorized background model using ONLY public member descriptors
  *   (NEVER `systemPrompt` or `anchorSummary`).
  */
-export async function pickGroupSpeakers(
+export async function pickGroupSpeakerTurns(
   config: PwaRuntimeConfig,
   group: PwaGroupSession,
   members: GroupMemberInput[],
@@ -304,11 +330,11 @@ export async function pickGroupSpeakers(
     signal?: AbortSignal;
   },
   fetchImpl: typeof fetch = globalThis.fetch
-): Promise<string[]> {
+): Promise<GroupSpeakerTurn[]> {
   const descriptors = members.map(toGroupMemberDescriptor);
   const validIds = new Set(descriptors.map((m) => m.personaId));
   if (options.targetSpeakerId && validIds.has(options.targetSpeakerId)) {
-    return [options.targetSpeakerId];
+    return [{ personaId: options.targetSpeakerId, role: "lead" }];
   }
   const maxSpeakers = Math.max(1, Math.min(3, group.maxSpeakersPerTurn || 2));
 
@@ -316,13 +342,13 @@ export async function pickGroupSpeakers(
     const mentioned = extractMentionedMemberIds(options.userContent, descriptors);
     if (mentioned.length > 0) {
       // Bound explicit @mentions to the hard 1..3 speaker budget.
-      return mentioned.slice(0, maxSpeakers);
+      return assignFallbackRoles(mentioned.slice(0, maxSpeakers));
     }
   }
 
   const lightEp = pickLightEndpoint(config, "group_director");
   if (!lightEp || descriptors.length <= 1) {
-    return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
+    return assignFallbackRoles(fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly)));
   }
 
   const rosterLines = descriptors.map((d) => {
@@ -342,13 +368,17 @@ export async function pickGroupSpeakers(
     [...history].reverse().find((m) => m.role === "assistant" && m.speakerPersonaId)?.speakerPersonaId || "";
 
   const directorSystem = [
-    "你是多人设群聊的发言导演，只负责决定接下来由哪 1 到 " + maxSpeakers + " 位成员按顺序发言。",
+    "你是多人设群聊的发言导演，只负责决定接下来由哪 1 到 " + maxSpeakers + " 位成员按顺序发言，以及各自的发言节奏角色。",
+    "角色说明：",
+    '- "lead"：本轮主回应（自然正面接话或抛新话题）。',
+    '- "riff"：紧接前一位后的短插嘴、接梗、吐槽或轻吃醋（不重复主话题开场白）。',
+    '- "react"：极短起哄、附和或情绪反应。',
     "规则：",
     `1. 从成员列表中挑选最适合回应当前话题的 1~${maxSpeakers} 位，不要让全员机械轮流复读。`,
     options.continueOnly
       ? `2. 当前是「继续聊一轮」模式：优先选还没发言或能自然接茬拌嘴的成员，第一位尽量不要重复上一位（${lastSpeakerId || "无"}）。`
-      : "2. 结合成员性格与话题相关性决定谁最先开口、是否需要第二位自然接梗或吐槽。",
-    '3. 只输出严格 JSON：{"speakers":["personaId1","personaId2"]}，不要解释或代码块。'
+      : "2. 结合成员性格与话题相关性决定谁先主回应（lead），以及是否需要第二位顺口接梗（riff）或短附和（react）。",
+    '3. 只输出严格 JSON：{"turns":[{"id":"personaId1","role":"lead"},{"id":"personaId2","role":"riff"}]}，不要解释或代码块。'
   ].join("\n");
 
   const directorUser = [
@@ -379,7 +409,7 @@ export async function pickGroupSpeakers(
         model: lightEp.model,
         stream: false,
         temperature: 0.35,
-        max_tokens: 120,
+        max_tokens: 160,
         messages: [
           { role: "system", content: directorSystem },
           { role: "user", content: directorUser }
@@ -388,14 +418,32 @@ export async function pickGroupSpeakers(
       signal: controller.signal
     });
     if (!resp.ok) {
-      return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
+      return assignFallbackRoles(fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly)));
     }
     const payload = (await resp.json()) as unknown;
     const rawText = extractMessageContent(payload).trim();
     const first = rawText.indexOf("{");
     const last = rawText.lastIndexOf("}");
     if (first >= 0 && last > first) {
-      const parsed = JSON.parse(rawText.slice(first, last + 1)) as { speakers?: unknown };
+      const parsed = JSON.parse(rawText.slice(first, last + 1)) as {
+        turns?: unknown;
+        speakers?: unknown;
+      };
+      if (Array.isArray(parsed.turns)) {
+        const picked: GroupSpeakerTurn[] = [];
+        const seen = new Set<string>();
+        for (const item of parsed.turns) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as { id?: unknown; personaId?: unknown; role?: unknown };
+          const id = typeof rec.id === "string" ? rec.id : typeof rec.personaId === "string" ? rec.personaId : "";
+          if (id && validIds.has(id) && !seen.has(id)) {
+            seen.add(id);
+            picked.push({ personaId: id, role: normalizeTurnRole(rec.role, picked.length) });
+            if (picked.length >= maxSpeakers) break;
+          }
+        }
+        if (picked.length > 0) return picked;
+      }
       if (Array.isArray(parsed.speakers)) {
         const picked: string[] = [];
         for (const id of parsed.speakers) {
@@ -404,7 +452,7 @@ export async function pickGroupSpeakers(
             if (picked.length >= maxSpeakers) break;
           }
         }
-        if (picked.length > 0) return picked;
+        if (picked.length > 0) return assignFallbackRoles(picked);
       }
     }
   } catch {
@@ -413,7 +461,24 @@ export async function pickGroupSpeakers(
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", onAbort);
   }
-  return fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly));
+  return assignFallbackRoles(fallbackPickSpeakers(descriptors, history, maxSpeakers, Boolean(options.continueOnly)));
+}
+
+export async function pickGroupSpeakers(
+  config: PwaRuntimeConfig,
+  group: PwaGroupSession,
+  members: GroupMemberInput[],
+  history: PwaGroupMessage[],
+  options: {
+    userContent?: string;
+    continueOnly?: boolean;
+    targetSpeakerId?: string;
+    signal?: AbortSignal;
+  },
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<string[]> {
+  const turns = await pickGroupSpeakerTurns(config, group, members, history, options, fetchImpl);
+  return turns.map((t) => t.personaId);
 }
 
 /**
@@ -427,7 +492,8 @@ export function buildGroupMemberSystemPrompt(
   allMembers: GroupMemberInput[],
   config: PwaRuntimeConfig,
   requestEnabled?: boolean,
-  stickerChance = stickerChanceForTurn(config, speaker.personaId, true)
+  stickerChance = stickerChanceForTurn(config, speaker.personaId, true),
+  options?: { turnRole?: GroupTurnRole; styleHint?: ChatStyleHint }
 ): string {
   const { persona } = speaker.vault;
   const selfName = persona.displayName || persona.name;
@@ -438,7 +504,7 @@ export function buildGroupMemberSystemPrompt(
   const otherNameMap = new Map(otherMembers.map((m) => [m.personaId, m.displayName]));
 
   const sections: string[] = [];
-  sections.push((persona.systemPrompt || "").trim());
+  sections.push((persona.chatSystemPrompt?.trim() || persona.systemPrompt || "").trim());
 
   if (coreMemories.length > 0) {
     sections.push(
@@ -475,7 +541,12 @@ export function buildGroupMemberSystemPrompt(
 
   const expression = resolveExpressionConfig(config, persona.id);
   const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(persona, config.features.allowAutoMemoryCard, requestEnabled).effectiveEnabled;
-  sections.push(buildExpressionStyleSection(expression, autoMemory, persona.autoMemory));
+  sections.push(
+    buildExpressionStyleSection(expression, autoMemory, persona.autoMemory, {
+      isGroup: true,
+      styleHint: options?.styleHint
+    })
+  );
 
   const stickerList = extractStickerCatalog(speaker.vault.assets);
   const stickerSec = buildStickerInstruction(stickerList, stickerChance);
@@ -493,20 +564,31 @@ export function buildGroupMemberSystemPrompt(
     );
   }
 
-  const rosterText = allDescriptors
-    .map((m) => {
-      const tag = m.personaId === speaker.personaId ? "（你自己）" : "";
-      return `${m.displayName}${tag}`;
-    })
-    .join("、");
+  const rosterLines = allDescriptors.map((m) => {
+    if (m.personaId === speaker.personaId) {
+      return `- ${m.displayName}（你自己）`;
+    }
+    const desc = m.publicDescription ? `：${m.publicDescription.slice(0, 80)}` : "";
+    return `- ${m.displayName}${desc}`;
+  });
+
+  const paceRule =
+    options?.turnRole === "react"
+      ? "- 本轮发言定位（短反应）：只需一句极短起哄、附和或轻吐槽（约 5–18 字，或配合表情包），点到为止，绝不展开长文。"
+      : options?.turnRole === "riff"
+        ? "- 本轮发言定位（短插嘴/接梗）：顺着刚才那句直接接梗、拆台或轻吐槽（约 10–35 字为主），不要把用户刚才的话重新客套一遍。"
+        : "- 本轮发言定位（主回应）：正面接住话题或顺手抛个话茬，自然轻快（约 20–55 字为主），给群友和用户留接话空间。";
 
   sections.push(
     [
-      `## 群聊房间规则（你正在群聊「${group.name}」中）`,
-      `- 在场成员：用户、${rosterText}`,
+      `## 群聊房间规则（你正在手机群聊「${group.name}」中）`,
+      `- 在场成员（含用户，请严格尊重每位成员的公开设定，不要弄错物种或身份）：`,
+      `- 用户`,
+      ...rosterLines,
       group.scenePrompt ? `- 当前群场景/氛围：${group.scenePrompt}` : "",
-      `- 你只能以「${selfName}」本人的口吻发一条自然流畅的群聊消息；绝不要代替用户或其他群成员发言，也不要在开头写「${selfName}：」或名字前缀。`,
-      `- 可以自然回应用户，也可以顺着刚才其他成员的话接梗、互动、轻吐槽或微吃醋；长度保持轻快自然的聊天感，不要写长篇大论。`
+      `- 你只能以「${selfName}」本人的口吻发手机群聊消息；绝不要代替用户或其他群成员发言，也不要在开头写「${selfName}：」或名字前缀。`,
+      paceRule,
+      `- 像真实熟人群聊一样顺着接话、互动、轻吐槽或微吃醋；不要像开会轮流念发言稿，更不要写跨空间的物理碰撞动作。`
     ]
       .filter(Boolean)
       .join("\n")
@@ -523,7 +605,8 @@ function buildGroupUpstreamMessages(
   systemPrompt: string,
   speakerId: string,
   history: RuntimeGroupMessage[],
-  localTime?: string
+  localTime?: string,
+  options?: { stripStageDirections?: boolean }
 ): Array<Record<string, unknown>> {
   const recent = history.slice(-20);
   const compactTime = formatCompactLocalTime(localTime);
@@ -535,7 +618,8 @@ function buildGroupUpstreamMessages(
       ? `[引用 ${m.quote.speakerName || "消息"}：${m.quote.excerpt}]\n`
       : "";
     if (m.role === "assistant" && m.speakerPersonaId === speakerId) {
-      messages.push({ role: "assistant", content: m.content });
+      const cleaned = options?.stripStageDirections ? stripHistoricalStageDirections(m.content) : m.content;
+      messages.push({ role: "assistant", content: cleaned });
     } else if (m.role === "user") {
       const timeTag = i === recent.length - 1 && compactTime ? `[${compactTime}] ` : "";
       const stickerNotes = (m.stickers || [])
@@ -569,7 +653,8 @@ function buildGroupUpstreamMessages(
       const stickerNotes = (m.stickers || [])
         .map((s) => `[发送了表情包：${s.label || "贴纸"}]`)
         .join(" ");
-      const textBody = [m.content, stickerNotes].filter(Boolean).join(" ").trim();
+      const rawOther = options?.stripStageDirections ? stripHistoricalStageDirections(m.content) : m.content;
+      const textBody = [rawOther, stickerNotes].filter(Boolean).join(" ").trim();
       messages.push({
         role: "user",
         content: `[群成员 ${otherName}] ${textBody}`
@@ -676,8 +761,8 @@ export async function streamGroupChat(
         ? `[用户发送了 ${incomingImages.length} 张图片]`
         : "");
 
-  // Stage 1: select speakers using ONLY lightweight public descriptors (0 vault replays).
-  const candidateSpeakerIds = await pickGroupSpeakers(
+  // Stage 1: select speakers & pacing roles using ONLY lightweight public descriptors (0 vault replays).
+  const candidateTurns = await pickGroupSpeakerTurns(
     config,
     group,
     descriptors,
@@ -690,27 +775,29 @@ export async function streamGroupChat(
     },
     fetchImpl
   );
-  if (candidateSpeakerIds.length === 0) {
+  if (candidateTurns.length === 0) {
     return jsonError(400, "无法调度群聊发言成员", "NO_SPEAKERS");
   }
 
   // Stage 2: hydrate full Vault + socialGraph + outfit + dailyStatus ONLY for actual speakers.
   const memberMap = new Map<string, GroupMemberContext>();
   const hydratedResults = await Promise.all(
-    candidateSpeakerIds.map(async (pid) => {
-      const pre = preHydratedMap.get(pid);
+    candidateTurns.map(async (turn) => {
+      const pre = preHydratedMap.get(turn.personaId);
       if (pre) return pre;
-      if (options?.hydrateMember) return options.hydrateMember(pid);
+      if (options?.hydrateMember) return options.hydrateMember(turn.personaId);
       return null;
     })
   );
   for (const hydrated of hydratedResults) {
     if (hydrated) memberMap.set(hydrated.personaId, hydrated);
   }
-  const speakerIds = candidateSpeakerIds.filter((pid) => memberMap.has(pid));
-  if (speakerIds.length === 0) {
+  const speakerTurns = candidateTurns.filter((turn) => memberMap.has(turn.personaId));
+  if (speakerTurns.length === 0) {
     return jsonError(400, "群聊中没有可用的人设成员", "NO_MEMBERS");
   }
+  const styleHint: ChatStyleHint | undefined =
+    body.styleHint === "brief_no_stage" ? "brief_no_stage" : undefined;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -740,15 +827,15 @@ export async function streamGroupChat(
           type: "plan",
           groupId: group.id,
           userMessage: createdMessages[0] || null,
-          speakers: speakerIds.map((pid) => {
-            const p = memberMap.get(pid)?.vault.persona;
-            return { personaId: pid, displayName: p?.displayName || p?.name || pid };
+          speakers: speakerTurns.map((turn) => {
+            const p = memberMap.get(turn.personaId)?.vault.persona;
+            return { personaId: turn.personaId, displayName: p?.displayName || p?.name || turn.personaId, role: turn.role };
           })
         });
 
-        for (let si = 0; si < speakerIds.length; si += 1) {
+        for (let si = 0; si < speakerTurns.length; si += 1) {
           if (options?.signal?.aborted) break;
-          const pid = speakerIds[si];
+          const { personaId: pid, role: turnRole } = speakerTurns[si];
           const member = memberMap.get(pid);
           if (!member) continue;
           const displayName = member.vault.persona.displayName || member.vault.persona.name;
@@ -760,19 +847,31 @@ export async function streamGroupChat(
             displayName,
             messageId: msgId,
             index: si,
-            total: speakerIds.length
+            total: speakerTurns.length
           });
 
+          const speakerExpr = resolveExpressionConfig(config, pid);
+          const effectiveStageLevel = styleHint === "brief_no_stage" ? "none" : speakerExpr.stageDirectionLevel;
+          const burstEnabled = styleHint !== "brief_no_stage" && speakerExpr.replyCadence === "burst";
           const autoMemory = group.privacy?.allowPrivateAutoMemory === true && resolveAutoMemoryPermission(
             member.vault.persona, config.features.allowAutoMemoryCard, body.autoMemoryEnabled
           ).effectiveEnabled;
           const chance = stickerChanceForTurn(config, pid, true);
-          const systemPrompt = buildGroupMemberSystemPrompt(member, group, descriptors, config, body.autoMemoryEnabled, chance);
+          const systemPrompt = buildGroupMemberSystemPrompt(
+            member,
+            group,
+            descriptors,
+            config,
+            body.autoMemoryEnabled,
+            chance,
+            { turnRole, styleHint }
+          );
           const upstreamMessages = buildGroupUpstreamMessages(
             systemPrompt,
             pid,
             workingHistory,
-            body.localTime
+            body.localTime,
+            { stripStageDirections: effectiveStageLevel === "none" }
           );
           const stickerItems = chance ? extractStickerCatalog(member.vault.assets) : [];
           const stickerCatalog = new Map(stickerItems.map((s) => [s.id, s]));
@@ -782,12 +881,24 @@ export async function streamGroupChat(
             allowedIds: stickerCatalog.keys(),
             aliasMap: stickerAliasMap
           });
+          const bubbleFilter = new BubbleSplitFilter({ enabled: burstEnabled });
           const matchedStickerIds: string[] = [];
           const collectedProposals: MemoryProposal[] = [];
 
           let speakerText = "";
           let speakerDone = false;
           let lastErr = "所有模型端点均不可用";
+
+          const emitBubbleEvents = (events: BubbleSplitOutput[]) => {
+            for (const ev of events) {
+              if (ev.type === "break") {
+                send({ type: "bubble_break", personaId: pid, messageId: msgId });
+              } else if (ev.text) {
+                speakerText += ev.text;
+                send({ type: "delta", personaId: pid, messageId: msgId, delta: ev.text });
+              }
+            }
+          };
 
           for (const ep of candidates) {
             if (options?.signal?.aborted) break;
@@ -803,16 +914,18 @@ export async function streamGroupChat(
                 accept: "text/event-stream, application/json"
               };
               if (ep.apiKey?.trim()) headers.authorization = `Bearer ${ep.apiKey.trim()}`;
-              const resp = await fetchImpl(buildCompletionsUrl(ep.baseUrl), {
-                method: "POST",
+              const resp = await postChatCompletionWithFallback(
+                fetchImpl,
+                buildCompletionsUrl(ep.baseUrl),
                 headers,
-                body: JSON.stringify({
+                {
                   model: ep.model,
                   stream: true,
                   messages: upstreamMessages
-                }),
-                signal: epController.signal
-              });
+                },
+                epController.signal,
+                { temperature: 0.85 }
+              );
               if (!resp.ok) {
                 lastErr = `HTTP ${resp.status}`;
                 continue;
@@ -829,8 +942,7 @@ export async function streamGroupChat(
                   if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
                 }
                 if (safe) {
-                  speakerText += safe;
-                  send({ type: "delta", personaId: pid, messageId: msgId, delta: safe });
+                  emitBubbleEvents(bubbleFilter.feed(safe));
                 }
               };
 
@@ -874,19 +986,14 @@ export async function streamGroupChat(
               }
               if (memTail) {
                 const safeFromTail = stickerFilter.feed(memTail);
-                if (safeFromTail) {
-                  speakerText += safeFromTail;
-                  send({ type: "delta", personaId: pid, messageId: msgId, delta: safeFromTail });
-                }
+                if (safeFromTail) emitBubbleEvents(bubbleFilter.feed(safeFromTail));
               }
               const tail = stickerFilter.flush();
               for (const sid of stickerFilter.takeStickerIds()) {
                 if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
               }
-              if (tail) {
-                speakerText += tail;
-                send({ type: "delta", personaId: pid, messageId: msgId, delta: tail });
-              }
+              if (tail) emitBubbleEvents(bubbleFilter.feed(tail));
+              emitBubbleEvents(bubbleFilter.flush());
               speakerDone = true;
               break;
             } catch (err) {
@@ -901,7 +1008,7 @@ export async function streamGroupChat(
             }
           }
 
-          if (!speakerDone && !speakerText) {
+          if (!speakerDone && !speakerText && matchedStickerIds.length === 0) {
             send({ type: "error", personaId: pid, error: `${displayName} 发言失败：${lastErr}` });
             continue;
           }
@@ -941,10 +1048,13 @@ export async function streamGroupChat(
             }
           }
 
-          // Strip accidental self-prefix like "白洲月："
-          const cleanContent = speakerText
-            .replace(new RegExp(`^(?:\\[?${displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]?\\s*[：:])\\s*`), "")
-            .trim();
+          // Strip accidental self-prefix like "白洲月：" on the first bubble
+          const prefixRe = new RegExp(`^(?:\\[?${displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]?\\s*[：:])\\s*`);
+          const rawBubbles = bubbleFilter.finalizeBubbles();
+          const cleanedBubbles = rawBubbles
+            .map((b, idx) => (idx === 0 ? b.replace(prefixRe, "").trim() : b.trim()))
+            .filter(Boolean);
+          const cleanContent = cleanedBubbles.join("\n");
           const stickers: PwaSessionStickerRef[] = matchedStickerIds
             .map((sid) => stickerCatalog.get(sid))
             .filter((s): s is NonNullable<typeof s> => Boolean(s))
@@ -954,12 +1064,14 @@ export async function streamGroupChat(
               label: s.cue
             }));
 
+          const fallbackContent = cleanContent || (stickers.length > 0 ? "" : "嗯？");
           const assistantMsg: PwaGroupMessage = {
             id: msgId,
             role: "assistant",
             speakerPersonaId: pid,
             speakerName: displayName,
-            content: cleanContent || "（眨了眨眼）",
+            content: fallbackContent,
+            ...(cleanedBubbles.length >= 2 ? { bubbles: cleanedBubbles } : {}),
             ts: Date.now(),
             ...(stickers.length > 0 ? { stickers } : {}),
             ...(autoMemories.length > 0 ? { autoMemories } : {})
@@ -973,6 +1085,7 @@ export async function streamGroupChat(
             displayName,
             messageId: msgId,
             content: assistantMsg.content,
+            ...(assistantMsg.bubbles ? { bubbles: assistantMsg.bubbles } : {}),
             stickers,
             autoMemories,
             ts: assistantMsg.ts

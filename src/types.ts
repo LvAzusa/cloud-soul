@@ -82,6 +82,7 @@ export interface PersonaCard {
   displayName: string;
   description: string;
   systemPrompt: string;
+  chatSystemPrompt?: string;
   anchorSummary: string;
   avatarAssetId?: string;
   tags: string[];
@@ -336,11 +337,19 @@ export function buildPushPayload(
   };
 }
 
+export type StageDirectionLevel = "none" | "concise" | "balanced" | "vivid";
+export type ReplyCadence = "burst" | "single";
+export type ReplyLength = "short" | "medium" | "free";
+export type EmojiPolicy = "ban" | "minimal" | "allow";
+
 export interface PersonaBehavior {
   stickerProbability?: number;
   voiceAutoMode?: "manual" | "always" | "probability" | "emotional";
   voiceAutoProbability?: number;
-  stageDirectionLevel?: "concise" | "balanced" | "vivid";
+  stageDirectionLevel?: StageDirectionLevel;
+  replyCadence?: ReplyCadence;
+  replyLength?: ReplyLength;
+  emojiPolicy?: EmojiPolicy;
   proactiveEnabled?: boolean;
   proactiveDailyCap?: number;
   cooldownMinutes?: number;
@@ -360,7 +369,10 @@ export function normalizePersonaBehaviors(input: unknown): Record<string, Person
       if (Number.isFinite(raw[key])) b[key] = Math.max(0, Math.min(max, Math.round(raw[key])));
     }
     if (["manual", "always", "probability", "emotional"].includes(raw.voiceAutoMode)) b.voiceAutoMode = raw.voiceAutoMode;
-    if (["concise", "balanced", "vivid"].includes(raw.stageDirectionLevel)) b.stageDirectionLevel = raw.stageDirectionLevel;
+    if (["none", "concise", "balanced", "vivid"].includes(raw.stageDirectionLevel)) b.stageDirectionLevel = raw.stageDirectionLevel;
+    if (["burst", "single"].includes(raw.replyCadence)) b.replyCadence = raw.replyCadence;
+    if (["short", "medium", "free"].includes(raw.replyLength)) b.replyLength = raw.replyLength;
+    if (["ban", "minimal", "allow"].includes(raw.emojiPolicy)) b.emojiPolicy = raw.emojiPolicy;
     if (typeof raw.proactiveEnabled === "boolean") b.proactiveEnabled = raw.proactiveEnabled;
     for (const key of ["quietHoursStart", "quietHoursEnd"] as const) {
       if (typeof raw[key] === "string" && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(raw[key])) b[key] = raw[key];

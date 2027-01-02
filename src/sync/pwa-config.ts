@@ -182,7 +182,10 @@ export interface PwaSttConfig {
   endpointId?: string;
 }
 
-export type PwaStageDirectionLevel = "concise" | "balanced" | "vivid";
+export type PwaStageDirectionLevel = "none" | "concise" | "balanced" | "vivid";
+export type PwaReplyCadence = "burst" | "single";
+export type PwaReplyLength = "short" | "medium" | "free";
+export type PwaEmojiPolicy = "ban" | "minimal" | "allow";
 export type PwaVoiceAutoMode = "manual" | "always" | "probability" | "emotional";
 export type PwaAutoMemorySensitivity = "low" | "medium" | "high";
 
@@ -192,6 +195,9 @@ export interface PwaExpressionConfig {
   voiceAutoMode: PwaVoiceAutoMode;
   voiceAutoProbability: number;
   stageDirectionLevel: PwaStageDirectionLevel;
+  replyCadence: PwaReplyCadence;
+  replyLength: PwaReplyLength;
+  emojiPolicy: PwaEmojiPolicy;
   autoMemorySensitivity: PwaAutoMemorySensitivity;
   proactiveDailyCap: number;
   quietHoursStart: string;
@@ -635,7 +641,10 @@ export function createDefaultPwaExpressionConfig(): PwaExpressionConfig {
     stickerProbability: 45,
     voiceAutoMode: "manual",
     voiceAutoProbability: 60,
-    stageDirectionLevel: "balanced",
+    stageDirectionLevel: "none",
+    replyCadence: "burst",
+    replyLength: "medium",
+    emojiPolicy: "minimal",
     autoMemorySensitivity: "high",
     proactiveDailyCap: 2,
     quietHoursStart: "23:30",
@@ -1677,7 +1686,26 @@ export function buildUpdatedPwaRuntimeConfig(
       ? cleanString(updateExpr.stageDirectionLevel)
       : cleanString(existingExpr.stageDirectionLevel, defaultExpr.stageDirectionLevel);
   const stageDirectionLevel: PwaStageDirectionLevel =
-    rawStageLevel === "concise" || rawStageLevel === "vivid" ? rawStageLevel : "balanced";
+    rawStageLevel === "none" || rawStageLevel === "concise" || rawStageLevel === "balanced" || rawStageLevel === "vivid"
+      ? rawStageLevel
+      : defaultExpr.stageDirectionLevel;
+  const rawCadence =
+    updateExpr && hasOwn(updateExpr, "replyCadence")
+      ? cleanString(updateExpr.replyCadence)
+      : cleanString(existingExpr.replyCadence, defaultExpr.replyCadence);
+  const replyCadence: PwaReplyCadence = rawCadence === "single" ? "single" : "burst";
+  const rawReplyLength =
+    updateExpr && hasOwn(updateExpr, "replyLength")
+      ? cleanString(updateExpr.replyLength)
+      : cleanString(existingExpr.replyLength, defaultExpr.replyLength);
+  const replyLength: PwaReplyLength =
+    rawReplyLength === "short" || rawReplyLength === "free" ? rawReplyLength : "medium";
+  const rawEmojiPolicy =
+    updateExpr && hasOwn(updateExpr, "emojiPolicy")
+      ? cleanString(updateExpr.emojiPolicy)
+      : cleanString(existingExpr.emojiPolicy, defaultExpr.emojiPolicy);
+  const emojiPolicy: PwaEmojiPolicy =
+    rawEmojiPolicy === "ban" || rawEmojiPolicy === "allow" ? rawEmojiPolicy : "minimal";
   const rawMemSens =
     updateExpr && hasOwn(updateExpr, "autoMemorySensitivity")
       ? cleanString(updateExpr.autoMemorySensitivity)
@@ -1701,6 +1729,9 @@ export function buildUpdatedPwaRuntimeConfig(
       100
     ),
     stageDirectionLevel,
+    replyCadence,
+    replyLength,
+    emojiPolicy,
     autoMemorySensitivity,
     proactiveDailyCap: boundedNumber(
       updateExpr?.proactiveDailyCap,
@@ -1965,9 +1996,17 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
               ? "always"
               : def.voiceAutoMode;
       const stage: PwaStageDirectionLevel =
-        raw?.stageDirectionLevel === "concise" || raw?.stageDirectionLevel === "vivid"
+        raw?.stageDirectionLevel === "none" ||
+        raw?.stageDirectionLevel === "concise" ||
+        raw?.stageDirectionLevel === "balanced" ||
+        raw?.stageDirectionLevel === "vivid"
           ? raw.stageDirectionLevel
-          : "balanced";
+          : def.stageDirectionLevel;
+      const cadence: PwaReplyCadence = raw?.replyCadence === "single" ? "single" : def.replyCadence;
+      const replyLength: PwaReplyLength =
+        raw?.replyLength === "short" || raw?.replyLength === "free" ? raw.replyLength : def.replyLength;
+      const emojiPolicy: PwaEmojiPolicy =
+        raw?.emojiPolicy === "ban" || raw?.emojiPolicy === "allow" ? raw.emojiPolicy : def.emojiPolicy;
       const sens: PwaAutoMemorySensitivity =
         raw?.autoMemorySensitivity === "low" || raw?.autoMemorySensitivity === "medium"
           ? raw.autoMemorySensitivity
@@ -1978,6 +2017,9 @@ export function redactPwaRuntimeConfig(config: PwaRuntimeConfig): RedactedPwaRun
         voiceAutoMode: mode,
         voiceAutoProbability: boundedNumber(raw?.voiceAutoProbability, def.voiceAutoProbability, 0, 100),
         stageDirectionLevel: stage,
+        replyCadence: cadence,
+        replyLength,
+        emojiPolicy,
         autoMemorySensitivity: sens,
         proactiveDailyCap: boundedNumber(raw?.proactiveDailyCap, def.proactiveDailyCap, 0, 5),
         quietHoursStart:
@@ -2487,6 +2529,9 @@ function personaUpdateFields(
       ? cleanString(input.description)
       : existing.description,
     systemPrompt: nextPrompt,
+    ...(hasOwn(input, "chatSystemPrompt")
+      ? { chatSystemPrompt: cleanString(input.chatSystemPrompt, "") || null }
+      : { chatSystemPrompt: existing.chatSystemPrompt }),
     anchorSummary: hasOwn(input, "anchorSummary")
       ? cleanString(input.anchorSummary) || existing.anchorSummary
       : existing.anchorSummary,

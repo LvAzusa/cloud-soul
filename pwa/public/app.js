@@ -840,6 +840,7 @@ function serializeSessionForCloud(session) {
       id: m.id,
       role: m.role,
       content: m.content || "",
+      ...(Array.isArray(m.bubbles) && m.bubbles.length >= 2 ? { bubbles: m.bubbles.slice(0, 6) } : {}),
       ts: m.ts || Date.now(),
       ...(m.origin ? { origin: m.origin } : {}),
       ...(Array.isArray(m.images) && m.images.length
@@ -2255,13 +2256,10 @@ function messageHtml(msg) {
   const stickersHtml = messageStickersHtml({ ...msg, stickers: resolvedMsg.stickers });
   const autoMemHtml = !isStreaming ? renderAutoMemoriesHtml(msg) : "";
   const voiceHtml = !isStreaming && shouldShowVoiceCapsule(msg) ? renderVoiceCapsule(msg, resolvedMsg.text) : "";
+  const bubblesHtml = renderAssistantBubblesHtml(msg, resolvedMsg.text, isStreaming, "思考中…");
   return `<article class="msg msg-assistant ${isStreaming ? "streaming" : ""}" data-msg-id="${escapeHtml(msg.id)}">
     ${reasoningHtml}
-    ${
-      body || isStreaming
-        ? `<div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>`
-        : ""
-    }
+    ${bubblesHtml}
     ${stickersHtml}
     ${autoMemHtml}
     ${voiceHtml}
@@ -2269,6 +2267,40 @@ function messageHtml(msg) {
     ${partialHtml}
     ${renderProposalCard(msg)}
   </article>`;
+}
+
+function resolveDisplayBubbles(msg, fallbackText, isStreaming) {
+  if (isStreaming && Array.isArray(msg._streamBubbles) && msg._streamBubbles.length > 0) {
+    return msg._streamBubbles;
+  }
+  if (!isStreaming && Array.isArray(msg.bubbles) && msg.bubbles.length >= 2) {
+    return msg.bubbles;
+  }
+  const text = typeof fallbackText === "string" ? fallbackText : msg.content || "";
+  if (text.length > 0) return [text];
+  return [];
+}
+
+function renderAssistantBubblesHtml(msg, fallbackText, isStreaming, thinkingLabel = "思考中…") {
+  const parts = resolveDisplayBubbles(msg, fallbackText, isStreaming);
+  if (parts.length === 0) {
+    if (!isStreaming) return "";
+    return `<div class="msg-bubble-stack" data-msg-bubble-stack="${escapeHtml(msg.id)}"><div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}"><span class="thinking-dots">${escapeHtml(thinkingLabel)}</span><span class="stream-cursor" aria-hidden="true"></span></div></div>`;
+  }
+  if (parts.length === 1) {
+    const html = parts[0] ? renderMarkdown(parts[0]) : `<span class="thinking-dots">${escapeHtml(thinkingLabel)}</span>`;
+    return `<div class="msg-bubble-stack" data-msg-bubble-stack="${escapeHtml(msg.id)}"><div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${html}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div></div>`;
+  }
+  const inner = parts
+    .map((part, idx) => {
+      const isLast = idx === parts.length - 1;
+      const html = part ? renderMarkdown(part) : isStreaming ? `<span class="thinking-dots">…</span>` : "";
+      if (!html && !isStreaming) return "";
+      return `<div class="msg-bubble assistant-bubble markdown-body is-burst-item" data-msg-bubble="${escapeHtml(msg.id)}" data-bubble-idx="${idx}">${html}${isStreaming && isLast ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>`;
+    })
+    .filter(Boolean)
+    .join("");
+  return inner ? `<div class="msg-bubble-stack" data-msg-bubble-stack="${escapeHtml(msg.id)}">${inner}</div>` : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -2970,6 +3002,32 @@ function renderChatFeed() {
 }
 
 function updateStreamingMessageDom(msg) {
+  const stack = document.querySelector(`[data-msg-bubble-stack="${msg.id}"]`);
+  const parts =
+    Array.isArray(msg._streamBubbles) && msg._streamBubbles.length > 0
+      ? msg._streamBubbles
+      : [msg.content || ""];
+  if (stack) {
+    const existing = stack.querySelectorAll(`[data-msg-bubble="${msg.id}"]`);
+    if (parts.length === 1 && existing.length === 1) {
+      const content = parts[0] ? renderMarkdown(parts[0]) : `<span class="thinking-dots">思考中…</span>`;
+      existing[0].innerHTML = `${content}<span class="stream-cursor" aria-hidden="true"></span>`;
+      return;
+    }
+    const multi = parts.length > 1;
+    stack.innerHTML = parts
+      .map((part, idx) => {
+        const isLast = idx === parts.length - 1;
+        const html = part
+          ? renderMarkdown(part)
+          : isLast
+            ? `<span class="thinking-dots">${multi ? "…" : "思考中…"}</span>`
+            : "";
+        return `<div class="msg-bubble assistant-bubble markdown-body${multi ? " is-burst-item" : ""}" data-msg-bubble="${escapeHtml(msg.id)}" data-bubble-idx="${idx}">${html}${isLast ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>`;
+      })
+      .join("");
+    return;
+  }
   const bubble = document.querySelector(`[data-msg-bubble="${msg.id}"]`);
   if (!bubble) return;
   const content = msg.content ? renderMarkdown(msg.content) : `<span class="thinking-dots">思考中…</span>`;
@@ -3139,11 +3197,26 @@ function handleChatEvent(ev, assistant, streamMeta) {
       assistant.reasoning = (assistant.reasoning || "") + ev.content;
       break;
     }
+    case "bubble_break": {
+      if (!Array.isArray(assistant._streamBubbles)) {
+        assistant._streamBubbles = [assistant.content || ""];
+      }
+      if ((assistant._streamBubbles[assistant._streamBubbles.length - 1] || "").trim()) {
+        assistant._streamBubbles.push("");
+        scheduleStreamingMessageDom(assistant);
+      }
+      break;
+    }
     case "delta": {
       if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
         assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
       }
-      assistant.content = (assistant.content || "") + ev.content;
+      if (!Array.isArray(assistant._streamBubbles)) {
+        assistant._streamBubbles = [assistant.content || ""];
+      }
+      const lastIdx = assistant._streamBubbles.length - 1;
+      assistant._streamBubbles[lastIdx] = (assistant._streamBubbles[lastIdx] || "") + ev.content;
+      assistant.content = assistant._streamBubbles.join("\n");
       scheduleStreamingMessageDom(assistant);
       break;
     }
@@ -3202,6 +3275,20 @@ function handleChatEvent(ev, assistant, streamMeta) {
       if (assistant.reasoningStartedAt && !assistant.reasoningMs) {
         assistant.reasoningMs = Math.max(1, Date.now() - assistant.reasoningStartedAt);
       }
+      if (Array.isArray(ev.bubbles) && ev.bubbles.length >= 2) {
+        assistant.bubbles = ev.bubbles.slice(0, 6);
+        assistant.content = assistant.bubbles.join("\n");
+      } else if (Array.isArray(assistant._streamBubbles)) {
+        const cleaned = assistant._streamBubbles.map((s) => s.trim()).filter(Boolean);
+        if (cleaned.length >= 2) {
+          assistant.bubbles = cleaned.slice(0, 6);
+          assistant.content = assistant.bubbles.join("\n");
+        } else if (cleaned.length === 1) {
+          assistant.content = cleaned[0];
+          delete assistant.bubbles;
+        }
+      }
+      delete assistant._streamBubbles;
       assistant.model = ev.model || assistant.model;
       assistant.endpointId = ev.endpointId || assistant.endpointId;
       assistant.endpointName = ev.endpointName || assistant.endpointName;
@@ -3216,7 +3303,7 @@ function handleChatEvent(ev, assistant, streamMeta) {
   }
 }
 
-async function runAssistantStream(session, assistant, requestMessages, endpointOverride) {
+async function runAssistantStream(session, assistant, requestMessages, endpointOverride, streamOpts = {}) {
   if (state.streaming) return;
   const controller = new AbortController();
   state.streaming = { controller, sessionId: session.id, messageId: assistant.id };
@@ -3246,6 +3333,7 @@ async function runAssistantStream(session, assistant, requestMessages, endpointO
             }
           : {}),
         ...(session?.handoffContext?.text ? { handoffContext: session.handoffContext.text } : {}),
+        ...(streamOpts.styleHint ? { styleHint: streamOpts.styleHint } : {}),
         ...(endpointOverride || state.endpointChoice
           ? { endpointId: endpointOverride || state.endpointChoice }
           : {}),
@@ -3357,7 +3445,9 @@ async function startNewAssistantTurn(session, opts = {}) {
   saveSessions();
   renderChatFeed();
   const requestMessages = buildRequestMessages(session, assistant);
-  await runAssistantStream(session, assistant, requestMessages, opts.endpointOverride);
+  await runAssistantStream(session, assistant, requestMessages, opts.endpointOverride, {
+    ...(opts.styleHint ? { styleHint: opts.styleHint } : {})
+  });
 }
 
 async function sendStickerMessage(asset) {
@@ -3502,7 +3592,7 @@ async function mutateCloudSession(session, mutation) {
   });
 }
 
-async function regenerateMessage(messageId) {
+async function regenerateMessage(messageId, opts = {}) {
   if (state.streaming) return;
   const session = currentSession();
   if (!session) return;
@@ -3532,7 +3622,7 @@ async function regenerateMessage(messageId) {
     saveSessions();
   }
   renderChatFeed();
-  await startNewAssistantTurn(live);
+  await startNewAssistantTurn(live, opts);
 }
 
 async function editAndResend(messageId) {
@@ -9220,11 +9310,7 @@ function groupMessageHtml(msg) {
     state.groupStreaming &&
     state.groupStreaming.groupId === state.activeGroupId &&
     state.groupStreaming.activeMessageId === msg.id;
-  const body = msg.content
-    ? renderMarkdown(msg.content)
-    : isStreaming
-      ? `<span class="thinking-dots">${escapeHtml(speakerName)} 正在输入…</span>`
-      : "";
+  const bubblesHtml = renderAssistantBubblesHtml(msg, msg.content, isStreaming, `${speakerName} 正在输入…`);
   const stickersHtml = groupMessageStickersHtml(msg);
   const autoMemHtml = !isStreaming ? renderAutoMemoriesHtml(msg, speakerName) : "";
   const voiceHtml = !isStreaming && shouldShowVoiceCapsule(msg) ? renderVoiceCapsule(msg, msg.content) : "";
@@ -9237,7 +9323,7 @@ function groupMessageHtml(msg) {
           <span class="msg-group-name">${escapeHtml(speakerName)}</span>
           ${clock ? `<span class="msg-group-time mono">${escapeHtml(clock)}</span>` : ""}
         </div>
-        <div class="msg-bubble assistant-bubble markdown-body" data-msg-bubble="${escapeHtml(msg.id)}">${body}${isStreaming ? '<span class="stream-cursor" aria-hidden="true"></span>' : ""}</div>
+        ${bubblesHtml}
         ${stickersHtml}
         ${autoMemHtml}
         ${voiceHtml}
@@ -9350,6 +9436,7 @@ async function sendGroupChatMessage(opts = {}) {
         ...(optimisticUserMsg ? { messageId: optimisticUserMsg.id } : {}),
         ...(continueOnly ? { continueOnly: true } : {}),
         ...(targetSpeakerId ? { targetSpeakerId } : {}),
+        ...(opts.styleHint ? { styleHint: opts.styleHint } : {}),
         ...(state.endpointChoice ? { endpointId: state.endpointChoice } : {}),
         localTime: new Date().toLocaleString("zh-CN", { hour12: false })
       })
@@ -9402,10 +9489,22 @@ async function sendGroupChatMessage(opts = {}) {
           if (state.groupStreaming) state.groupStreaming.activeMessageId = ev.messageId;
           hideChatStatus();
           renderGroupFeed();
+        } else if (ev.type === "bubble_break") {
+          const msgObj = activeMsgs.get(ev.messageId);
+          if (msgObj) {
+            if (!Array.isArray(msgObj._streamBubbles)) msgObj._streamBubbles = [msgObj.content || ""];
+            if ((msgObj._streamBubbles[msgObj._streamBubbles.length - 1] || "").trim()) {
+              msgObj._streamBubbles.push("");
+              scheduleStreamingMessageDom(msgObj);
+            }
+          }
         } else if (ev.type === "delta") {
           const msgObj = activeMsgs.get(ev.messageId);
           if (msgObj) {
-            msgObj.content = (msgObj.content || "") + (ev.delta || "");
+            if (!Array.isArray(msgObj._streamBubbles)) msgObj._streamBubbles = [msgObj.content || ""];
+            const lastIdx = msgObj._streamBubbles.length - 1;
+            msgObj._streamBubbles[lastIdx] = (msgObj._streamBubbles[lastIdx] || "") + (ev.delta || "");
+            msgObj.content = msgObj._streamBubbles.join("\n");
             scheduleStreamingMessageDom(msgObj);
           }
         } else if (ev.type === "memory_auto_saved") {
@@ -9424,6 +9523,12 @@ async function sendGroupChatMessage(opts = {}) {
           const msgObj = activeMsgs.get(ev.messageId);
           if (msgObj) {
             msgObj.content = ev.content ?? msgObj.content;
+            if (Array.isArray(ev.bubbles) && ev.bubbles.length >= 2) {
+              msgObj.bubbles = ev.bubbles.slice(0, 6);
+            } else {
+              delete msgObj.bubbles;
+            }
+            delete msgObj._streamBubbles;
             if (Array.isArray(ev.stickers) && ev.stickers.length > 0) msgObj.stickers = ev.stickers;
             if (Array.isArray(ev.autoMemories) && ev.autoMemories.length > 0) {
               msgObj.autoMemories = ev.autoMemories;
@@ -9645,14 +9750,21 @@ function openBubbleActionMenu(msgId, bubbleEl) {
     }
   ];
 
-  grid.innerHTML = tiles
-    .map(
-      (t) => `<button type="button" class="bubble-act-tile ${t.cls}" role="menuitem" data-bubble-act="${escapeHtml(t.action)}">
+  grid.innerHTML =
+    tiles
+      .map(
+        (t) => `<button type="button" class="bubble-act-tile ${t.cls}" role="menuitem" data-bubble-act="${escapeHtml(t.action)}">
         ${svgIcon(t.icon)}
         <span>${escapeHtml(t.label)}</span>
       </button>`
-    )
-    .join("");
+      )
+      .join("") +
+    (!isUser
+      ? `<button type="button" class="bubble-act-strip" role="menuitem" data-bubble-act="regen-brief">
+          ${svgIcon("sparkles")}
+          <span>换短句无动作重说</span>
+        </button>`
+      : "");
 
   backdrop.hidden = false;
   sheet.hidden = false;
@@ -9747,7 +9859,7 @@ async function deleteSingleMessage(msgId) {
   showToast("已删除该条消息");
 }
 
-async function regenerateGroupAssistantMessage(msg) {
+async function regenerateGroupAssistantMessage(msg, opts = {}) {
   const group = state.activeGroup;
   if (!group || !msg || isAnyStreaming()) return;
   const idx = (group.messages || []).findIndex((m) => m.id === msg.id);
@@ -9768,7 +9880,8 @@ async function regenerateGroupAssistantMessage(msg) {
     renderGroupFeed();
     await sendGroupChatMessage({
       continueOnly: true,
-      targetSpeakerId: msg.speakerPersonaId || ""
+      targetSpeakerId: msg.speakerPersonaId || "",
+      ...(opts.styleHint ? { styleHint: opts.styleHint } : {})
     });
   } catch (err) {
     if (!(err instanceof AuthRequiredError)) showToast(`重新生成失败：${err.message || err}`);
@@ -9834,6 +9947,12 @@ async function handleBubbleAction(action) {
   } else if (action === "regen") {
     if (state.chatMode === "group") await regenerateGroupAssistantMessage(msg);
     else await regenerateMessage(msg.id);
+  } else if (action === "regen-brief") {
+    if (state.chatMode === "group") {
+      await regenerateGroupAssistantMessage(msg, { styleHint: "brief_no_stage" });
+    } else {
+      await regenerateMessage(msg.id, { styleHint: "brief_no_stage" });
+    }
   } else if (action === "edit") {
     if (state.chatMode === "group") await editAndResendGroupUserMessage(msg);
     else editAndResend(msg.id);

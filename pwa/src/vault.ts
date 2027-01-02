@@ -33,6 +33,7 @@ export interface PersonaCard {
   displayName: string;
   description: string;
   systemPrompt: string;
+  chatSystemPrompt?: string;
   anchorSummary: string;
   avatarAssetId?: string;
   tags: string[];
@@ -1865,6 +1866,7 @@ export interface PwaSessionMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  bubbles?: string[];
   ts: number;
   origin?: PwaSessionMessageOrigin;
   images?: PwaSessionImageRef[];
@@ -2080,10 +2082,20 @@ function sanitizeSessionMessage(
   const reasoningMsRaw = Number(raw.reasoningMs);
   const reasoningMs = Number.isFinite(reasoningMsRaw) && reasoningMsRaw > 0 ? Math.round(reasoningMsRaw) : 0;
 
+  let bubbles: string[] | undefined;
+  if (raw.role === "assistant" && Array.isArray(raw.bubbles) && raw.bubbles.length >= 2) {
+    const cleanedBubbles = raw.bubbles
+      .slice(0, 6)
+      .map((item) => (typeof item === "string" ? item.trim().slice(0, 8000) : ""))
+      .filter(Boolean);
+    if (cleanedBubbles.length >= 2) bubbles = cleanedBubbles;
+  }
+
   return {
     id,
     role: raw.role,
     content,
+    ...(bubbles ? { bubbles } : {}),
     ts,
     ...(origin ? { origin } : {}),
     ...(images ? { images } : {}),

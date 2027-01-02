@@ -1,6 +1,6 @@
 # CloudSoul Vault Specification (S3 Scheme A — Per-Persona Physical Layout v2)
 
-This document reflects **CloudSoul v0.5.0**.
+This document reflects **CloudSoul v0.5.1**.
 
 ## 1. S3 Bucket Key Layout
 
@@ -11,7 +11,7 @@ All objects live under an optional user-defined `prefix` (default: `cloud-soul/`
 ├── vault.json                                                   # Vault metadata (vaultId, schemaVersion: 2, layout: "per-persona-v2")
 ├── personas/
 │   └── <personaId>/
-│       ├── profile.json                                         # Latest persona card (version, autoMemory/relationship policy)
+│       ├── profile.json                                         # Latest persona card (version, optional chatSystemPrompt, autoMemory/relationship policy)
 │       ├── snapshots/v<version>-<ts>.json                       # Point-in-time backups for rollback & conflict preservation
 │       ├── handoff.json                                         # Latest cross-device continuation snapshot (active/completed)
 │       ├── gallery-categories.json                              # A+B custom gallery categories & sticker moods (schemaVersion: 1)
@@ -55,8 +55,8 @@ The PWA Worker uses its `VAULT_PREFIX` and R2 binding to read the same objects.
   and `ct` is base64url of `ciphertext || authTag(16 bytes)`. The encryption key is
   `SHA-256(utf8("cloud-soul-pwa-config-v1:" + masterKey.trim() + ":" + salt))` (32 bytes);
   the desktop keeps `masterKey` only in local config as `pwaConfigKey`. The Worker secret
-  `PWA_CONFIG_KEY` must match. In v0.5.0, the encrypted payload also carries global defaults
-  plus sparse per-persona overrides for voice (`tts.personaVoices`), expression & proactive limits
+  `PWA_CONFIG_KEY` must match. Since v0.5.0–v0.5.1, the encrypted payload also carries global defaults
+  plus sparse per-persona overrides for voice (`tts.personaVoices`), expression & chat cadence/emoji/proactive limits
   (`expression.personas`), VAPID Web Push keys, and `BackgroundModelPolicy` allowances.
   Desktop and Worker status APIs only return redacted summaries.
 - `pwa/approvals/req-<ulid>.json` stores one `PwaApprovalRequest` per request. Supported actions

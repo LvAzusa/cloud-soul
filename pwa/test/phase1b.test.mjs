@@ -23,7 +23,15 @@ import {
   listApprovals
 } from "../src/vault.ts";
 import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
-import { generateProactivePushMessage, stickerChanceForTurn } from "../src/chat.ts";
+import {
+  BubbleSplitFilter,
+  MAX_BURST_BUBBLES,
+  buildPersonaSystemPrompt,
+  generateProactivePushMessage,
+  postChatCompletionWithFallback,
+  stickerChanceForTurn,
+  stripHistoricalStageDirections
+} from "../src/chat.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
@@ -38,8 +46,10 @@ import {
   summarizeVoiceCapabilities
 } from "../src/config.ts";
 import {
+  buildGroupMemberSystemPrompt,
   evolveGroupSocialGraphs, summarizeSocialLinksForPersona, applySocialProposals,
   extractMentionedMemberIds,
+  pickGroupSpeakerTurns,
   pickGroupSpeakers,
   streamGroupChat,
   toGroupMemberDescriptor
@@ -1746,7 +1756,7 @@ test("PWA auth hardening: fail-closed session secret, no Bearer password bypass,
 
   const healthUnauth = await callWorker(env, "/api/health");
   assert.equal(healthUnauth.res.status, 200);
-  assert.equal(healthUnauth.body.version, "0.5.0");
+  assert.equal(healthUnauth.body.version, "0.5.1");
   assert.equal(healthUnauth.body.endpointCount, 2);
   for (const key of [
     "ok",
@@ -3192,8 +3202,13 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   // 9. Expression probability config & prompt directives
   const defaultExpr = resolveExpressionConfig(runtimeCfg);
   assert.equal(defaultExpr.stickerProbability, 45);
-  assert.equal(defaultExpr.stageDirectionLevel, "balanced");
-  assert.equal(buildExpressionStyleSection(defaultExpr), "");
+  assert.equal(defaultExpr.stageDirectionLevel, "none");
+  assert.equal(defaultExpr.replyCadence, "burst");
+  assert.equal(defaultExpr.replyLength, "medium");
+  assert.equal(defaultExpr.emojiPolicy, "minimal");
+  const defaultStyleSection = buildExpressionStyleSection(defaultExpr);
+  assert.ok(defaultStyleSection.includes("严格禁止任何括号动作"));
+  assert.ok(defaultStyleSection.includes("一句话能顺顺当当讲完就直接发 1 条"));
 
   const customCfg = {
     ...runtimeCfg,
@@ -3202,6 +3217,9 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
       voiceAutoMode: "emotional",
       voiceAutoProbability: 70,
       stageDirectionLevel: "vivid",
+      replyCadence: "single",
+      replyLength: "free",
+      emojiPolicy: "ban",
       autoMemorySensitivity: "low",
       proactiveDailyCap: 3,
       quietHoursStart: "23:00",
@@ -3212,6 +3230,9 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   assert.equal(customCap.expression.stickerProbability, 80);
   assert.equal(customCap.expression.voiceAutoMode, "emotional");
   assert.equal(customCap.expression.stageDirectionLevel, "vivid");
+  assert.equal(customCap.expression.replyCadence, "single");
+  assert.equal(customCap.expression.replyLength, "free");
+  assert.equal(customCap.expression.emojiPolicy, "ban");
 
   const sampleCatalog = [{ code: "S1", id: "ast-1", sha256: "a".repeat(64), filename: "s1.png", cue: "开心" }];
   assert.equal(buildStickerInstruction(sampleCatalog, 0), "");
@@ -3219,8 +3240,9 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   assert.ok(buildStickerInstruction(sampleCatalog, 80).includes("80%"));
 
   const styleSection = buildExpressionStyleSection(customCfg.expression);
-  assert.ok(styleSection.includes("vivid"));
-  assert.ok(styleSection.includes("major milestones"));
+  assert.ok(styleSection.includes("小剧场模式"));
+  assert.ok(styleSection.includes("重大里程碑"));
+  assert.ok(styleSection.includes("禁止在正文里使用任何系统彩色 Emoji"));
 });
 
 test("T16 T19 Batch 3 Part 2 Web Push: RFC 8291 round-trip decryption, VAPID ES256 verification, quiet hours, API routes & Cron", async () => {
@@ -5195,4 +5217,405 @@ test("v0.5: persona push gates only tighten global limits", () => {
   assert.equal(gate({ quietHoursStart: "13:00", quietHoursEnd: "15:00" }).reason, "persona_quiet_hours");
   assert.equal(gate({ proactiveDailyCap: 5 }, { proactiveDailyCap: 1 }).reason, "daily_cap_reached");
   assert.equal(gate({ proactiveEnabled: true }, { quietHoursStart: "13:00", quietHoursEnd: "15:00" }).reason, "quiet_hours");
+});
+
+test("v0.5.1 BubbleSplitFilter: preserves single-sentence replies, supports 4-6 emotional bursts, protects code fences, and survives arbitrary chunking", () => {
+  // 1. Single complete sentence with plain newlines MUST stay a single bubble (anti-over-splitting).
+  {
+    const f = new BubbleSplitFilter({ enabled: true });
+    const events = [
+      ...f.feed("今晚先早点吃晚饭吧，\n剩下的代码明天再收拾也来得及。"),
+      ...f.flush()
+    ];
+    assert.equal(events.filter((e) => e.type === "break").length, 0);
+    assert.deepEqual(f.finalizeBubbles(), ["今晚先早点吃晚饭吧，\n剩下的代码明天再收拾也来得及。"]);
+  }
+
+  // 2. Emotional burst sequence (e.g., lottery shock: repeated single '?' + reaction = 5 bubbles > 3).
+  {
+    const raw = "？<split/>？<split/>？<split/>卧槽几百万？！<split/>我直接羡慕嫉妒恨，今晚你请客！";
+    const f = new BubbleSplitFilter({ enabled: true });
+    const events = [];
+    // Feed 1 character at a time to stress-test cross-chunk tag buffering
+    for (const ch of raw) events.push(...f.feed(ch));
+    events.push(...f.flush());
+    assert.equal(events.filter((e) => e.type === "break").length, 4);
+    assert.deepEqual(f.finalizeBubbles(), [
+      "？",
+      "？",
+      "？",
+      "卧槽几百万？！",
+      "我直接羡慕嫉妒恨，今晚你请客！"
+    ]);
+    assert.equal(f.getFullContent(), "？\n？\n？\n卧槽几百万？！\n我直接羡慕嫉妒恨，今晚你请客！");
+  }
+
+  // 3. Soft safety cap (MAX_BURST_BUBBLES = 6): overflow merges cleanly into final bubble with zero text loss.
+  {
+    const parts = Array.from({ length: 9 }, (_, i) => `句${i + 1}`);
+    const f = new BubbleSplitFilter({ enabled: true });
+    const events = [...f.feed(parts.join("<split/>")), ...f.flush()];
+    assert.equal(events.filter((e) => e.type === "break").length, MAX_BURST_BUBBLES - 1);
+    const bubbles = f.finalizeBubbles();
+    assert.equal(bubbles.length, MAX_BURST_BUBBLES);
+    assert.equal(bubbles[0], "句1");
+    assert.equal(bubbles[MAX_BURST_BUBBLES - 1], "句6\n句7\n句8\n句9");
+  }
+
+  // 4. Leading, consecutive, and trailing split tags + standalone `|||` + `[split]` + plain `<` never create empty bubbles or swallow text.
+  {
+    const raw = "<split/><split/>1 < 3 是真的\n[split]\n<split/>\n第三条？\n|||\n收尾句<split/>";
+    const f = new BubbleSplitFilter({ enabled: true });
+    for (const ch of raw) f.feed(ch);
+    f.flush();
+    assert.deepEqual(f.finalizeBubbles(), ["1 < 3 是真的", "第三条？", "收尾句"]);
+  }
+
+  // 5. Fenced code blocks are NEVER split even if they contain `<split/>` or `|||`.
+  {
+    const codeMsg = '看这段示例：\n```js\nconst tag = "<split/>";\n|||\nconsole.log(tag);\n```';
+    const f = new BubbleSplitFilter({ enabled: true });
+    const events = [];
+    for (const ch of codeMsg) events.push(...f.feed(ch));
+    events.push(...f.flush());
+    assert.equal(events.filter((e) => e.type === "break").length, 0);
+    assert.deepEqual(f.finalizeBubbles(), [codeMsg]);
+  }
+
+  // 6. Single-bubble mode (`enabled: false`) silently strips accidental split tags into clean newlines.
+  {
+    const f = new BubbleSplitFilter({ enabled: false });
+    const events = [...f.feed("先吃饭<split/>再写代码"), ...f.flush()];
+    assert.equal(events.filter((e) => e.type === "break").length, 0);
+    assert.deepEqual(f.finalizeBubbles(), ["先吃饭\n再写代码"]);
+  }
+});
+
+test("v0.5.1 stripHistoricalStageDirections cleans theatrical parentheticals without harming normal annotations or emptying text", () => {
+  const sampleMio = [
+    "（正把尾巴安稳地盘在膝头看书，被月前辈这么一蹭，手里的红茶差点晃了出去，无奈地推了推银框眼镜）",
+    "前辈刚进群就琢磨着要合伙“串”人，看来白昼书阁的藏书得设个密码锁了呢。不过……（看了一眼屏幕，尾巴尖轻轻往左边卷了卷）新群聊确实挺方便的。"
+  ].join("\n\n");
+  const cleaned = stripHistoricalStageDirections(sampleMio);
+  assert.equal(cleaned.includes("红茶差点晃了出去"), false);
+  assert.equal(cleaned.includes("尾巴尖轻轻往左边卷了卷"), false);
+  assert.ok(cleaned.includes("新群聊确实挺方便的。"));
+
+  const technical = "选方案 A（推荐），调用 fn(a, b) 即可。";
+  assert.equal(stripHistoricalStageDirections(technical), technical);
+
+  const stageOnly = "（轻轻叹了口气，歪着头看向窗外）";
+  assert.equal(stripHistoricalStageDirections(stageOnly), stageOnly);
+});
+
+test("v0.5.1 dual-track chatSystemPrompt, group publicDescription injection, role-paced director, and 400 temperature fallback", async () => {
+  const vault = {
+    persona: {
+      id: "baizhouyue",
+      name: "白洲月",
+      displayName: "白洲月 · 枕星月阁",
+      description: "蓝紫渐变长发异瞳猫娘伴侣",
+      systemPrompt: "DESKTOP_IDE_RULES_ONLY",
+      chatSystemPrompt: "MOBILE_COZY_CHAT_CORE",
+      anchorSummary: "anchor",
+      tags: ["猫娘"],
+      version: 14,
+      updatedAt: "2027-01-02T00:00:00Z",
+      updatedByDevice: "dev-1"
+    },
+    memories: [],
+    assets: [],
+    handoff: null
+  };
+  const dmPrompt = buildPersonaSystemPrompt(vault);
+  assert.ok(dmPrompt.includes("MOBILE_COZY_CHAT_CORE"));
+  assert.equal(dmPrompt.includes("DESKTOP_IDE_RULES_ONLY"), false);
+
+  const fallbackPrompt = buildPersonaSystemPrompt({
+    ...vault,
+    persona: { ...vault.persona, chatSystemPrompt: undefined }
+  });
+  assert.ok(fallbackPrompt.includes("DESKTOP_IDE_RULES_ONLY"));
+
+  // Group prompt injects publicDescription of other members (preventing species mix-up) without leaking systemPrompt.
+  const cfg = normalizePwaRuntimeConfig(makeConfig({
+    expression: { stageDirectionLevel: "none", replyCadence: "burst", replyLength: "short", emojiPolicy: "ban" }
+  }));
+  const group = {
+    schemaVersion: 2,
+    id: "grp-home",
+    name: "枕星白昼小窝",
+    description: "",
+    scenePrompt: "",
+    memberPersonaIds: ["baizhouyue", "shirakimio"],
+    maxSpeakersPerTurn: 2,
+    privacy: { allowDmDigest: false, allowPrivateAutoMemory: false, allowSocialEvolution: false, allowProactiveReference: false },
+    revision: 1,
+    historyEpoch: 1,
+    messageSeq: 0,
+    lastSocialAnalyzedSeq: 0,
+    summarizedThroughSeq: 0,
+    pinned: false,
+    messageCount: 0,
+    lastPreview: "",
+    createdAt: 1,
+    updatedAt: 1,
+    messages: []
+  };
+  const descriptors = [
+    toGroupMemberDescriptor(vault.persona),
+    toGroupMemberDescriptor({
+      id: "shirakimio",
+      name: "白栖澪",
+      displayName: "白栖澪 · 白昼书阁",
+      description: "住在白昼书阁的银白色小龙，喜欢考据、雨声与红茶。",
+      systemPrompt: "SECRET_PRIVATE_SYSTEM_PROMPT",
+      anchorSummary: "SECRET_ANCHOR",
+      tags: ["白龙少女"],
+      version: 5,
+      updatedAt: "2027-01-02T00:00:00Z",
+      updatedByDevice: "dev-1"
+    })
+  ];
+  const riffPrompt = buildGroupMemberSystemPrompt(
+    { personaId: "baizhouyue", vault, socialGraph: null, outfit: null, dailyStatus: null },
+    group,
+    descriptors,
+    cfg,
+    false,
+    0,
+    { turnRole: "riff", styleHint: "brief_no_stage" }
+  );
+  assert.ok(riffPrompt.includes("MOBILE_COZY_CHAT_CORE"));
+  assert.ok(riffPrompt.includes("住在白昼书阁的银白色小龙"));
+  assert.equal(riffPrompt.includes("SECRET_PRIVATE_SYSTEM_PROMPT"), false);
+  assert.ok(riffPrompt.includes("短插嘴/接梗"));
+  assert.ok(riffPrompt.includes("本条重说指令"));
+  assert.ok(riffPrompt.includes("严格禁止任何括号动作"));
+
+  // Role-paced director parses new `turns` JSON and falls back cleanly on legacy `speakers` JSON.
+  const dirCfg = normalizePwaRuntimeConfig(makeConfig());
+  const turns = await pickGroupSpeakerTurns(
+    dirCfg,
+    group,
+    descriptors,
+    [],
+    { userContent: "拉新群啦大家来聊" },
+    async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"turns":[{"id":"baizhouyue","role":"lead"},{"id":"shirakimio","role":"riff"}]}' } }]
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  );
+  assert.deepEqual(turns, [
+    { personaId: "baizhouyue", role: "lead" },
+    { personaId: "shirakimio", role: "riff" }
+  ]);
+  const legacyTurns = await pickGroupSpeakerTurns(
+    dirCfg,
+    group,
+    descriptors,
+    [],
+    { userContent: "拉新群啦" },
+    async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"speakers":["shirakimio","baizhouyue"]}' } }]
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  );
+  assert.deepEqual(legacyTurns, [
+    { personaId: "shirakimio", role: "lead" },
+    { personaId: "baizhouyue", role: "riff" }
+  ]);
+
+  // postChatCompletionWithFallback drops temperature on 400 unsupported-parameter and retries once.
+  const sentBodies = [];
+  const res = await postChatCompletionWithFallback(
+    async (_url, init) => {
+      const parsed = JSON.parse(String(init.body));
+      sentBodies.push(parsed);
+      if (parsed.temperature !== undefined) {
+        return new Response(JSON.stringify({ error: "temperature is unsupported for this model" }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+    "https://api.example.test/v1/chat/completions",
+    { "content-type": "application/json" },
+    { model: "strict-model", stream: true, messages: [] },
+    new AbortController().signal,
+    { temperature: 0.85 }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(sentBodies.length, 2);
+  assert.equal(sentBodies[0].temperature, 0.85);
+  assert.equal("temperature" in sentBodies[1], false);
+});
+
+test("v0.5.1 end-to-end group SSE emits bubble_break + bubbles[], strips old stage directions in LLM view, and persists cleanly", async () => {
+  const cfg = normalizePwaRuntimeConfig(makeConfig({
+    expression: { stageDirectionLevel: "none", replyCadence: "burst", replyLength: "short", emojiPolicy: "minimal" }
+  }));
+  const mioVault = {
+    persona: {
+      id: "shirakimio",
+      name: "白栖澪",
+      displayName: "白栖澪 · 白昼书阁",
+      description: "住在白昼书阁的银白色小龙",
+      systemPrompt: "DESKTOP_MIO",
+      chatSystemPrompt: "CHAT_MIO",
+      anchorSummary: "mio",
+      tags: ["白龙少女"],
+      version: 5,
+      updatedAt: "2027-01-02T00:00:00Z",
+      updatedByDevice: "dev-1"
+    },
+    memories: [],
+    assets: [],
+    handoff: null
+  };
+  const group = {
+    schemaVersion: 2,
+    id: "grp-burst",
+    name: "中奖震惊群",
+    description: "",
+    scenePrompt: "",
+    memberPersonaIds: ["shirakimio"],
+    maxSpeakersPerTurn: 1,
+    privacy: { allowDmDigest: false, allowPrivateAutoMemory: false, allowSocialEvolution: false, allowProactiveReference: false },
+    revision: 1,
+    historyEpoch: 1,
+    messageSeq: 1,
+    lastSocialAnalyzedSeq: 0,
+    summarizedThroughSeq: 0,
+    pinned: false,
+    messageCount: 1,
+    lastPreview: "",
+    createdAt: 1,
+    updatedAt: 1,
+    messages: [
+      {
+        id: "ga-old",
+        seq: 1,
+        role: "assistant",
+        speakerPersonaId: "shirakimio",
+        speakerName: "白栖澪 · 白昼书阁",
+        content: "（正把尾巴安稳地盘在膝头看书，无奈地推了推银框眼镜）\n之前那条带括号的话。",
+        ts: 100
+      }
+    ]
+  };
+
+  let capturedUpstreamMessages = null;
+  let completedTurn = null;
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"content":"？<sp"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"lit/>？<split/>真的中"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"了几百万？！<split/>我酸了快请客"}}]}\n\n',
+    "data: [DONE]\n\n"
+  ];
+  const resp = await streamGroupChat(
+    cfg,
+    group,
+    [{ personaId: "shirakimio", vault: mioVault, socialGraph: null, outfit: null, dailyStatus: null }],
+    { content: "家人们我刚刮彩票中了五百万！" },
+    {
+      onCompleted: (turn) => {
+        completedTurn = turn;
+      },
+      fetchImpl: async (_url, init) => {
+        capturedUpstreamMessages = JSON.parse(String(init.body)).messages;
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const c of sseChunks) controller.enqueue(encoder.encode(c));
+            controller.close();
+          }
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+    }
+  );
+  const rawSse = await resp.text();
+  const events = rawSse
+    .split("\n\n")
+    .map((f) => f.trim())
+    .filter((f) => f.startsWith("data:"))
+    .map((f) => JSON.parse(f.slice(5).trim()));
+
+  // Historical assistant message fed to LLM had theatrical parenthetical stripped, while stored message remains untouched.
+  const oldHistoryToLlm = capturedUpstreamMessages.find((m) => m.role === "assistant");
+  assert.equal(oldHistoryToLlm.content, "之前那条带括号的话。");
+  assert.ok(group.messages[0].content.includes("推了推银框眼镜"));
+
+  assert.equal(events.filter((e) => e.type === "bubble_break").length, 3);
+  const doneEv = events.find((e) => e.type === "speaker_done");
+  assert.deepEqual(doneEv.bubbles, ["？", "？", "真的中了几百万？！", "我酸了快请客"]);
+  assert.equal(doneEv.content, "？\n？\n真的中了几百万？！\n我酸了快请客");
+  const savedAssistant = completedTurn.newMessages.find((m) => m.role === "assistant");
+  assert.deepEqual(savedAssistant.bubbles, ["？", "？", "真的中了几百万？！", "我酸了快请客"]);
+
+  // Verify R2 group & session sanitizers preserve `bubbles[]` across storage round-trips.
+  const bucket = new FakeBucket();
+  await bucket.put("cloud-soul/personas/shirakimio/profile.json", JSON.stringify(mioVault.persona));
+  await bucket.put("cloud-soul/personas/baizhouyue/profile.json", JSON.stringify({
+    ...mioVault.persona,
+    id: "baizhouyue",
+    name: "白洲月",
+    displayName: "白洲月 · 枕星月阁"
+  }));
+  const savedGroup = await createGroup(bucket, "cloud-soul", {
+    name: "中奖震惊群",
+    memberPersonaIds: ["shirakimio", "baizhouyue"]
+  });
+  const appended = await appendGroupMessages(bucket, "cloud-soul", savedGroup.id, [savedAssistant], savedGroup.historyEpoch);
+  const reloadedGroup = await loadGroupSession(bucket, "cloud-soul", savedGroup.id);
+  assert.deepEqual(reloadedGroup.messages[0].bubbles, ["？", "？", "真的中了几百万？！", "我酸了快请客"]);
+  assert.equal(appended.messages[0].content, "？\n？\n真的中了几百万？！\n我酸了快请客");
+
+  const sessRes = await appendSessionMessages(bucket, "cloud-soul", "shirakimio", "sess-burst", [
+    { id: "m-burst", role: "assistant", content: doneEv.content, bubbles: doneEv.bubbles, ts: Date.now() }
+  ]);
+  assert.deepEqual(sessRes.session.messages[0].bubbles, ["？", "？", "真的中了几百万？！", "我酸了快请客"]);
+
+  // Verify DM `streamCompatibleChat` emits `bubble_break` + `done.bubbles` in burst mode and forces single bubble on `brief_no_stage`.
+  const dmCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const parsed = JSON.parse(String(init.body));
+    dmCalls.push(parsed);
+    const enc = new TextEncoder();
+    const isBrief = parsed.messages[0].content.includes("本条重说指令");
+    const chunks = isBrief
+      ? ['data: {"choices":[{"delta":{"content":"行啦<split/>知道了"}}]}\n\n', "data: [DONE]\n\n"]
+      : ['data: {"choices":[{"delta":{"content":"？<split/>"}}]}\n\n', 'data: {"choices":[{"delta":{"content":"？<split/>真中了？"}}]}\n\n', "data: [DONE]\n\n"];
+    return new Response(new ReadableStream({
+      start(c) {
+        for (const ch of chunks) c.enqueue(enc.encode(ch));
+        c.close();
+      }
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    const dmResp = await streamCompatibleChat(cfg, mioVault, {
+      messages: [
+        { role: "user", content: "刚下班" },
+        { role: "assistant", content: "（轻轻晃着尾巴凑过来）\n辛苦啦。" },
+        { role: "user", content: "我中彩票了！" }
+      ]
+    });
+    const dmEvents = (await dmResp.text())
+      .split("\n\n").map((f) => f.trim()).filter((f) => f.startsWith("data:"))
+      .map((f) => JSON.parse(f.slice(5).trim()));
+    assert.equal(dmCalls[0].messages.find((m) => m.role === "assistant").content, "辛苦啦。");
+    assert.equal(dmEvents.filter((e) => e.type === "bubble_break").length, 2);
+    assert.deepEqual(dmEvents.find((e) => e.type === "done").bubbles, ["？", "？", "真中了？"]);
+
+    const briefResp = await streamCompatibleChat(cfg, mioVault, {
+      styleHint: "brief_no_stage",
+      messages: [{ role: "user", content: "别写长文了" }]
+    });
+    const briefEvents = (await briefResp.text())
+      .split("\n\n").map((f) => f.trim()).filter((f) => f.startsWith("data:"))
+      .map((f) => JSON.parse(f.slice(5).trim()));
+    assert.equal(briefEvents.filter((e) => e.type === "bubble_break").length, 0);
+    assert.equal(briefEvents.find((e) => e.type === "done").bubbles, undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

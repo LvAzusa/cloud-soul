@@ -47,7 +47,7 @@ async function tryBackgroundSync(): Promise<{ synced: boolean; error?: string }>
 
 const server = new McpServer({
   name: "cloud-soul",
-  version: "0.5.0"
+  version: "0.5.1"
 });
 
 // ---- Persona Tools ----
@@ -109,6 +109,7 @@ server.tool(
     displayName: z.string().optional(),
     description: z.string().optional(),
     systemPrompt: z.string().min(1),
+    chatSystemPrompt: z.string().optional().describe("Optional streamlined persona prompt used by mobile PWA chats; falls back to systemPrompt"),
     anchorSummary: z.string().optional(),
     tags: z.array(z.string()).optional(),
     autoMemory: z

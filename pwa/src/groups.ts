@@ -49,6 +49,7 @@ export interface PwaGroupMessage {
   speakerPersonaId?: string;
   speakerName?: string;
   content: string;
+  bubbles?: string[];
   ts: number;
   images?: PwaSessionImageRef[];
   stickers?: PwaSessionStickerRef[];
@@ -297,6 +298,15 @@ function sanitizeGroupMessage(raw: unknown, fallbackIdx: number): PwaGroupMessag
     }
   }
 
+  let bubbles: string[] | undefined;
+  if (raw.role === "assistant" && Array.isArray(raw.bubbles) && raw.bubbles.length >= 2) {
+    const cleanedBubbles = raw.bubbles
+      .slice(0, 6)
+      .map((item) => (typeof item === "string" ? item.trim().slice(0, 8000) : ""))
+      .filter(Boolean);
+    if (cleanedBubbles.length >= 2) bubbles = cleanedBubbles;
+  }
+
   if (!content && images.length === 0 && stickers.length === 0) return null;
   return {
     id,
@@ -304,6 +314,7 @@ function sanitizeGroupMessage(raw: unknown, fallbackIdx: number): PwaGroupMessag
     ...(speakerPersonaId ? { speakerPersonaId } : {}),
     ...(speakerName ? { speakerName } : {}),
     content,
+    ...(bubbles ? { bubbles } : {}),
     ts,
     ...(images.length > 0 ? { images } : {}),
     ...(stickers.length > 0 ? { stickers } : {}),

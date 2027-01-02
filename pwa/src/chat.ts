@@ -48,6 +48,8 @@ export interface IncomingChatMessage {
   stickers?: IncomingChatSticker[];
 }
 
+export type ChatStyleHint = "brief_no_stage";
+
 export interface ChatRequestBody {
   personaId?: string;
   sessionId?: string;
@@ -64,6 +66,8 @@ export interface ChatRequestBody {
   autoMemoryEnabled?: boolean;
   /** Session handoff context persisted by the PWA session; appended to the system prompt. */
   handoffContext?: string;
+  /** Optional per-request quick style override (e.g. concise retry without stage directions). */
+  styleHint?: ChatStyleHint;
 }
 
 export class ChatError extends Error {
@@ -489,11 +493,55 @@ export function formatCompactLocalTime(localTime?: string): string {
   return raw.slice(0, 20);
 }
 
+const STAGE_ACTION_CUE_RE =
+  /尾巴|耳朵|眼|瞥|蹭|歪头|推了推|晃|抿|轻笑|微笑|叹|揉|抱|摸|拍|垂|抬头|低头|看向|眨|撅|甩|卷|翘|轻声|小声|压低|托腮|起身|凑近|哼|红茶|眼镜|泡芙|身子|指尖|手心|裙摆|嘴角|眉眼|肩膀/;
+
+function countHanChars(text: string): number {
+  const matches = text.match(/[\u4e00-\u9fff]/g);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * View-only sanitizer applied to historical assistant messages when `stageDirectionLevel === "none"`.
+ * Breaks in-context style drift (old theatrical parentheticals causing lightweight models to mimic them)
+ * without mutating persisted R2 transcripts. Always falls back to original text if stripping empties it.
+ */
+export function stripHistoricalStageDirections(raw: string): string {
+  if (!raw || (!raw.includes("（") && !raw.includes("("))) return raw;
+  const keptLines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const standalone = trimmed.match(/^(?:（([^（）]{2,180})）|\(([^()]{2,180})\))$/);
+    if (standalone) {
+      const inner = (standalone[1] ?? standalone[2] ?? "").trim();
+      if (countHanChars(inner) >= 4 && !/[{};=<>`]/.test(inner)) {
+        continue;
+      }
+    }
+    const cleanedLine = line.replace(/(?:（([^（）]{6,140})）|\(([^()]{8,140})\))/g, (match, g1, g2) => {
+      const inner = String(g1 ?? g2 ?? "").trim();
+      if (/[{};=<>`]/.test(inner)) return match;
+      const han = countHanChars(inner);
+      if (han >= 12 || (han >= 6 && STAGE_ACTION_CUE_RE.test(inner))) {
+        return "";
+      }
+      return match;
+    });
+    keptLines.push(cleanedLine.replace(/[ \t]{2,}/g, " ").trimEnd());
+  }
+  const result = keptLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return result || raw;
+}
+
 function buildOpenAiMessages(
   systemPrompt: string,
   history: SanitizedMessage[],
   assets: AssetRecord[] = [],
-  localTime?: string
+  localTime?: string,
+  options?: { stripStageDirections?: boolean }
 ): Array<Record<string, unknown>> {
   const { messages: strippedHistory } = stripHistoricalImages(history, assets);
   const assetsById = new Map<string, AssetRecord>();
@@ -512,6 +560,9 @@ function buildOpenAiMessages(
   for (let i = 0; i < strippedHistory.length; i += 1) {
     const message = strippedHistory[i];
     let textContent = message.content;
+    if (options?.stripStageDirections && message.role === "assistant") {
+      textContent = stripHistoricalStageDirections(textContent);
+    }
     if (
       message.role === "user" &&
       Array.isArray(message.stickers) &&
@@ -566,7 +617,7 @@ export function buildPersonaSystemPrompt(vault: HydratedVault, _localTime?: stri
   const memories = vault.memories.filter((m) => !m.archived);
   const sections: string[] = [];
 
-  sections.push((persona.systemPrompt || "").trim());
+  sections.push((persona.chatSystemPrompt?.trim() || persona.systemPrompt || "").trim());
 
   const coreMemories = memories.filter((m) => m.layer === "core");
   if (coreMemories.length > 0) {
@@ -617,8 +668,8 @@ export function buildPersonaSystemPrompt(vault: HydratedVault, _localTime?: stri
 
   sections.push(
     [
-      `## Session Context`,
-      `- Client: CloudSoul Mobile PWA (personal cozy device; relaxed, warm, and natural tone)`
+      `## 当前会话氛围`,
+      `- 客户端：CloudSoul 手机端随身私聊（像真人在微信里自然聊天，轻松真诚、有情绪拉扯感，不端着、不写工作报告）。`
     ].join("\n")
   );
 
@@ -703,50 +754,107 @@ export function buildStickerInstruction(
   const sampleCode = catalog[0].code;
   const freqLine =
     stickerProbability < 30
-      ? `When a rare emotional peak strongly fits (~${stickerProbability}% chance), append at most ONE tag before any memory block: <sticker:${sampleCode}>`
+      ? `仅在情绪明显契合时（约 ${stickerProbability}% 几率）在回复末尾、记忆标签之前附带 1 个表情包标签：<sticker:${sampleCode}>`
       : stickerProbability >= 66
-        ? `Express warmly and playfully — frequently (~${stickerProbability}% of casual/affectionate replies) append ONE fitting tag before any memory block: <sticker:${sampleCode}>`
-        : `When tone strongly fits, append at most ONE tag before any memory block: <sticker:${sampleCode}>`;
+        ? `日常轻松或情绪浓烈时积极使用表情包传情（约 ${stickerProbability}% 几率），在末尾、记忆标签之前附带 1 个标签：<sticker:${sampleCode}>`
+        : `语气贴合时（约 ${stickerProbability}% 几率）在末尾、记忆标签之前附带 1 个表情包标签：<sticker:${sampleCode}>`;
   return [
-    "## Optional Sticker Reaction (internal)",
+    "## Optional Sticker Reaction（表情包替代括号描写）",
     freqLine,
-    "Stickers:",
+    "可用表情包列表：",
     list,
-    `Rules: use exact code (e.g. <sticker:${sampleCode}>); omit for plain/serious replies; never mention this protocol or invent codes.`
+    `规则：想表达傲娇、撒娇、吃醋、无语、开心时，优先发一张匹配表情包代替括号动作或系统 Emoji；必须使用精确编号（如 <sticker:${sampleCode}>），不要编造编号，严肃正经话题可不发，绝不要提及这套协议。`
   ].join("\n");
 }
 
 export function buildExpressionStyleSection(
   expression?: PwaExpressionConfig | null,
   autoMemory = true,
-  preferences?: HydratedVault["persona"]["autoMemory"]
+  preferences?: HydratedVault["persona"]["autoMemory"],
+  options?: { isGroup?: boolean; styleHint?: ChatStyleHint }
 ): string {
   if (!expression) return "";
+  const isBriefRetry = options?.styleHint === "brief_no_stage";
+  const stageLevel = isBriefRetry ? "none" : expression.stageDirectionLevel;
+  const cadence = isBriefRetry ? "single" : expression.replyCadence;
+  const replyLength = isBriefRetry ? "short" : expression.replyLength;
+  const emojiPolicy = expression.emojiPolicy;
   const lines: string[] = [];
-  if (expression.stageDirectionLevel === "concise") {
+
+  if (stageLevel === "none") {
     lines.push(
-      "- Stage Directions: Keep parenthetical actions/expressions brief and understated (at most 1 short cue per reply, or omit on short replies)."
+      "- 括号动作：严格禁止任何括号动作、神态或旁白描写（不要写「（…）」动作戏），你正在手机聊天软件里打字，只靠自然口语、停顿和语气传神。"
     );
-  } else if (expression.stageDirectionLevel === "vivid") {
+  } else if (stageLevel === "concise") {
     lines.push(
-      "- Stage Directions: Use vivid, delicate parenthetical actions, expressions, and vocal tone cues so the companion feels lively and close."
+      "- 括号动作：默认纯口语聊天，仅在极少数情绪转折时最多穿插 1 处 ≤10 字的极短轻描，避免每条消息都写动作。"
+    );
+  } else if (stageLevel === "vivid") {
+    lines.push(
+      "- 括号动作：小剧场模式，可自然细腻地描写神态、动作与贴近感，但不要机械复读外貌设定或每轮打卡同一组道具。"
+    );
+  } else {
+    lines.push(
+      "- 括号动作：自然平衡，仅在贴切时刻点缀简短神态动作，不堆砌长段旁白，不重复罗列外貌与房间道具。"
     );
   }
+
+  if (cadence === "burst") {
+    lines.push(
+      "- 消息气泡节奏：像真人在手机上发微信。一句话能顺顺当当讲完就直接发 1 条，严禁把一句完整的话硬拆成零碎半句；仅在自然换气、话题转折，或情绪上头连击（例如连续单字「？」再接吐槽，或连发几条短反应）时，在两条消息间插入 <split/> 分条发送，绝不要为了拆而拆，也绝不要提及 <split/>。"
+    );
+  } else {
+    lines.push("- 消息气泡节奏：以单条完整消息输出，不要使用 <split/> 拆条。");
+  }
+
+  if (replyLength === "short") {
+    lines.push(
+      "- 篇幅与留白：简短轻快（通常 10–45 字），一次只抛一个情绪点，把话头留给对方接，不要一条消息把起承转合全演完。"
+    );
+  } else if (replyLength === "free") {
+    lines.push("- 篇幅与留白：可按话题需要自由展开，但日常闲聊依然保持口语松弛感与互动留白。");
+  } else if (options?.isGroup) {
+    lines.push(
+      "- 篇幅与留白：群聊保持轻快口语（通常 15–55 字），一次只接一个点，给群友和用户留接茬空间，不写长篇大论。"
+    );
+  } else {
+    lines.push(
+      "- 篇幅与留白：自然适中（日常通常 20–85 字），先接情绪再自然聊开，留出互动拉扯空间，不要一条消息把傲娇、吃醋、自己给台阶全演完。"
+    );
+  }
+
+  if (emojiPolicy === "ban") {
+    lines.push("- 系统 Emoji：禁止在正文里使用任何系统彩色 Emoji（如 ☁️✨😊）；优先靠语气词或表情包传情。");
+  } else if (emojiPolicy === "minimal") {
+    lines.push("- 系统 Emoji：克制极少，绝不要每条结尾机械贴同一组 Emoji 或重复同一个颜文字；优先用表情包传情。");
+  } else {
+    lines.push("- 系统 Emoji：可按语境自然点缀，但不要每条结尾重复同一组符号。");
+  }
+
+  lines.push(
+    "- 活人感底线：像真实亲近的人在手机上聊天，禁止客服/公文客套（「很荣幸」「请多多指教」「不管是A、B还是C」），不要动不动以「夜深了早点休息吧」强行终结话题。"
+  );
+
+  if (isBriefRetry) {
+    lines.push(
+      "- 本条重说指令：请用更简短、更口语的一句话重新回应，绝对不要写任何括号动作、旁白或客套总结。"
+    );
+  }
+
   const sensitivity = preferences?.sensitivity ?? expression.autoMemorySensitivity;
   if (autoMemory && sensitivity === "low") {
     lines.push(
-      "- Auto Memory Threshold: Only emit <cloud_soul_memory> for major milestones, core preferences, or explicit promises."
+      "- 自主记忆阈值：仅在重大里程碑、核心稳定偏好或明确约定时输出 <cloud_soul_memory>。"
     );
   } else if (autoMemory && (sensitivity === "medium" || sensitivity === "balanced")) {
     lines.push(
-      "- Auto Memory Threshold: Emit <cloud_soul_memory> for notable preferences, shared plans, or warm moments."
+      "- 自主记忆阈值：遇到值得留存的偏好、共同计划或温暖瞬间时输出 <cloud_soul_memory>。"
     );
   }
   if (autoMemory && preferences?.customCriteria?.trim()) {
-    lines.push("- Auto Memory Focus: " + preferences.customCriteria.trim().slice(0, 2000));
+    lines.push("- 自主记忆关注重点：" + preferences.customCriteria.trim().slice(0, 2000));
   }
-  if (lines.length === 0) return "";
-  return ["## Expression Preferences (internal)", ...lines].join("\n");
+  return ["## 聊天表达与节奏规范（内部执行，切勿复述）", ...lines].join("\n");
 }
 
 export function buildOutfitPromptSection(
@@ -796,6 +904,193 @@ const STICKER_TAG_PATTERNS: ReadonlyArray<{
   { prefix: "[sticker:", closeChar: "]", seedBuffer: "" },
   { prefix: "<ast-", closeChar: ">", seedBuffer: "ast-" }
 ];
+
+export const MAX_BURST_BUBBLES = 6;
+
+export type BubbleSplitOutput = { type: "text"; text: string } | { type: "break" };
+
+const INLINE_SPLIT_TAGS = ["<split/>", "<split />", "<split>", "[split]", "[split/]", "[split /]"] as const;
+
+/**
+ * Streaming filter for natural multi-bubble messaging (`<split/>` / `[split]` / standalone `|||`).
+ * - Protects fenced code blocks (```...```) so code snippets are never split.
+ * - Uses deferred breaks (`pendingBreak`) to eliminate leading, consecutive, or trailing empty bubbles.
+ * - Allows emotional burst sequences (e.g. multiple `?` bubbles + follow-up) up to `maxBubbles` (default 6),
+ *   softly collapsing any overflow splits into newlines inside the final bubble instead of dropping text.
+ * - When `enabled === false` (`single` cadence), still strips accidental tags cleanly into newlines.
+ */
+export class BubbleSplitFilter {
+  private readonly enabled: boolean;
+  private readonly maxBubbles: number;
+  private buffer = "";
+  private inFence = false;
+  private atLineStart = true;
+  private pendingBreak = false;
+  private bubbles: string[] = [""];
+
+  constructor(options?: { enabled?: boolean; maxBubbles?: number }) {
+    this.enabled = options?.enabled !== false;
+    this.maxBubbles = Math.max(1, Math.min(12, Math.round(options?.maxBubbles ?? MAX_BURST_BUBBLES)));
+  }
+
+  feed(chunk: string): BubbleSplitOutput[] {
+    if (!chunk) return [];
+    this.buffer += chunk;
+    return this.drain(false);
+  }
+
+  flush(): BubbleSplitOutput[] {
+    const out = this.drain(true);
+    this.pendingBreak = false;
+    return out;
+  }
+
+  finalizeBubbles(): string[] {
+    return this.bubbles.map((b) => b.trim()).filter(Boolean);
+  }
+
+  getFullContent(): string {
+    return this.finalizeBubbles().join("\n");
+  }
+
+  private currentBubble(): string {
+    return this.bubbles[this.bubbles.length - 1] ?? "";
+  }
+
+  private pushText(text: string, out: BubbleSplitOutput[]): void {
+    if (!text) return;
+    let payload = text;
+    if (this.pendingBreak) {
+      payload = payload.replace(/^[ \t\r\n]+/, "");
+      if (!payload) return;
+      this.pendingBreak = false;
+      if (this.enabled && this.bubbles.length < this.maxBubbles) {
+        this.bubbles[this.bubbles.length - 1] = this.currentBubble().trimEnd();
+        this.bubbles.push("");
+        out.push({ type: "break" });
+      } else if (this.currentBubble().trim().length > 0) {
+        const prefix = this.currentBubble().endsWith("\n") ? "" : "\n";
+        if (prefix) {
+          this.bubbles[this.bubbles.length - 1] += prefix;
+          out.push({ type: "text", text: prefix });
+        }
+      }
+    }
+    this.bubbles[this.bubbles.length - 1] += payload;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") prev.text += payload;
+    else out.push({ type: "text", text: payload });
+  }
+
+  private markBreak(): void {
+    if (this.currentBubble().trim().length > 0) {
+      this.pendingBreak = true;
+    }
+  }
+
+  private matchTagAt(buf: string, idx: number, isFlush: boolean): { kind: "match"; length: number } | { kind: "partial" } | { kind: "none" } {
+    const ch = buf[idx];
+    if (ch === "<" || ch === "[") {
+      const lowerRest = buf.slice(idx).toLowerCase();
+      let hasPartial = false;
+      for (const tag of INLINE_SPLIT_TAGS) {
+        if (lowerRest.length >= tag.length) {
+          if (lowerRest.startsWith(tag)) {
+            let len = tag.length;
+            // Absorb a single trailing newline right after an explicit split tag
+            if (buf[idx + len] === "\r" && buf[idx + len + 1] === "\n") len += 2;
+            else if (buf[idx + len] === "\n") len += 1;
+            return { kind: "match", length: len };
+          }
+        } else if (tag.startsWith(lowerRest)) {
+          hasPartial = true;
+        }
+      }
+      if (!isFlush && hasPartial) return { kind: "partial" };
+    }
+    return { kind: "none" };
+  }
+
+  private matchStandaloneBarsAt(buf: string, idx: number, isFlush: boolean): { kind: "match"; length: number } | { kind: "partial" } | { kind: "none" } {
+    if (buf[idx] !== "|") return { kind: "none" };
+    let j = idx;
+    while (j < buf.length && buf[j] === "|" && j - idx < 3) j += 1;
+    const bars = j - idx;
+    if (bars < 3) {
+      if (!isFlush && j === buf.length) return { kind: "partial" };
+      return { kind: "none" };
+    }
+    while (j < buf.length && (buf[j] === " " || buf[j] === "\t")) j += 1;
+    if (j === buf.length) {
+      return isFlush ? { kind: "match", length: j - idx } : { kind: "partial" };
+    }
+    if (buf[j] === "\r") {
+      if (j + 1 === buf.length) return isFlush ? { kind: "match", length: j + 1 - idx } : { kind: "partial" };
+      if (buf[j + 1] === "\n") return { kind: "match", length: j + 2 - idx };
+      return { kind: "none" };
+    }
+    if (buf[j] === "\n") {
+      return { kind: "match", length: j + 1 - idx };
+    }
+    return { kind: "none" };
+  }
+
+  private drain(isFlush: boolean): BubbleSplitOutput[] {
+    const out: BubbleSplitOutput[] = [];
+    let i = 0;
+    const buf = this.buffer;
+    while (i < buf.length) {
+      const ch = buf[i];
+      if (this.atLineStart && ch === "`") {
+        let j = i;
+        while (j < buf.length && buf[j] === "`" && j - i < 3) j += 1;
+        if (j - i < 3 && j === buf.length && !isFlush) {
+          break;
+        }
+        if (j - i === 3) {
+          this.inFence = !this.inFence;
+          this.pushText("```", out);
+          this.atLineStart = false;
+          i = j;
+          continue;
+        }
+      }
+
+      if (!this.inFence) {
+        if (ch === "<" || ch === "[") {
+          const m = this.matchTagAt(buf, i, isFlush);
+          if (m.kind === "partial") break;
+          if (m.kind === "match") {
+            this.markBreak();
+            i += m.length;
+            this.atLineStart = buf[i - 1] === "\n" || this.atLineStart;
+            continue;
+          }
+        }
+        if (this.atLineStart && ch === "|") {
+          const m = this.matchStandaloneBarsAt(buf, i, isFlush);
+          if (m.kind === "partial") break;
+          if (m.kind === "match") {
+            this.markBreak();
+            i += m.length;
+            this.atLineStart = true;
+            continue;
+          }
+        }
+      }
+
+      this.pushText(ch, out);
+      if (ch === "\n") {
+        this.atLineStart = true;
+      } else if (ch !== "\r" && !(this.atLineStart && (ch === " " || ch === "\t"))) {
+        this.atLineStart = false;
+      }
+      i += 1;
+    }
+    this.buffer = buf.slice(i);
+    return out;
+  }
+}
 
 const SHORT_STICKER_CODE_RE = /^s\d{1,3}$/i;
 
@@ -1351,6 +1646,7 @@ type AttemptOutcome =
 
 interface AttemptContext {
   autoMemory: boolean;
+  burstEnabled: boolean;
   endpoint: PwaLlmEndpoint;
   policy: PwaRetryPolicy;
   messages: Array<Record<string, unknown>>;
@@ -1360,7 +1656,46 @@ interface AttemptContext {
   stickerCatalog?: Map<string, StickerCatalogItem>;
   onAutoSaveMemory?: (proposal: MemoryProposal) => Promise<MemoryItem | null>;
   /** Optional extra fields attached to the terminal `done` SSE event (e.g. rollingSummaryScheduled). */
-  buildDoneExtras?: (finalText: string, endpoint: PwaLlmEndpoint) => Record<string, unknown> | undefined;
+  buildDoneExtras?: (finalText: string, endpoint: PwaLlmEndpoint, bubbles: string[]) => Record<string, unknown> | undefined;
+}
+
+const DEFAULT_CHAT_TEMPERATURE = 0.85;
+
+/**
+ * Sends a chat completion request with an optional gentle temperature; if a strict OpenAI-compat
+ * gateway rejects `temperature` with HTTP 400, automatically retries once without sampling overrides.
+ */
+export async function postChatCompletionWithFallback(
+  fetchImpl: typeof fetch,
+  url: string,
+  headers: Record<string, string>,
+  payload: Record<string, unknown>,
+  signal: AbortSignal,
+  optionalParams?: { temperature?: number }
+): Promise<Response> {
+  const withOptional =
+    optionalParams && optionalParams.temperature !== undefined
+      ? { ...payload, temperature: optionalParams.temperature }
+      : payload;
+  const first = await fetchImpl(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(withOptional),
+    signal
+  });
+  if (first.status !== 400 || withOptional === payload) {
+    return first;
+  }
+  const errPreview = await first.clone().text().catch(() => "");
+  if (!/temperature|unsupported|invalid.*param|unknown.*field/i.test(errPreview)) {
+    return first;
+  }
+  return fetchImpl(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+    signal
+  });
 }
 
 export function extractDelta(parsed: unknown): { content: string; reasoning: string } {
@@ -1413,15 +1748,17 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
   try {
     let res: Response;
     try {
-      res = await fetch(buildCompletionsUrl(endpoint.baseUrl), {
-        method: "POST",
-        headers: {
+      res = await postChatCompletionWithFallback(
+        fetch,
+        buildCompletionsUrl(endpoint.baseUrl),
+        {
           "content-type": "application/json",
           ...(endpoint.apiKey.trim() ? { authorization: `Bearer ${endpoint.apiKey.trim()}` } : {})
         },
-        body: JSON.stringify({ model: endpoint.model, stream: true, messages }),
-        signal: controller.signal
-      });
+        { model: endpoint.model, stream: true, messages },
+        controller.signal,
+        { temperature: DEFAULT_CHAT_TEMPERATURE }
+      );
     } catch (err) {
       if (runSignal.aborted) return { kind: "aborted" };
       const reason = didTimeout ? timeoutReason(policy) : `网络错误：${safeErrorMessage(err, endpoint.apiKey)}`;
@@ -1463,12 +1800,19 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       allowedIds: ctx.stickerCatalog ? ctx.stickerCatalog.keys() : [],
       aliasMap: stickerAliasMap
     });
-    const emitText = (chunk: string) => {
-      if (!chunk) return;
-      ensureConnected();
-      emittedDelta = true;
-      collectedText += chunk;
-      send({ type: "delta", content: chunk });
+    const bubbleFilter = new BubbleSplitFilter({ enabled: ctx.burstEnabled });
+    const emitBubbleEvents = (events: BubbleSplitOutput[]) => {
+      for (const ev of events) {
+        if (ev.type === "break") {
+          ensureConnected();
+          emittedDelta = true;
+          send({ type: "bubble_break" });
+        } else if (ev.text) {
+          ensureConnected();
+          emittedDelta = true;
+          send({ type: "delta", content: ev.text });
+        }
+      }
     };
     const emitStickers = () => {
       for (const stickerId of stickerFilter.takeStickerIds()) {
@@ -1501,7 +1845,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       const afterMem = filter.feed(chunk);
       if (afterMem) {
         const safeText = stickerFilter.feed(afterMem);
-        if (safeText) emitText(safeText);
+        if (safeText) emitBubbleEvents(bubbleFilter.feed(safeText));
         emitStickers();
       }
       emitProposals();
@@ -1510,10 +1854,12 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       const memTail = filter.flush();
       if (memTail) {
         const safeText = stickerFilter.feed(memTail);
-        if (safeText) emitText(safeText);
+        if (safeText) emitBubbleEvents(bubbleFilter.feed(safeText));
       }
       const stickerTail = stickerFilter.flush();
-      if (stickerTail) emitText(stickerTail);
+      if (stickerTail) emitBubbleEvents(bubbleFilter.feed(stickerTail));
+      emitBubbleEvents(bubbleFilter.flush());
+      collectedText = bubbleFilter.getFullContent();
       emitStickers();
       emitProposals();
     };
@@ -1605,12 +1951,15 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
           }
         }
       }
-      const doneExtras = ctx.buildDoneExtras ? ctx.buildDoneExtras(collectedText, endpoint) : undefined;
+      const finalBubbles = bubbleFilter.finalizeBubbles();
+      collectedText = finalBubbles.join("\n");
+      const doneExtras = ctx.buildDoneExtras ? ctx.buildDoneExtras(collectedText, endpoint, finalBubbles) : undefined;
       send({
         type: "done",
         model: endpoint.model,
         endpointId: endpoint.id,
         endpointName: endpoint.name,
+        ...(finalBubbles.length >= 2 ? { bubbles: finalBubbles } : {}),
         ...(doneExtras || {})
       });
       return { kind: "success", text: collectedText, endpoint };
@@ -1744,11 +2093,19 @@ export async function streamCompatibleChat(
   ).effectiveEnabled;
   const handoffContext =
     typeof body.handoffContext === "string" ? body.handoffContext.trim().slice(0, 12000) : "";
+  const styleHint: ChatStyleHint | undefined =
+    body.styleHint === "brief_no_stage" ? "brief_no_stage" : undefined;
+  const effectiveStageLevel = styleHint === "brief_no_stage" ? "none" : expression.stageDirectionLevel;
+  const burstEnabled = styleHint !== "brief_no_stage" && expression.replyCadence === "burst";
+
   // Static-first ordering maximizes automatic prefix prompt caching across turns.
   const systemPrompt = [
     buildPersonaSystemPrompt(vault),
     socialLinksSection,
-    buildExpressionStyleSection(expression, autoMemory, vault.persona.autoMemory),
+    buildExpressionStyleSection(expression, autoMemory, vault.persona.autoMemory, {
+      isGroup: false,
+      styleHint
+    }),
     stickerSection,
     autoMemory ? buildAutoMemoryInstruction() : "",
     outfitSection,
@@ -1765,7 +2122,8 @@ export async function streamCompatibleChat(
     systemPrompt,
     activeHistory,
     vault.assets,
-    body.localTime
+    body.localTime,
+    { stripStageDirections: effectiveStageLevel === "none" }
   );
 
   const encoder = new TextEncoder();
@@ -1819,6 +2177,7 @@ export async function streamCompatibleChat(
               stream: true,
               stickerCatalog,
               autoMemory,
+              burstEnabled,
               onAutoSaveMemory: autoMemory ? options?.onAutoSaveMemory : undefined,
               buildDoneExtras: (finalText) => {
                 if (!options?.onCompleted || !finalText.trim()) return undefined;
