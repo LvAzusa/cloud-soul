@@ -24,6 +24,7 @@ import {
 } from "./config.ts";
 import {
   BubbleSplitFilter,
+  EmojiStripFilter,
   MemoryTagFilter,
   StickerTagFilter,
   buildAutoMemoryInstruction,
@@ -35,6 +36,7 @@ import {
   postChatCompletionWithFallback,
   stickerChanceForTurn,
   stripHistoricalStageDirections,
+  stripSystemEmojis,
   extractDelta,
   extractMessageContent,
   extractStickerCatalog,
@@ -606,11 +608,18 @@ function buildGroupUpstreamMessages(
   speakerId: string,
   history: RuntimeGroupMessage[],
   localTime?: string,
-  options?: { stripStageDirections?: boolean }
+  options?: { stripStageDirections?: boolean; stripEmojis?: boolean }
 ): Array<Record<string, unknown>> {
   const recent = history.slice(-20);
   const compactTime = formatCompactLocalTime(localTime);
   const messages: Array<Record<string, unknown>> = [{ role: "system", content: systemPrompt }];
+
+  const cleanHistoryText = (raw: string): string => {
+    let out = raw;
+    if (options?.stripStageDirections) out = stripHistoricalStageDirections(out);
+    if (options?.stripEmojis) out = stripSystemEmojis(out, { preserveIfEmpty: true });
+    return out;
+  };
 
   for (let i = 0; i < recent.length; i += 1) {
     const m = recent[i];
@@ -618,8 +627,7 @@ function buildGroupUpstreamMessages(
       ? `[引用 ${m.quote.speakerName || "消息"}：${m.quote.excerpt}]\n`
       : "";
     if (m.role === "assistant" && m.speakerPersonaId === speakerId) {
-      const cleaned = options?.stripStageDirections ? stripHistoricalStageDirections(m.content) : m.content;
-      messages.push({ role: "assistant", content: cleaned });
+      messages.push({ role: "assistant", content: cleanHistoryText(m.content) });
     } else if (m.role === "user") {
       const timeTag = i === recent.length - 1 && compactTime ? `[${compactTime}] ` : "";
       const stickerNotes = (m.stickers || [])
@@ -653,7 +661,7 @@ function buildGroupUpstreamMessages(
       const stickerNotes = (m.stickers || [])
         .map((s) => `[发送了表情包：${s.label || "贴纸"}]`)
         .join(" ");
-      const rawOther = options?.stripStageDirections ? stripHistoricalStageDirections(m.content) : m.content;
+      const rawOther = cleanHistoryText(m.content);
       const textBody = [rawOther, stickerNotes].filter(Boolean).join(" ").trim();
       messages.push({
         role: "user",
@@ -871,7 +879,10 @@ export async function streamGroupChat(
             pid,
             workingHistory,
             body.localTime,
-            { stripStageDirections: effectiveStageLevel === "none" }
+            {
+              stripStageDirections: effectiveStageLevel === "none",
+              stripEmojis: speakerExpr.emojiPolicy !== "allow"
+            }
           );
           const stickerItems = chance ? extractStickerCatalog(member.vault.assets) : [];
           const stickerCatalog = new Map(stickerItems.map((s) => [s.id, s]));
@@ -881,6 +892,7 @@ export async function streamGroupChat(
             allowedIds: stickerCatalog.keys(),
             aliasMap: stickerAliasMap
           });
+          const emojiFilter = new EmojiStripFilter(speakerExpr.emojiPolicy === "ban");
           const bubbleFilter = new BubbleSplitFilter({ enabled: burstEnabled });
           const matchedStickerIds: string[] = [];
           const collectedProposals: MemoryProposal[] = [];
@@ -942,7 +954,8 @@ export async function streamGroupChat(
                   if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
                 }
                 if (safe) {
-                  emitBubbleEvents(bubbleFilter.feed(safe));
+                  const emojiClean = emojiFilter.feed(safe);
+                  if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
                 }
               };
 
@@ -986,13 +999,19 @@ export async function streamGroupChat(
               }
               if (memTail) {
                 const safeFromTail = stickerFilter.feed(memTail);
-                if (safeFromTail) emitBubbleEvents(bubbleFilter.feed(safeFromTail));
+                const emojiClean = safeFromTail ? emojiFilter.feed(safeFromTail) : "";
+                if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
               }
               const tail = stickerFilter.flush();
               for (const sid of stickerFilter.takeStickerIds()) {
                 if (!matchedStickerIds.includes(sid)) matchedStickerIds.push(sid);
               }
-              if (tail) emitBubbleEvents(bubbleFilter.feed(tail));
+              if (tail) {
+                const emojiClean = emojiFilter.feed(tail);
+                if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
+              }
+              const emojiTail = emojiFilter.flush();
+              if (emojiTail) emitBubbleEvents(bubbleFilter.feed(emojiTail));
               emitBubbleEvents(bubbleFilter.flush());
               speakerDone = true;
               break;

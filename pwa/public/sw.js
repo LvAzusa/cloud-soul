@@ -1,4 +1,7 @@
-const CACHE_NAME = "cloud-soul-shell-v39";
+const CACHE_NAME = "cloud-soul-shell-v40";
+const MEDIA_CACHE_NAME = "cloud-soul-media-v1";
+const IMMUTABLE_MEDIA_PATH_RE =
+  /^\/api\/(?:assets\/[^/]+\/[a-f0-9]{64}\/thumb|groups\/avatars\/[a-f0-9]{64})$/i;
 const SHELL_ASSETS = [
   "/",
   "/styles.css",
@@ -21,7 +24,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME)
+          .filter((key) => key !== CACHE_NAME && key !== MEDIA_CACHE_NAME)
           .map((key) => caches.delete(key))
       )
     )
@@ -31,9 +34,36 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
+  const url = new URL(request.url);
+
+  if (request.method === "POST" && url.pathname === "/api/auth/logout") {
+    caches.delete(MEDIA_CACHE_NAME).catch(() => undefined);
+    return;
+  }
+
   if (request.method !== "GET") return;
 
-  const url = new URL(request.url);
+  // Cache-first for content-addressed immutable avatars & thumbnails only (zero network lag across tabs)
+  if (IMMUTABLE_MEDIA_PATH_RE.test(url.pathname)) {
+    event.respondWith(
+      caches.open(MEDIA_CACHE_NAME).then(async (cache) => {
+        const hit = await cache.match(request);
+        if (hit) return hit;
+        const response = await fetch(request);
+        if (response.status === 401) {
+          caches.delete(MEDIA_CACHE_NAME).catch(() => undefined);
+          return response;
+        }
+        const ct = (response.headers.get("content-type") || "").toLowerCase();
+        const cc = (response.headers.get("cache-control") || "").toLowerCase();
+        if (response.ok && ct.startsWith("image/") && cc.includes("immutable")) {
+          cache.put(request, response.clone()).catch(() => undefined);
+        }
+        return response;
+      })
+    );
+    return;
+  }
 
   // Never cache dynamic JSON API calls in the shell cache
   if (url.pathname.startsWith("/api/")) {

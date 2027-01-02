@@ -25,12 +25,14 @@ import {
 import { broadcastWebPush, upsertPushSubscription, removePushSubscription } from "../src/push.ts";
 import {
   BubbleSplitFilter,
+  EmojiStripFilter,
   MAX_BURST_BUBBLES,
   buildPersonaSystemPrompt,
   generateProactivePushMessage,
   postChatCompletionWithFallback,
   stickerChanceForTurn,
-  stripHistoricalStageDirections
+  stripHistoricalStageDirections,
+  stripSystemEmojis
 } from "../src/chat.ts";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -1756,7 +1758,7 @@ test("PWA auth hardening: fail-closed session secret, no Bearer password bypass,
 
   const healthUnauth = await callWorker(env, "/api/health");
   assert.equal(healthUnauth.res.status, 200);
-  assert.equal(healthUnauth.body.version, "0.5.1");
+  assert.equal(healthUnauth.body.version, "0.5.2");
   assert.equal(healthUnauth.body.endpointCount, 2);
   for (const key of [
     "ok",
@@ -3238,6 +3240,15 @@ test("Batch 3 voice: pure cloud API TTS, multi-segment emotion director (local +
   assert.equal(buildStickerInstruction(sampleCatalog, 0), "");
   assert.ok(buildStickerInstruction(sampleCatalog, 15).includes("15%"));
   assert.ok(buildStickerInstruction(sampleCatalog, 80).includes("80%"));
+
+  const multiCatalog = [
+    ...sampleCatalog,
+    { code: "S2", id: "ast-2", sha256: "b".repeat(64), filename: "s2.png", cue: "傲娇" }
+  ];
+  const multiStickerPrompt = buildStickerInstruction(multiCatalog, 40);
+  assert.ok(multiStickerPrompt.includes("<sticker:编号>"));
+  assert.equal(multiStickerPrompt.includes("<sticker:S1>"), false);
+  assert.ok(multiStickerPrompt.includes("避免偷懒总选第一张"));
 
   const styleSection = buildExpressionStyleSection(customCfg.expression);
   assert.ok(styleSection.includes("小剧场模式"));
@@ -5306,6 +5317,20 @@ test("v0.5.1 stripHistoricalStageDirections cleans theatrical parentheticals wit
 
   const stageOnly = "（轻轻叹了口气，歪着头看向窗外）";
   assert.equal(stripHistoricalStageDirections(stageOnly), stageOnly);
+
+  // Emoji drift guard & deterministic ban-mode stripping (with split UTF-16 surrogate safety)
+  assert.equal(stripSystemEmojis("不准偷懒晃悠！✨🐾\n预定一罐新茶叶啦。🍵✨"), "不准偷懒晃悠！\n预定一罐新茶叶啦。");
+  const codeWithEmoji = "看下代码：\n```js\nconst icon = '✨';\n```\n行啦🍵";
+  assert.equal(stripSystemEmojis(codeWithEmoji), "看下代码：\n```js\nconst icon = '✨';\n```\n行啦");
+  const ef = new EmojiStripFilter(true);
+  const emojiStream = "耶！✨🐾快去买🍵✨";
+  let rebuilt = "";
+  for (let i = 0; i < emojiStream.length; i += 1) {
+    // Feed raw UTF-16 code units one by one (intentionally splitting surrogate pairs!)
+    rebuilt += ef.feed(emojiStream.slice(i, i + 1));
+  }
+  rebuilt += ef.flush();
+  assert.equal(rebuilt, "耶！快去买");
 });
 
 test("v0.5.1 dual-track chatSystemPrompt, group publicDescription injection, role-paced director, and 400 temperature fallback", async () => {

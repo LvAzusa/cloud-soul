@@ -145,7 +145,7 @@ export interface Env extends RuntimeConfigEnv {
   PWA_CONFIG_KEY?: string;
 }
 
-const SERVICE_VERSION = "0.5.1";
+const SERVICE_VERSION = "0.5.2";
 const MAX_LOGIN_BODY_BYTES = 4 * 1024;
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_MULTIPART_BODY_BYTES = 20 * 1024 * 1024;

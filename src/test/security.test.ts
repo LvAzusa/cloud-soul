@@ -868,7 +868,8 @@ test("frontend, service worker, sidecar UI, and package scripts contain hardenin
   assert.ok(pwaApp.includes("serializeImageForPersistence"));
 
   const sw = fs.readFileSync(path.join(root, "pwa/public/sw.js"), "utf8");
-  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v39";'));
+  assert.ok(sw.includes('const CACHE_NAME = "cloud-soul-shell-v40";'));
+  assert.ok(sw.includes('const MEDIA_CACHE_NAME = "cloud-soul-media-v1";'));
   assert.equal(sw.includes("cloud-soul-shell-v32"), false);
 
   const consoleApp = fs.readFileSync(path.join(root, "sidecars/console/app.js"), "utf8");

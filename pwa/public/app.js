@@ -428,6 +428,7 @@ function showToast(message) {
 
 class AuthRequiredError extends Error {}
 function showLogin() {
+  clearAvatarMemoryCache();
   openModal("loginModal");
   setTimeout(() => {
     const input = document.getElementById("loginPassword");
@@ -4014,6 +4015,7 @@ async function setHandoffLifecycleStatus(status, opts = {}) {
     if (!state.vault) state.vault = {};
     if (data.handoff) state.vault.handoff = data.handoff;
     maybeSeedEmptySessionWithHandoff();
+    if (typeof warmAllKnownAvatars === "function") warmAllKnownAvatars();
     renderAll();
     return true;
   } catch (err) {
@@ -6326,11 +6328,123 @@ function switchTab(tabId, direct = false) {
   });
 }
 
+const AVATAR_MEDIA_CACHE_NAME = "cloud-soul-media-v1";
+const avatarObjectUrlMap = new Map();
+const avatarInflightMap = new Map();
+const avatarSrcByPersona = new Map();
+
+function rememberPersonaAvatarSrc(personaId, rawUrl) {
+  if (!personaId || !rawUrl) return;
+  avatarSrcByPersona.set(personaId, rawUrl);
+}
+
+function resolveInstantMediaSrc(rawUrl) {
+  if (!rawUrl) return "";
+  const cached = avatarObjectUrlMap.get(rawUrl);
+  if (cached) return cached;
+  primeAvatarUrl(rawUrl);
+  return rawUrl;
+}
+
+function primeAvatarUrl(rawUrl) {
+  if (!rawUrl || avatarObjectUrlMap.has(rawUrl) || avatarInflightMap.has(rawUrl)) {
+    return avatarInflightMap.get(rawUrl) || Promise.resolve(avatarObjectUrlMap.get(rawUrl) || "");
+  }
+  const task = (async () => {
+    try {
+      const res = await fetch(rawUrl, { credentials: "same-origin" });
+      if (!res.ok) return "";
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      if (!ct.startsWith("image/")) return "";
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      // Pre-decode offscreen so subsequent DOM mounts paint instantaneously without flash
+      try {
+        const probe = new Image();
+        probe.src = objUrl;
+        if (typeof probe.decode === "function") await probe.decode();
+      } catch {
+        // decode may fail on unsupported formats; blob URL is still valid
+      }
+      avatarObjectUrlMap.set(rawUrl, objUrl);
+      // Upgrade any currently mounted images sharing this raw source in place (no innerHTML wipe)
+      document.querySelectorAll("img[data-raw-src]").forEach((img) => {
+        if (img.dataset.rawSrc === rawUrl && img.src !== objUrl) {
+          img.src = objUrl;
+        }
+      });
+      return objUrl;
+    } catch {
+      return "";
+    } finally {
+      avatarInflightMap.delete(rawUrl);
+    }
+  })();
+  avatarInflightMap.set(rawUrl, task);
+  return task;
+}
+
+function warmAllKnownAvatars() {
+  const urls = new Set();
+  const activeAsset = activeDisplayAvatarAsset();
+  if (activeAsset && state.vault?.persona?.id) {
+    const raw = thumbUrl(activeAsset);
+    if (raw) {
+      rememberPersonaAvatarSrc(state.vault.persona.id, raw);
+      urls.add(raw);
+    }
+  }
+  for (const f of state.socialHub?.friends || []) {
+    if (f?.id && f.avatarSha256 && ASSET_SHA256_RE.test(f.avatarSha256)) {
+      const raw = thumbUrl({ personaId: f.id, sha256: f.avatarSha256 });
+      if (raw) {
+        rememberPersonaAvatarSrc(f.id, raw);
+        urls.add(raw);
+      }
+    }
+  }
+  for (const g of state.socialHub?.groups || []) {
+    if (g?.avatarSha256) {
+      const raw = groupAvatarUrl(g.avatarSha256);
+      if (raw) urls.add(raw);
+    }
+  }
+  if (state.activeGroup?.avatarSha256) {
+    const raw = groupAvatarUrl(state.activeGroup.avatarSha256);
+    if (raw) urls.add(raw);
+  }
+  for (const url of urls) primeAvatarUrl(url);
+}
+
+function clearAvatarMemoryCache() {
+  for (const objUrl of avatarObjectUrlMap.values()) {
+    try {
+      URL.revokeObjectURL(objUrl);
+    } catch {}
+  }
+  avatarObjectUrlMap.clear();
+  avatarInflightMap.clear();
+  avatarSrcByPersona.clear();
+  if (typeof caches !== "undefined" && caches?.delete) {
+    caches.delete(AVATAR_MEDIA_CACHE_NAME).catch(() => undefined);
+  }
+}
+
 function renderAvatar(el, asset) {
   if (!el) return;
   if (asset) {
-    el.innerHTML = `<img src="${escapeHtml(thumbUrl(asset))}" alt="avatar" />`;
+    const rawSrc = thumbUrl(asset);
+    if (asset.personaId && rawSrc) rememberPersonaAvatarSrc(asset.personaId, rawSrc);
+    const existingImg = el.querySelector("img");
+    if (el.dataset.avatarKey === rawSrc && existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
+      return;
+    }
+    const displaySrc = resolveInstantMediaSrc(rawSrc);
+    el.dataset.avatarKey = rawSrc;
+    el.innerHTML = `<img src="${escapeHtml(displaySrc)}" data-raw-src="${escapeHtml(thumbUrl(asset))}" alt="avatar" decoding="async" />`;
   } else {
+    if (el.dataset.avatarKey === "__fallback__" && el.querySelector(".avatar-fallback")) return;
+    el.dataset.avatarKey = "__fallback__";
     el.innerHTML = svgIcon("sparkles", "avatar-fallback");
   }
 }
@@ -6529,6 +6643,7 @@ async function ensureActiveVaultLoaded(opts = {}) {
       hideChatStatus();
     }
     maybeSeedEmptySessionWithHandoff();
+    if (typeof warmAllKnownAvatars === "function") warmAllKnownAvatars();
     renderAll();
     if (initialize || !opts.refresh) {
       syncSessionsFromCloud(targetPersonaId).catch(() => undefined);
@@ -6966,6 +7081,7 @@ function setupEvents() {
     } catch {
       // ignore
     }
+    clearAvatarMemoryCache();
     state.vault = null;
     await checkHealthAndBoot();
   });
@@ -7266,6 +7382,7 @@ function setupEvents() {
   document.getElementById("chkAutoHandoffNewChat").addEventListener("change", (e) => {
     setAutoHandoffNewChat(e.target.checked);
     maybeSeedEmptySessionWithHandoff();
+    if (typeof warmAllKnownAvatars === "function") warmAllKnownAvatars();
     renderAll();
   });
 
@@ -7329,6 +7446,7 @@ function setupEvents() {
   document.getElementById("chkHandoffAutoNewChat").addEventListener("change", (e) => {
     setAutoHandoffNewChat(e.target.checked);
     maybeSeedEmptySessionWithHandoff();
+    if (typeof warmAllKnownAvatars === "function") warmAllKnownAvatars();
     renderAll();
   });
   document.getElementById("btnHandoffAccept").addEventListener("click", acceptHandoffFromModal);
@@ -8753,23 +8871,45 @@ function personaDisplayName(personaId) {
   return personaId;
 }
 
+function personaShortName(personaId) {
+  if (!personaId) return "好友";
+  if (state.vault?.persona?.id === personaId && state.vault.persona.name) {
+    return state.vault.persona.name.trim();
+  }
+  const fromHub = (state.socialHub?.friends || []).find((f) => f.id === personaId);
+  if (fromHub?.name) return fromHub.name.trim();
+  const fromList = (state.personas || []).find((p) => p.id === personaId);
+  if (fromList?.name) return fromList.name.trim();
+  const full = personaDisplayName(personaId);
+  return full.split(/\s*[·•｜|]\s*/)[0].trim() || full;
+}
+
 function personaAvatarThumbSrc(personaId) {
   if (!personaId) return "";
   if (state.vault?.persona?.id === personaId) {
     const asset = activeDisplayAvatarAsset();
-    return asset ? thumbUrl(asset) : "";
+    const raw = asset ? thumbUrl(asset) : "";
+    if (raw) {
+      rememberPersonaAvatarSrc(personaId, raw);
+      return raw;
+    }
   }
   const fromHub = (state.socialHub?.friends || []).find((f) => f.id === personaId);
   if (fromHub?.avatarSha256 && ASSET_SHA256_RE.test(fromHub.avatarSha256)) {
-    return thumbUrl({ personaId, sha256: fromHub.avatarSha256 });
+    const raw = thumbUrl({ personaId, sha256: fromHub.avatarSha256 });
+    if (raw) {
+      rememberPersonaAvatarSrc(personaId, raw);
+      return raw;
+    }
   }
-  return "";
+  return avatarSrcByPersona.get(personaId) || "";
 }
 
 function personaAvatarInnerHtml(personaId) {
-  const src = personaAvatarThumbSrc(personaId);
-  if (src) {
-    return `<img src="${escapeHtml(src)}" alt="${escapeHtml(personaDisplayName(personaId))}" loading="lazy" />`;
+  const rawSrc = personaAvatarThumbSrc(personaId);
+  if (rawSrc) {
+    const displaySrc = resolveInstantMediaSrc(rawSrc);
+    return `<img src="${escapeHtml(displaySrc)}" data-raw-src="${escapeHtml(rawSrc)}" alt="${escapeHtml(personaDisplayName(personaId))}" decoding="async" />`;
   }
   const name = personaDisplayName(personaId);
   const initial = (name || "?").trim().slice(0, 1).toUpperCase();
@@ -8783,12 +8923,13 @@ function groupAvatarUrl(sha256) {
 }
 
 function renderGroupAvatarHtml(group, opts = {}) {
-  const src = group?.avatarSha256 ? groupAvatarUrl(group.avatarSha256) : "";
-  if (src) {
+  const rawSrc = group?.avatarSha256 ? groupAvatarUrl(group.avatarSha256) : "";
+  if (rawSrc) {
+    const displaySrc = resolveInstantMediaSrc(rawSrc);
     if (opts.bareImg) {
-      return `<img src="${escapeHtml(src)}" alt="${escapeHtml(group.name || "群头像")}" loading="lazy" />`;
+      return `<img src="${escapeHtml(displaySrc)}" data-raw-src="${escapeHtml(rawSrc)}" alt="${escapeHtml(group.name || "群头像")}" decoding="async" />`;
     }
-    return `<div class="hub-avatar-custom"><img src="${escapeHtml(src)}" alt="${escapeHtml(group.name || "群头像")}" loading="lazy" /></div>`;
+    return `<div class="hub-avatar-custom"><img src="${escapeHtml(displaySrc)}" data-raw-src="${escapeHtml(rawSrc)}" alt="${escapeHtml(group.name || "群头像")}" decoding="async" /></div>`;
   }
   return renderGroupCollageHtml(group?.memberPersonaIds || []);
 }
@@ -8797,9 +8938,10 @@ function renderGroupCollageHtml(memberIds) {
   const picks = (memberIds || []).slice(0, 4);
   const cells = picks
     .map((pid) => {
-      const src = personaAvatarThumbSrc(pid);
-      if (src) {
-        return `<span class="hub-avatar-collage-cell"><img src="${escapeHtml(src)}" alt="${escapeHtml(personaDisplayName(pid))}" loading="lazy" /></span>`;
+      const rawSrc = personaAvatarThumbSrc(pid);
+      if (rawSrc) {
+        const displaySrc = resolveInstantMediaSrc(rawSrc);
+        return `<span class="hub-avatar-collage-cell"><img src="${escapeHtml(displaySrc)}" data-raw-src="${escapeHtml(rawSrc)}" alt="${escapeHtml(personaDisplayName(pid))}" decoding="async" /></span>`;
       }
       const ch = personaDisplayName(pid).slice(0, 1);
       return `<span class="hub-avatar-collage-cell">${escapeHtml(ch)}</span>`;
@@ -8853,7 +8995,17 @@ function updateTopBarForMode() {
   if (state.chatMode === "group" && state.activeGroup) {
     if (titleEl) titleEl.textContent = state.activeGroup.name || "群聊";
     if (mobileAvatar) {
-      mobileAvatar.innerHTML = renderGroupAvatarHtml(state.activeGroup, { bareImg: true });
+      const groupKey = state.activeGroup.avatarSha256
+        ? `grp:${state.activeGroup.avatarSha256}`
+        : `grp-collage:${(state.activeGroup.memberPersonaIds || []).join(",")}`;
+      const existingImg = mobileAvatar.querySelector("img");
+      if (
+        mobileAvatar.dataset.avatarKey !== groupKey ||
+        (state.activeGroup.avatarSha256 && (!existingImg || !existingImg.complete || existingImg.naturalWidth === 0))
+      ) {
+        mobileAvatar.dataset.avatarKey = groupKey;
+        mobileAvatar.innerHTML = renderGroupAvatarHtml(state.activeGroup, { bareImg: true });
+      }
     }
     if (bondPill && bondText) {
       const cnt = (state.activeGroup.memberPersonaIds || []).length;
@@ -8925,8 +9077,12 @@ async function loadSocialHub(opts = {}) {
       friends: Array.isArray(data.friends) ? data.friends : [],
       groups: Array.isArray(data.groups) ? data.groups : []
     };
+    warmAllKnownAvatars();
     if (state.chatMode === "hub") renderSocialHub();
-    if (state.chatMode === "group") renderGroupFeed();
+    if (state.chatMode === "group") {
+      renderGroupUtilityBar();
+      renderGroupFeed();
+    }
     updateTopBarForMode();
     return state.socialHub;
   } catch (err) {
@@ -9021,6 +9177,7 @@ async function openGroupRoom(groupId, opts = {}) {
     state.activeGroup = data.group;
     state.chatMode = "group";
     storageSet("cs_last_room", `group:${data.group.id}`);
+    warmAllKnownAvatars();
     hideChatStatus();
     renderChatAll();
     requestAnimationFrame(() => scrollFeedToBottom());
@@ -9255,9 +9412,12 @@ function renderGroupUtilityBar() {
   if (!strip || !g) return;
   strip.innerHTML = (g.memberPersonaIds || [])
     .map((pid) => {
-      const name = personaDisplayName(pid);
-      return `<button type="button" class="group-mention-pill" data-mention-name="${escapeHtml(name)}" title="在输入框插入 @${escapeHtml(name)}">
-        ${svgIcon("at")}<span>${escapeHtml(name)}</span>
+      const shortName = personaShortName(pid);
+      const fullName = personaDisplayName(pid);
+      return `<button type="button" class="group-mention-chip" data-mention-name="${escapeHtml(shortName)}" title="点名 @${escapeHtml(fullName)}">
+        <span class="group-mention-avatar" aria-hidden="true">${personaAvatarInnerHtml(pid)}</span>
+        <span class="group-mention-at" aria-hidden="true">@</span>
+        <span class="group-mention-name">${escapeHtml(shortName)}</span>
       </button>`;
     })
     .join("");

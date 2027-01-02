@@ -3,7 +3,7 @@
   <h1>CloudSoul · 云端人设与记忆资源库</h1>
   <p><strong>Bring your AI persona, memories, and assets across every device via S3.</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/version-0.5.1-7c5cff?style=flat-square" alt="Version 0.5.1" />
+    <img src="https://img.shields.io/badge/version-0.5.2-7c5cff?style=flat-square" alt="Version 0.5.2" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.5.0-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.5.0" />
     <img src="https://img.shields.io/badge/Cloudflare%20Workers-PWA-f38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers PWA" />
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" />
@@ -61,8 +61,8 @@
 与桌面端共用同一个 S3/R2 Bucket（`per-persona-v2` 布局），以单个 Cloudflare Worker + Static Assets 提供手机与平板体验：
 
 - **Liquid Glass + 陪伴氛围界面**：完整适配 iPhone / iPad 独立主屏模式、安全区与动态状态栏色，内置同款 6 套主题预设。
-- **高可用对话、自然多气泡与抗漂移**：支持多模型主备路由、指数退避重试、冷却熔断、SSE 实时状态条与半途断流保护（`partial_error`）；支持自然多气泡短句连发（`bubble_break` / `bubbles[]`，不硬拆单句且支持情绪爆发连击）、`none` 档历史视图抗舞台剧风格传染，以及长按菜单一键「换短句无动作重说」止损；云端会话支持滚动摘要、图片剥离与版本化合并。
-- **星云消息中心与多人设群聊（PWA 端专属）**：支持多人设同群互动、在场成员公开简介注入防设定串台、角色节奏导演（`lead` / `riff` / `react` 主回应与短插嘴错落接力）、单调 `seq` 与 `historyEpoch`、双阶段消息加载、3×2 气泡操作面板，以及按边 CAS 演进的社交关系图谱（`social-graph` v2，桌面控制台提供只读/管理与同步配合）。
+- **高可用对话、自然多气泡与抗漂移**：支持多模型主备路由、指数退避重试、冷却熔断、SSE 实时状态条与半途断流保护（`partial_error`）；支持自然多气泡短句连发（`bubble_break` / `bubbles[]`，不硬拆单句且支持情绪爆发连击）、历史视图抗舞台剧括号与系统 Emoji 传染（`ban` 档支持流式物理拦截）、表情包防首项偏置，以及长按菜单一键「换短句无动作重说」止损；云端会话支持滚动摘要、图片剥离与版本化合并。
+- **星云消息中心与多人设群聊（PWA 端专属）**：支持多人设同群互动、在场成员公开简介注入防设定串台、角色节奏导演（`lead` / `riff` / `react` 主回应与短插嘴错落接力）、头像+短名 Liquid Glass 快速 `@` 工具栏、双层不可变头像秒开缓存（SW + RAM `blob:` 预解码）、单调 `seq` 与 `historyEpoch`、双阶段消息加载、3×2 气泡操作面板，以及按边 CAS 演进的社交关系图谱（`social-graph` v2，桌面控制台提供只读/管理与同步配合）。
 - **语音、图库与手记协同**：内置 TTS/STT 语音互动、衣橱/表情包/壁纸联动、手记时间轴、画廊上传与分类浏览，并可接收主动 Web Push 提醒。
 - **一键部署流程**：
   1. 点击上方 **Deploy to Cloudflare** 按钮，授权 GitHub / Cloudflare，创建或绑定 R2 桶并保持绑定名为 `VAULT_BUCKET`。

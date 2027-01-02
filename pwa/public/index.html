@@ -347,17 +347,20 @@
 
             <div class="chat-utility-bar group-utility-bar" id="groupUtilityBar" aria-label="群聊工具" hidden>
               <div class="group-mention-strip no-scrollbar" id="groupMentionStrip" aria-label="快速 @ 成员"></div>
-              <button id="btnGroupContinue" class="utility-pill summarize-btn" type="button" title="让成员们继续聊一轮">
-                <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
-                <span>再聊一轮</span>
-              </button>
-              <button id="btnGroupMemory" class="utility-pill" type="button" title="提炼群聊回忆并存入成员手记">
-                <svg class="icon" aria-hidden="true"><use href="#i-bookmark"></use></svg>
-                <span>群回忆</span>
-              </button>
-              <button id="btnGroupSettings" class="utility-icon-btn" type="button" title="群聊设置" aria-label="群聊设置">
-                <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
-              </button>
+              <div class="group-action-cluster" aria-label="群聊操作">
+                <button id="btnGroupContinue" class="group-act-primary" type="button" title="让成员们继续聊一轮">
+                  <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg>
+                  <span class="group-act-label-wide">再聊一轮</span>
+                  <span class="group-act-label-compact">续聊</span>
+                </button>
+                <button id="btnGroupMemory" class="group-act-btn" type="button" title="提炼群聊回忆并存入成员手记" aria-label="群回忆">
+                  <svg class="icon" aria-hidden="true"><use href="#i-bookmark"></use></svg>
+                  <span class="group-act-label-wide">群回忆</span>
+                </button>
+                <button id="btnGroupSettings" class="group-act-btn" type="button" title="群聊设置" aria-label="群聊设置">
+                  <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+                </button>
+              </div>
             </div>
 
             <div class="dm-group-sync-bar" id="dmGroupSyncBar" hidden></div>

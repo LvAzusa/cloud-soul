@@ -1,6 +1,6 @@
 # CloudSoul Vault Specification (S3 Scheme A — Per-Persona Physical Layout v2)
 
-This document reflects **CloudSoul v0.5.1**.
+This document reflects **CloudSoul v0.5.2**.
 
 ## 1. S3 Bucket Key Layout
 

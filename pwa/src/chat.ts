@@ -536,12 +536,81 @@ export function stripHistoricalStageDirections(raw: string): string {
   return result || raw;
 }
 
+const SYSTEM_EMOJI_RE =
+  /(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)/gu;
+
+/**
+ * Strips system color emojis outside fenced code blocks. Used for:
+ * 1. View-only sanitization of historical assistant messages when `emojiPolicy` is `ban` or `minimal`
+ *    (breaks the few-shot loop where models copy trailing `✨🐾` / `🍵✨` from prior turns).
+ * 2. Deterministic output cleanup when `emojiPolicy === "ban"`.
+ */
+export function stripSystemEmojis(raw: string, options?: { preserveIfEmpty?: boolean }): string {
+  if (!raw) return raw;
+  let inFence = false;
+  const cleanedLines = raw.split(/\r?\n/).map((line) => {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    return line
+      .replace(SYSTEM_EMOJI_RE, "")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+$/g, "");
+  });
+  const out = cleanedLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!out && options?.preserveIfEmpty) return raw;
+  return out;
+}
+
+/**
+ * Lightweight streaming filter that strips system color emojis across arbitrary chunk boundaries
+ * (safely buffering trailing UTF-16 high surrogates or ZWJ sequences) when `emojiPolicy === "ban"`.
+ */
+export class EmojiStripFilter {
+  private readonly enabled: boolean;
+  private pending = "";
+
+  constructor(enabled: boolean) {
+    this.enabled = enabled;
+  }
+
+  feed(chunk: string): string {
+    if (!this.enabled || !chunk) return chunk;
+    const data = this.pending + chunk;
+    this.pending = "";
+    if (!data) return "";
+    // Hold back a trailing high surrogate or ZWJ so split multi-codepoint emojis are stripped cleanly.
+    const lastCode = data.charCodeAt(data.length - 1);
+    let safeEnd = data.length;
+    if ((lastCode >= 0xd800 && lastCode <= 0xdbff) || lastCode === 0x200d) {
+      safeEnd = data.length - 1;
+    } else if (safeEnd >= 2 && data.charCodeAt(safeEnd - 2) === 0x200d) {
+      safeEnd = safeEnd - 2;
+    }
+    this.pending = data.slice(safeEnd);
+    return data.slice(0, safeEnd).replace(SYSTEM_EMOJI_RE, "").replace(/\uFE0F/g, "");
+  }
+
+  flush(): string {
+    if (!this.enabled || !this.pending) {
+      const tail = this.pending;
+      this.pending = "";
+      return tail;
+    }
+    const tail = this.pending;
+    this.pending = "";
+    return tail.replace(SYSTEM_EMOJI_RE, "").replace(/\uFE0F/g, "");
+  }
+}
+
 function buildOpenAiMessages(
   systemPrompt: string,
   history: SanitizedMessage[],
   assets: AssetRecord[] = [],
   localTime?: string,
-  options?: { stripStageDirections?: boolean }
+  options?: { stripStageDirections?: boolean; stripEmojis?: boolean }
 ): Array<Record<string, unknown>> {
   const { messages: strippedHistory } = stripHistoricalImages(history, assets);
   const assetsById = new Map<string, AssetRecord>();
@@ -560,8 +629,13 @@ function buildOpenAiMessages(
   for (let i = 0; i < strippedHistory.length; i += 1) {
     const message = strippedHistory[i];
     let textContent = message.content;
-    if (options?.stripStageDirections && message.role === "assistant") {
-      textContent = stripHistoricalStageDirections(textContent);
+    if (message.role === "assistant") {
+      if (options?.stripStageDirections) {
+        textContent = stripHistoricalStageDirections(textContent);
+      }
+      if (options?.stripEmojis) {
+        textContent = stripSystemEmojis(textContent, { preserveIfEmpty: true });
+      }
     }
     if (
       message.role === "user" &&
@@ -751,19 +825,19 @@ export function buildStickerInstruction(
 ): string {
   if (catalog.length === 0 || stickerProbability <= 0) return "";
   const list = catalog.map((item) => `- ${item.code}: ${item.cue}`).join("\n");
-  const sampleCode = catalog[0].code;
+  const placeholder = catalog.length === 1 ? catalog[0].code : "编号";
   const freqLine =
     stickerProbability < 30
-      ? `仅在情绪明显契合时（约 ${stickerProbability}% 几率）在回复末尾、记忆标签之前附带 1 个表情包标签：<sticker:${sampleCode}>`
+      ? `仅在情绪明显契合时（约 ${stickerProbability}% 几率）在回复末尾、记忆标签之前附带 1 个表情包标签：<sticker:${placeholder}>`
       : stickerProbability >= 66
-        ? `日常轻松或情绪浓烈时积极使用表情包传情（约 ${stickerProbability}% 几率），在末尾、记忆标签之前附带 1 个标签：<sticker:${sampleCode}>`
-        : `语气贴合时（约 ${stickerProbability}% 几率）在末尾、记忆标签之前附带 1 个表情包标签：<sticker:${sampleCode}>`;
+        ? `日常轻松或情绪浓烈时积极使用表情包传情（约 ${stickerProbability}% 几率），在末尾、记忆标签之前附带 1 个标签：<sticker:${placeholder}>`
+        : `语气贴合时（约 ${stickerProbability}% 几率）在末尾、记忆标签之前附带 1 个表情包标签：<sticker:${placeholder}>`;
   return [
     "## Optional Sticker Reaction（表情包替代括号描写）",
     freqLine,
     "可用表情包列表：",
     list,
-    `规则：想表达傲娇、撒娇、吃醋、无语、开心时，优先发一张匹配表情包代替括号动作或系统 Emoji；必须使用精确编号（如 <sticker:${sampleCode}>），不要编造编号，严肃正经话题可不发，绝不要提及这套协议。`
+    `规则：想表达傲娇、撒娇、吃醋、无语、开心时，请根据当下具体情绪从列表中挑最贴合的一张（避免偷懒总选第一张或连续重复发同一张），用精确编号（格式 <sticker:${placeholder}>）代替括号动作或系统 Emoji；不要编造不存在的编号，严肃正经话题可不发，绝不要提及这套协议。`
   ].join("\n");
 }
 
@@ -824,9 +898,9 @@ export function buildExpressionStyleSection(
   }
 
   if (emojiPolicy === "ban") {
-    lines.push("- 系统 Emoji：禁止在正文里使用任何系统彩色 Emoji（如 ☁️✨😊）；优先靠语气词或表情包传情。");
+    lines.push("- 系统 Emoji：严格禁止在正文里使用任何系统彩色 Emoji（如 ✨🐾🍵☁️😊）；优先靠语气词或表情包传情。");
   } else if (emojiPolicy === "minimal") {
-    lines.push("- 系统 Emoji：克制极少，绝不要每条结尾机械贴同一组 Emoji 或重复同一个颜文字；优先用表情包传情。");
+    lines.push("- 系统 Emoji：默认不要使用系统彩色 Emoji（连续多轮里极偶尔在情绪特别浓烈时才允许用 1 个），严禁句尾双拼 Emoji（如 ✨🐾、🍵✨），也绝不要连续多条重复同一个颜文字；优先用表情包传情。");
   } else {
     lines.push("- 系统 Emoji：可按语境自然点缀，但不要每条结尾重复同一组符号。");
   }
@@ -1647,6 +1721,7 @@ type AttemptOutcome =
 interface AttemptContext {
   autoMemory: boolean;
   burstEnabled: boolean;
+  banEmojis: boolean;
   endpoint: PwaLlmEndpoint;
   policy: PwaRetryPolicy;
   messages: Array<Record<string, unknown>>;
@@ -1801,6 +1876,7 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       aliasMap: stickerAliasMap
     });
     const bubbleFilter = new BubbleSplitFilter({ enabled: ctx.burstEnabled });
+    const emojiFilter = new EmojiStripFilter(ctx.banEmojis);
     const emitBubbleEvents = (events: BubbleSplitOutput[]) => {
       for (const ev of events) {
         if (ev.type === "break") {
@@ -1845,7 +1921,8 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       const afterMem = filter.feed(chunk);
       if (afterMem) {
         const safeText = stickerFilter.feed(afterMem);
-        if (safeText) emitBubbleEvents(bubbleFilter.feed(safeText));
+        const emojiClean = safeText ? emojiFilter.feed(safeText) : "";
+        if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
         emitStickers();
       }
       emitProposals();
@@ -1854,10 +1931,16 @@ async function attemptStreamingEndpoint(ctx: AttemptContext): Promise<AttemptOut
       const memTail = filter.flush();
       if (memTail) {
         const safeText = stickerFilter.feed(memTail);
-        if (safeText) emitBubbleEvents(bubbleFilter.feed(safeText));
+        const emojiClean = safeText ? emojiFilter.feed(safeText) : "";
+        if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
       }
       const stickerTail = stickerFilter.flush();
-      if (stickerTail) emitBubbleEvents(bubbleFilter.feed(stickerTail));
+      if (stickerTail) {
+        const emojiClean = emojiFilter.feed(stickerTail);
+        if (emojiClean) emitBubbleEvents(bubbleFilter.feed(emojiClean));
+      }
+      const emojiTail = emojiFilter.flush();
+      if (emojiTail) emitBubbleEvents(bubbleFilter.feed(emojiTail));
       emitBubbleEvents(bubbleFilter.flush());
       collectedText = bubbleFilter.getFullContent();
       emitStickers();
@@ -2123,7 +2206,10 @@ export async function streamCompatibleChat(
     activeHistory,
     vault.assets,
     body.localTime,
-    { stripStageDirections: effectiveStageLevel === "none" }
+    {
+      stripStageDirections: effectiveStageLevel === "none",
+      stripEmojis: expression.emojiPolicy !== "allow"
+    }
   );
 
   const encoder = new TextEncoder();
@@ -2178,6 +2264,7 @@ export async function streamCompatibleChat(
               stickerCatalog,
               autoMemory,
               burstEnabled,
+              banEmojis: expression.emojiPolicy === "ban",
               onAutoSaveMemory: autoMemory ? options?.onAutoSaveMemory : undefined,
               buildDoneExtras: (finalText) => {
                 if (!options?.onCompleted || !finalText.trim()) return undefined;
